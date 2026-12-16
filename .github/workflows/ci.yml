@@ -59,10 +59,20 @@ jobs:
 
       - name: Verify standalone verifier has no workspace solver dependencies
         run: |
-          if grep -E 'slpebble-' crates/slpebble-verify/Cargo.toml; then
-            echo "slpebble-verify must not depend on workspace solver crates."
-            exit 1
-          fi
+          python3 - <<'PY'
+          import sys, tomllib
+          with open("crates/slpebble-verify/Cargo.toml", "rb") as f:
+              data = tomllib.load(f)
+          bad = [
+              k
+              for sec in ("dependencies", "dev-dependencies", "build-dependencies")
+              for k in data.get(sec, {})
+              if k.startswith("slpebble-")
+          ]
+          if bad:
+              print("slpebble-verify must not depend on workspace solver crates:", bad)
+              sys.exit(1)
+          PY
 
       - name: Verify no competition datasets or artifacts are tracked
         run: |

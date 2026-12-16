@@ -11,6 +11,17 @@ description = "Layer 2 CPU forward frontiers, bidirectional MITM, and multi-targ
 [dependencies]
 slpebble-core.workspace = true
 slpebble-num.workspace = true
+hashbrown.workspace = true
+rayon.workspace = true
+smallvec.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "mitm_bench"
+harness = false
 
 [lints]
 workspace = true

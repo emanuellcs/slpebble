@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-and-hygiene:
+    name: Format, Clippy, Test, and Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Verify zero em dashes in repository
+        run: |
+          if git grep -n $'\xe2\x80\x94' -- ':!target*'; then
+            echo "Found forbidden em dash characters."
+            exit 1
+          fi
+
+      - name: Verify clean ASCII in source files
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          bad = []
+          for ext in ("*.rs", "*.cu", "*.py", "*.toml", "*.yml", "*.yaml"):
+              for p in pathlib.Path(".").rglob(ext):
+                  if any(part in ("target", ".git", ".venv") for part in p.parts):
+                      continue
+                  if not p.read_bytes().isascii():
+                      bad.append(str(p))
+          if bad:
+              print("Non-ASCII files:", bad)
+              sys.exit(1)
+          PY
+
+      - name: Verify standalone verifier has no workspace solver dependencies
+        run: |
+          python3 - <<'PY'
+          import sys, tomllib
+          with open("crates/slpebble-verify/Cargo.toml", "rb") as f:
+              data = tomllib.load(f)
+          bad = [
+              k
+              for sec in ("dependencies", "dev-dependencies", "build-dependencies")
+              for k in data.get(sec, {})
+              if k.startswith("slpebble-")
+          ]
+          if bad:
+              print("slpebble-verify must not depend on workspace solver crates:", bad)
+              sys.exit(1)
+          PY
+
+      - name: Verify no competition datasets or artifacts are tracked
+        run: |
+          if git ls-files | grep -iE '(\.csv$|\.db$|\.sqlite|^\.venv/|^submissions/|^data/|^competition-data/)'; then
+            echo "Forbidden dataset or runtime artifact tracked in git."
+            exit 1
+          fi

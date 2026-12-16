@@ -1,0 +1,15 @@
+[package]
+name = "slpebble-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Crash-safe SQLite WAL persistence, rkyv+zstd DAG snapshots, and RFC-4180 submission exporter"
+
+[dependencies]
+slpebble-core.workspace = true
+
+[lints]
+workspace = true

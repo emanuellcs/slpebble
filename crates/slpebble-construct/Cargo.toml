@@ -1,0 +1,20 @@
+[package]
+name = "slpebble-construct"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Layer 1 algebraic fingerprinter, sub-cluster partitioner, and family-specialized constructors"
+
+[dependencies]
+slpebble-core.workspace = true
+slpebble-pebble.workspace = true
+slpebble-num.workspace = true
+slpebble-mitm-cpu.workspace = true
+slpebble-mitm-gpu.workspace = true
+slpebble-cpsat.workspace = true
+
+[lints]
+workspace = true

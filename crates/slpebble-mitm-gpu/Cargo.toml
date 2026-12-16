@@ -1,0 +1,20 @@
+[package]
+name = "slpebble-mitm-gpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Layer 2 Granlund-Montgomery 60-bit cofactor scanner and feature-gated CUDA PTX engine"
+
+[features]
+default = []
+cuda = []
+
+[dependencies]
+slpebble-core.workspace = true
+slpebble-mitm-cpu.workspace = true
+
+[lints]
+workspace = true

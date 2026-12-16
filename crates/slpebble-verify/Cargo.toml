@@ -1,0 +1,16 @@
+[package]
+name = "slpebble-verify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Standalone zero-shared-code submission verifier for Santa 2026 - The Elf Calculator"
+
+[[bin]]
+name = "slpebble-verify"
+path = "src/main.rs"
+
+[lints]
+workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "slpebble-num"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Layer 1/2 64-bit Montgomery primality/factorization, coprime basis, and exact integer LLL"
+
+[dependencies]
+slpebble-core.workspace = true
+
+[lints]
+workspace = true

@@ -3,6 +3,6 @@
 /// Placeholder crate marker replaced in Milestone 6.
 #[must_use]
 pub const fn cuda_compiled() -> bool {
-    let _ = slpebble_core::LAYER + slpebble_mitm_cpu::core_layer();
+    let _ = (slpebble_core::MAX_REGS, slpebble_mitm_cpu::core_layer());
     cfg!(feature = "cuda")
 }

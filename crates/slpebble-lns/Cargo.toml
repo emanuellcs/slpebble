@@ -1,0 +1,18 @@
+[package]
+name = "slpebble-lns"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Layer 3 memetic Large Neighborhood Search, value-guarded e-graphs, and Elite Diversity Archive"
+
+[dependencies]
+slpebble-core.workspace = true
+slpebble-pebble.workspace = true
+slpebble-mitm-cpu.workspace = true
+slpebble-cpsat.workspace = true
+
+[lints]
+workspace = true

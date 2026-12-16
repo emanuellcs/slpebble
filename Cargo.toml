@@ -1,0 +1,94 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/slpebble-core",
+    "crates/slpebble-pebble",
+    "crates/slpebble-num",
+    "crates/slpebble-mitm-cpu",
+    "crates/slpebble-mitm-gpu",
+    "crates/slpebble-construct",
+    "crates/slpebble-cpsat",
+    "crates/slpebble-lns",
+    "crates/slpebble-store",
+    "crates/slpebble-orchestrator",
+    "crates/slpebble-verify",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+repository = "https://github.com/emanuellcs/slpebble"
+publish = false
+
+[workspace.dependencies]
+slpebble-core = { path = "crates/slpebble-core" }
+slpebble-pebble = { path = "crates/slpebble-pebble" }
+slpebble-num = { path = "crates/slpebble-num" }
+slpebble-mitm-cpu = { path = "crates/slpebble-mitm-cpu" }
+slpebble-mitm-gpu = { path = "crates/slpebble-mitm-gpu" }
+slpebble-construct = { path = "crates/slpebble-construct" }
+slpebble-cpsat = { path = "crates/slpebble-cpsat" }
+slpebble-lns = { path = "crates/slpebble-lns" }
+slpebble-store = { path = "crates/slpebble-store" }
+
+hashbrown = "0.17.2"
+foldhash = "0.2.0"
+rapidhash = "4.5.1"
+rayon = "1.12.0"
+crossbeam-channel = "0.5.17"
+smallvec = "1.16.6"
+bitvec = "1.1.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+csv = "1.4.0"
+clap = { version = "4.6.10", features = ["derive"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+rkyv = "0.8.18"
+zstd = "0.14.5"
+egg = "0.11.0"
+num-bigint = "0.5.1"
+num-traits = "0.2.19"
+num-integer = "0.1.47"
+microlp = "0.9.0"
+pumpkin-solver = "0.5.0"
+cpsat-rs = "0.2.0"
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "cuda-12080", "dynamic-loading"] }
+rand = "0.10.5"
+rand_distr = "0.6.0"
+rand_xoshiro = "0.8.2"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+thiserror = "2.0.21"
+anyhow = "1.0.105"
+proptest = "1.12.0"
+criterion = { version = "0.8.2", features = ["html_reports"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_lossless = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+debug = "line-tables-only"
+
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

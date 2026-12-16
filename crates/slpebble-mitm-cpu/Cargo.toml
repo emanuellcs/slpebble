@@ -1,0 +1,16 @@
+[package]
+name = "slpebble-mitm-cpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Layer 2 CPU forward frontiers, bidirectional MITM, and multi-target bridge harvesting"
+
+[dependencies]
+slpebble-core.workspace = true
+slpebble-num.workspace = true
+
+[lints]
+workspace = true

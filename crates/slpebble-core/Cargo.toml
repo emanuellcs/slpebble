@@ -1,0 +1,12 @@
+[package]
+name = "slpebble-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Layer 0 canonical SSA Value-DAG, u128 arithmetic core, and replay verifier for SLPebble"
+
+[lints]
+workspace = true

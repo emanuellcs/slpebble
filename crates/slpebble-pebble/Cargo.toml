@@ -10,6 +10,15 @@ description = "Layer 0 read-before-write black pebbling scheduler and register a
 
 [dependencies]
 slpebble-core.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "tier1a"
+harness = false
 
 [lints]
 workspace = true

@@ -9,7 +9,19 @@ publish.workspace = true
 description = "Layer 1/2 64-bit Montgomery primality/factorization, coprime basis, and exact integer LLL"
 
 [dependencies]
+num-bigint.workspace = true
+num-integer.workspace = true
+num-traits.workspace = true
 slpebble-core.workspace = true
+smallvec.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "factor"
+harness = false
 
 [lints]
 workspace = true

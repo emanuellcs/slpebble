@@ -3,5 +3,6 @@
 /// Placeholder crate marker replaced in Milestone 2.
 #[must_use]
 pub const fn core_layer() -> u8 {
-    slpebble_core::LAYER
+    let _ = slpebble_core::MAX_REGS;
+    0
 }

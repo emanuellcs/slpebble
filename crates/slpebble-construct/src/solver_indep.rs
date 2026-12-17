@@ -87,18 +87,30 @@ fn advance_dictionary_step(
         build_frontiers(state.active_pool, value_limit, scratch);
     }
 
-    let mut scanner_bonus_val: Option<u64> = None;
+    let mut scanner_bonus_vals: Vec<u64> = Vec::with_capacity(16);
     if let Some(sc) = scanner {
         let f2_vals: Vec<u64> = scratch.f2.iter().take(65_536).map(|e| e.val).collect();
-        let u_cands: Vec<u64> = state
-            .active_pool
-            .iter()
-            .copied()
-            .filter(|&u| (2..=1_000_000).contains(&u))
-            .collect();
+        let mut u_cands = slpebble_mitm_gpu::select_hot_f3(
+            state.active_pool,
+            &scratch.f1,
+            &scratch.f2,
+            value_limit,
+            128,
+        );
+        for &u in state.active_pool.iter() {
+            if (2..=value_limit.min(slpebble_mitm_gpu::MAX_DIVISOR_60)).contains(&u)
+                && !u_cands.contains(&u)
+            {
+                u_cands.push(u);
+            }
+        }
         let hits = sc.scan_affine(&u_cands, &f2_vals, state.remaining, value_limit, 8);
-        if let Some(hit) = hits.first() {
-            scanner_bonus_val = Some(hit.v_val);
+        for hit in hits {
+            scanner_bonus_vals.push(hit.v_val);
+            if let Some(ValLoc::F2(idx)) = scratch.lookup(hit.v_val) {
+                let parent_v = scratch.f1[scratch.f2[idx as usize].parent_f1_idx as usize].val;
+                scanner_bonus_vals.push(parent_v);
+            }
         }
     }
 
@@ -121,7 +133,7 @@ fn advance_dictionary_step(
             0.05 * state.scale_weights[bucket]
         };
 
-        if Some(val) == scanner_bonus_val {
+        if scanner_bonus_vals.contains(&val) {
             score += 6.0;
         }
         if entry.op == Op::Mul && entry.left_val == entry.right_val {

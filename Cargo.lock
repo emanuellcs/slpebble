@@ -1058,12 +1058,16 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 name = "slpebble-construct"
 version = "0.1.0"
 dependencies = [
+ "hashbrown",
+ "proptest",
+ "rayon",
  "slpebble-core",
  "slpebble-cpsat",
  "slpebble-mitm-cpu",
  "slpebble-mitm-gpu",
  "slpebble-num",
  "slpebble-pebble",
+ "smallvec",
 ]
 
 [[package]]
@@ -1139,6 +1143,8 @@ dependencies = [
  "anyhow",
  "clap",
  "hashbrown",
+ "rayon",
+ "serde_json",
  "slpebble-construct",
  "slpebble-core",
  "slpebble-cpsat",

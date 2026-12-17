@@ -15,6 +15,7 @@ path = "src/main.rs"
 [features]
 default = []
 ortools = ["slpebble-cpsat/ortools"]
+cuda = ["slpebble-mitm-gpu/cuda"]
 
 [dependencies]
 anyhow.workspace = true

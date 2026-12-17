@@ -2,6 +2,7 @@
 
 use hashbrown::HashMap;
 use slpebble_core::{CandidateDag, Op, Puzzle};
+use slpebble_cpsat::{BackendChoice, SolveConfig, solve_vasc_exact};
 use slpebble_mitm_cpu::{
     FrontierScratch, MitmConfig, TargetScratch, U64BuildHasher, build_frontiers, search_target,
 };
@@ -502,7 +503,103 @@ pub fn solve_multiplicative_portfolio_with(
         }
     }
 
+    if let Some(cand) = solve_multiplicative_vasc_exact(puzzle, scratch, tscratch) {
+        candidates.push(cand);
+    }
+
     candidates
+}
+
+fn solve_multiplicative_vasc_exact(
+    puzzle: &Puzzle,
+    scratch: &mut FrontierScratch,
+    tscratch: &mut TargetScratch,
+) -> Option<CandidateDag> {
+    let req = puzzle.required_targets();
+    if req.is_empty() || req.len() > 16 {
+        return None;
+    }
+    let mut builder = DagBuilder::new(puzzle);
+    let mut combined = Vec::with_capacity(req.len() + builder.pool.len());
+    combined.extend_from_slice(&req);
+    combined.extend_from_slice(&builder.pool);
+    let decomp = coprime_basis(&combined);
+    if decomp.basis.is_empty() || decomp.basis.len() > 8 {
+        return None;
+    }
+
+    let mut exps: Vec<Vec<u32>> = Vec::with_capacity(req.len());
+    for (idx, _) in req.iter().enumerate() {
+        let row = &decomp.exponents[idx];
+        for (bi, &e) in row.iter().enumerate() {
+            if e > 0 && decomp.basis[bi] > SMOOTH_ATOM_LIMIT {
+                return None;
+            }
+        }
+        exps.push(row.clone());
+    }
+
+    let cfg = SolveConfig {
+        time_limit_secs: 0.25,
+        num_workers: 1,
+        seed: 42,
+    };
+    let steps = solve_vasc_exact(
+        &decomp.basis,
+        &exps,
+        puzzle.value_limit,
+        &BackendChoice::Microlp,
+        &cfg,
+    )?;
+
+    let fast_cfg = MitmConfig::fast_repair();
+    for (bi, &atom) in decomp.basis.iter().enumerate() {
+        let used = exps.iter().any(|r| r[bi] > 0);
+        if !used || builder.contains(atom) {
+            continue;
+        }
+        if let Some(step) = builder.find_one_step_to(atom)
+            && builder.apply_step(step)
+        {
+            continue;
+        }
+        if builder.pool.len() <= 40 {
+            build_frontiers(&builder.pool, puzzle.value_limit, scratch);
+            if let Some(path) = search_target(scratch, atom, &fast_cfg, tscratch)
+                && builder.apply_path(&path)
+            {
+                continue;
+            }
+        }
+        let _ = builder.synthesize_value_safe(atom, 0);
+    }
+
+    let eval_vec = |exp: &[u32]| -> Option<u64> {
+        let mut acc = 1u128;
+        let lim = u128::from(puzzle.value_limit);
+        for (&b, &e) in decomp.basis.iter().zip(exp) {
+            for _ in 0..e {
+                acc = acc.checked_mul(u128::from(b))?;
+                if acc > lim {
+                    return None;
+                }
+            }
+        }
+        u64::try_from(acc).ok()
+    };
+
+    for step in steps {
+        let (Some(lv), Some(rv)) = (eval_vec(&step.left_exp), eval_vec(&step.right_exp)) else {
+            continue;
+        };
+        if builder.contains(lv) && builder.contains(rv) {
+            let op = if step.is_add { Op::Mul } else { Op::Div };
+            let _ = builder.try_apply(op, lv, rv);
+        }
+    }
+
+    let _ = builder.finish_targets(&req, 40, scratch, tscratch);
+    builder.finalize("solver_b_vasc_exact")
 }
 
 /// Runs Solver B portfolio over `puzzle` producing verified candidate DAGs across VASC variants.

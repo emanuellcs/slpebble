@@ -2,7 +2,9 @@
 
 use hashbrown::HashMap;
 use slpebble_core::{CandidateDag, Op, Puzzle, checked_apply};
+use slpebble_cpsat::{BackendChoice, SolveConfig, solve_tiny_exact};
 use slpebble_mitm_cpu::{PathStep, U64BuildHasher};
+use slpebble_pebble::{PebbleResult, schedule_tier1a};
 use smallvec::SmallVec;
 
 use crate::builder::DagBuilder;
@@ -207,72 +209,94 @@ fn ida_dfs_bitmask(
     Ok(false)
 }
 
-/// Runs exact IDA* search for small puzzles (`value_limit <= 64`, `|T| <= 4` or tiny targets),
-/// returning a verified [`TinySolveResult`] with optimality certification when node budget holds.
+/// Runs exact IDA* search for small puzzles (`value_limit <= 64`), falling back to bounded exact
+/// MILP/CP-SAT synthesis up to `value_limit <= 128`, returning a verified [`TinySolveResult`].
 #[must_use]
 pub fn solve_tiny_ida(puzzle: &Puzzle, max_nodes: usize) -> Option<TinySolveResult> {
-    if puzzle.value_limit == 0 || puzzle.value_limit > 64 {
+    if puzzle.value_limit == 0 || puzzle.value_limit > 128 {
         return None;
     }
 
-    let mut avail_mask = 0u64;
-    for &s in &puzzle.starting_values {
-        if s >= 1 && s <= puzzle.value_limit {
-            avail_mask |= 1u64 << (s - 1);
-        }
-    }
-    let mut target_mask = 0u64;
-    for &t in &puzzle.targets {
-        if t >= 1 && t <= puzzle.value_limit {
-            target_mask |= 1u64 << (t - 1);
-        }
-    }
-
-    if (target_mask & !avail_mask) == 0 {
-        let cand = DagBuilder::new(puzzle).finalize("solver_a_tiny_trivial")?;
-        return Some(TinySolveResult {
-            candidate: cand,
-            certified_optimal: true,
-            nodes_expanded: 1,
-        });
-    }
-
-    let lb = admissible_lb_bitmask(avail_mask, target_mask, puzzle.value_limit);
-    let max_depth = 16usize;
-    let mut failed_depth = HashMap::with_capacity_and_hasher(8_192, U64BuildHasher::default());
-    let mut solution = Vec::with_capacity(max_depth);
-    let mut nodes_expanded = 0usize;
-
-    for depth in lb..=max_depth {
-        solution.clear();
-        match ida_dfs_bitmask(
-            avail_mask,
-            target_mask,
-            puzzle.value_limit,
-            depth,
-            max_nodes,
-            &mut nodes_expanded,
-            &mut failed_depth,
-            &mut solution,
-        ) {
-            Ok(true) => {
-                let mut builder = DagBuilder::new(puzzle);
-                for &step in &solution {
-                    if !builder.apply_step(step) {
-                        return None;
-                    }
-                }
-                let cand = builder.finalize("solver_a_tiny_ida")?;
-                return Some(TinySolveResult {
-                    candidate: cand,
-                    certified_optimal: true,
-                    nodes_expanded,
-                });
+    if puzzle.value_limit <= 64 {
+        let mut avail_mask = 0u64;
+        for &s in &puzzle.starting_values {
+            if s >= 1 && s <= puzzle.value_limit {
+                avail_mask |= 1u64 << (s - 1);
             }
-            Ok(false) => {}
-            Err(()) => return None,
+        }
+        let mut target_mask = 0u64;
+        for &t in &puzzle.targets {
+            if t >= 1 && t <= puzzle.value_limit {
+                target_mask |= 1u64 << (t - 1);
+            }
+        }
+
+        if (target_mask & !avail_mask) == 0 {
+            let cand = DagBuilder::new(puzzle).finalize("solver_a_tiny_trivial")?;
+            return Some(TinySolveResult {
+                candidate: cand,
+                certified_optimal: true,
+                nodes_expanded: 1,
+            });
+        }
+
+        let lb = admissible_lb_bitmask(avail_mask, target_mask, puzzle.value_limit);
+        let max_depth = 16usize;
+        let mut failed_depth = HashMap::with_capacity_and_hasher(8_192, U64BuildHasher::default());
+        let mut solution = Vec::with_capacity(max_depth);
+        let mut nodes_expanded = 0usize;
+
+        for depth in lb..=max_depth {
+            solution.clear();
+            match ida_dfs_bitmask(
+                avail_mask,
+                target_mask,
+                puzzle.value_limit,
+                depth,
+                max_nodes,
+                &mut nodes_expanded,
+                &mut failed_depth,
+                &mut solution,
+            ) {
+                Ok(true) => {
+                    let mut builder = DagBuilder::new(puzzle);
+                    for &step in &solution {
+                        if !builder.apply_step(step) {
+                            return None;
+                        }
+                    }
+                    let cand = builder.finalize("solver_a_tiny_ida")?;
+                    return Some(TinySolveResult {
+                        candidate: cand,
+                        certified_optimal: true,
+                        nodes_expanded,
+                    });
+                }
+                Ok(false) => {}
+                Err(()) => break,
+            }
         }
     }
 
-    None
+    let cfg = SolveConfig {
+        time_limit_secs: 0.4,
+        num_workers: 1,
+        seed: 42,
+    };
+    let (mut dag, optimal) = solve_tiny_exact(puzzle, 16, &BackendChoice::Microlp, &cfg)?;
+    dag.canonicalize(puzzle).ok()?;
+    let PebbleResult::Feasible { program, peak_regs } = schedule_tier1a(puzzle, &dag).ok()? else {
+        return None;
+    };
+    Some(TinySolveResult {
+        candidate: CandidateDag {
+            dag,
+            program,
+            peak_regs,
+            provenance: "solver_a_tiny_exact".to_owned(),
+            discovery_cost_sec: 0.0,
+        },
+        certified_optimal: optimal,
+        nodes_expanded: 1,
+    })
 }

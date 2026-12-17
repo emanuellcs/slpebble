@@ -3,11 +3,21 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use slpebble_cpsat::{BackendChoice, ortools_enabled};
 use slpebble_orchestrator::{
-    benchmark_practice, construct_scored_into_store, core_layer, lift_baseline_into_store,
+    RecombinePartitionConfig, benchmark_practice, construct_scored_into_store, core_layer,
+    lift_baseline_into_store, recombine_store_partition,
 };
 use slpebble_store::Store;
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliBackend {
+    Microlp,
+    Pumpkin,
+    Subprocess,
+    Ortools,
+}
 
 #[derive(Parser)]
 #[command(name = "slpebble", about = "SLPebble solver and campaign orchestrator")]
@@ -56,6 +66,36 @@ enum Commands {
         /// Optional SQLite WAL database path to persist practice BKPs and elites.
         #[arg(long)]
         db: Option<PathBuf>,
+    },
+    /// Run exact Union Hypergraph recombination over stored `elite_archive` sets.
+    Recombine {
+        /// SQLite WAL database path.
+        #[arg(long)]
+        db: PathBuf,
+        /// Run over the practice partition (`is_practice = 1`) instead of scored puzzles.
+        #[arg(long, default_value_t = false)]
+        practice: bool,
+        /// Solver backend (`microlp`, `pumpkin`, `subprocess`, `ortools`).
+        #[arg(long, value_enum)]
+        backend: Option<CliBackend>,
+        /// Command tokens for `--backend subprocess` (whitespace separated).
+        #[arg(long, default_value = "/opt/venv/bin/python scripts/solve_exact.py")]
+        subprocess_cmd: String,
+        /// Per-puzzle solver timeout in seconds.
+        #[arg(long, default_value_t = 1.5)]
+        time_limit: f64,
+        /// Parallel puzzle worker count.
+        #[arg(long, default_value_t = 4)]
+        workers: usize,
+        /// Internal solver threads per puzzle.
+        #[arg(long, default_value_t = 2)]
+        solver_workers: usize,
+        /// Maximum candidate elites loaded per puzzle.
+        #[arg(long, default_value_t = 6)]
+        max_elites: usize,
+        /// Optional path to export `submission.csv` after scored recombination.
+        #[arg(long)]
+        export: Option<PathBuf>,
     },
     /// Export the current Best-Known-Program archive to an RFC-4180 submission CSV.
     Export {
@@ -168,6 +208,120 @@ fn main() -> Result<()> {
                     cell.construct_ops_sum.saturating_sub(cell.hard_lb_sum),
                     cell.max_peak_regs,
                     cell.certified_optimal_count
+                );
+            }
+        }
+        Commands::Recombine {
+            db,
+            practice,
+            backend,
+            subprocess_cmd,
+            time_limit,
+            workers,
+            solver_workers,
+            max_elites,
+            export,
+        } => {
+            let chosen = match backend {
+                Some(CliBackend::Microlp) => BackendChoice::Microlp,
+                Some(CliBackend::Pumpkin) => BackendChoice::Pumpkin,
+                Some(CliBackend::Subprocess) => BackendChoice::Subprocess(
+                    subprocess_cmd
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect(),
+                ),
+                Some(CliBackend::Ortools) => BackendChoice::OrTools,
+                None => {
+                    if ortools_enabled() {
+                        BackendChoice::OrTools
+                    } else {
+                        BackendChoice::Microlp
+                    }
+                }
+            };
+            let cfg = RecombinePartitionConfig {
+                practice,
+                backend: chosen,
+                time_limit_secs: time_limit,
+                workers,
+                solver_workers,
+                max_elites,
+            };
+            let summary = recombine_store_partition(&db, &cfg)?;
+            let win_pct = if summary.multi_cand_non_tiny > 0 {
+                100.0 * (summary.multi_cand_non_tiny_wins as f64)
+                    / (summary.multi_cand_non_tiny as f64)
+            } else {
+                0.0
+            };
+            let avg_nodes = if summary.puzzles > 0 {
+                (summary.total_hg_nodes as f64) / (summary.puzzles as f64)
+            } else {
+                0.0
+            };
+            let avg_edges = if summary.puzzles > 0 {
+                (summary.total_hg_edges as f64) / (summary.puzzles as f64)
+            } else {
+                0.0
+            };
+            println!(
+                "RECOMBINE_SUMMARY puzzles={} multi_cand_non_tiny={} wins={} win_rate_pct={:.2} total_wins={} stage1_wins={} stage2_wins={} cluster_wins={} cycle_exhausted={} avg_nodes={:.1} avg_edges={:.1} before={} after={} saved={} hard_lb={} max_peak={} elapsed_sec={:.2}",
+                summary.puzzles,
+                summary.multi_cand_non_tiny,
+                summary.multi_cand_non_tiny_wins,
+                win_pct,
+                summary.total_wins,
+                summary.stage1_wins,
+                summary.stage2_wins,
+                summary.stage3_wins,
+                summary.cycle_exhausted,
+                avg_nodes,
+                avg_edges,
+                summary.before_total_ops,
+                summary.after_total_ops,
+                summary
+                    .before_total_ops
+                    .saturating_sub(summary.after_total_ops),
+                summary.total_hard_lb,
+                summary.max_peak_regs,
+                summary.elapsed_sec
+            );
+            if practice {
+                println!(
+                    "family,tier,count,multi_cand,wins,win_pct,hard_lb,before_ops,after_ops,saved,max_peak"
+                );
+                for ((fam, tier), cell) in &summary.by_family_tier {
+                    let pct = if cell.multi_cand_count > 0 {
+                        100.0 * (cell.wins as f64) / (cell.multi_cand_count as f64)
+                    } else {
+                        0.0
+                    };
+                    println!(
+                        "{},{},{},{},{},{:.2},{},{},{},{},{}",
+                        fam,
+                        tier,
+                        cell.count,
+                        cell.multi_cand_count,
+                        cell.wins,
+                        pct,
+                        cell.hard_lb_sum,
+                        cell.before_ops_sum,
+                        cell.after_ops_sum,
+                        cell.before_ops_sum.saturating_sub(cell.after_ops_sum),
+                        cell.max_peak_regs
+                    );
+                }
+            }
+            if let Some(out_path) = export {
+                let store = Store::open(&db)?;
+                let exp = store.export_submission_csv(&out_path, practice)?;
+                println!(
+                    "EXPORTED rows={} total_ops={} max_cell_bytes={} path={}",
+                    exp.rows,
+                    exp.total_ops,
+                    exp.max_cell_bytes,
+                    out_path.display()
                 );
             }
         }

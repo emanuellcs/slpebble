@@ -156,6 +156,10 @@ fn program_length_and_byte_limits() {
         verify_program(&p, &at_4097),
         Err(VerifyError::TooManyInstructions { .. })
     ));
+    assert!(matches!(
+        at_4097.to_json_string(),
+        Err(VerifyError::TooManyInstructions { .. })
+    ));
 
     // Confirm raw JSON cell ceiling enforcement at 131,072 vs 131,073 bytes.
     let filler = " ".repeat(MAX_CELL_BYTES - 2);
@@ -238,4 +242,171 @@ proptest! {
         prop_assert!(dag.op_count() <= before_ops);
         verify_dag(&p, &dag).unwrap();
     }
+
+    #[test]
+    fn compact_json_len_matches_serde_json(
+        triples in prop::collection::vec((0u8..48, 0u8..48, 0u8..48, 0usize..4), 0..200)
+    ) {
+        let insts: Vec<Instruction> = triples
+            .into_iter()
+            .map(|(a, b, d, op_i)| {
+                let op = match op_i {
+                    0 => Op::Add,
+                    1 => Op::Sub,
+                    2 => Op::Mul,
+                    _ => Op::Div,
+                };
+                Instruction::new(op, reg(a), reg(b), reg(d))
+            })
+            .collect();
+        let prog = LinearProgram::new(insts);
+        prop_assert_eq!(prog.compact_json_len(), prog.to_json_string().unwrap().len());
+    }
+}
+
+#[test]
+fn guarded_and_unguarded_cse_terminate_with_zero_consumer_duplicate_target() {
+    // Both `keep` and `dup` cover target `16` with equal ops or dup chosen by DCE;
+    // guarded and unguarded CSE must terminate cleanly instead of looping.
+    let p = Puzzle {
+        id: "cse_loop".to_owned(),
+        starting_values: vec![2, 4],
+        targets: vec![16],
+        value_limit: 1_000,
+        registers: 48,
+    };
+    let mut dag = ValueDag::new();
+    let r0 = dag.push_root(2, reg(0));
+    let r1 = dag.push_root(4, reg(1));
+    let four_a = dag.push_op(4, Op::Add, r0, r0);
+    let eight_a = dag.push_op(8, Op::Mul, r0, four_a);
+    let _t_dup = dag.push_op(16, Op::Mul, r0, eight_a);
+    let _t_keep = dag.push_op(16, Op::Mul, r1, r1);
+    dag.multi_instance = true;
+
+    let mut unguarded = dag.clone();
+    unguarded.multi_instance = false;
+    unguarded.canonicalize(&p).unwrap();
+    assert_eq!(unguarded.op_count(), 1);
+    verify_dag(&p, &unguarded).unwrap();
+
+    // Guarded CSE rejecting all merges must also terminate.
+    let mut guarded_reject = dag.clone();
+    guarded_reject
+        .canonicalize_with_guard(&p, |_| false)
+        .unwrap();
+    verify_dag(&p, &guarded_reject).unwrap();
+
+    // Guarded CSE accepting merges must reduce cleanly and terminate.
+    dag.canonicalize_with_guard(&p, |_| true).unwrap();
+    assert_eq!(dag.op_count(), 1);
+    verify_dag(&p, &dag).unwrap();
+}
+
+#[test]
+fn dce_excludes_roots_from_ancestor_counts_and_preserves_root_split() {
+    let p = Puzzle {
+        id: "root_bias_18".to_owned(),
+        starting_values: vec![2, 3, 5, 10],
+        targets: vec![18],
+        value_limit: 1_000,
+        registers: 48,
+    };
+    let mut dag = ValueDag::new();
+    let x2 = dag.push_root(2, reg(0));
+    let x3 = dag.push_root(3, reg(1));
+    let x5 = dag.push_root(5, reg(2));
+    let x10 = dag.push_root(10, reg(3));
+    // Candidate 1 (3 ops, 1 root x2): old node count = 4, Op-only ancestor count = 3.
+    let o1 = dag.push_op(4, Op::Add, x2, x2);
+    let o2 = dag.push_op(16, Op::Mul, o1, o1);
+    let _c1 = dag.push_op(18, Op::Add, o2, x2);
+    // Candidate 2 (2 ops, 3 roots x3, x5, x10): old node count = 5, Op-only ancestor count = 2.
+    let m1 = dag.push_op(8, Op::Add, x3, x5);
+    let _c2 = dag.push_op(18, Op::Add, m1, x10);
+    dag.multi_instance = true;
+    dag.canonicalize(&p).unwrap();
+    assert_eq!(dag.op_count(), 2);
+    verify_dag(&p, &dag).unwrap();
+}
+
+#[test]
+fn root_split_and_recomputation_multi_instance_preserved() {
+    let p = Puzzle {
+        id: "root_split".to_owned(),
+        starting_values: vec![3, 5],
+        targets: vec![8, 9],
+        value_limit: 100,
+        registers: 48,
+    };
+    // Overwrite reg 0 with 5+3=8, then recompute starting value 3 = 8-5, then 9 = 3*3.
+    let prog = LinearProgram::new(vec![
+        Instruction::new(Op::Add, reg(0), reg(1), reg(0)),
+        Instruction::new(Op::Sub, reg(0), reg(1), reg(2)),
+        Instruction::new(Op::Mul, reg(2), reg(2), reg(3)),
+    ]);
+    let mut dag = lift_program_to_dag(&p, &prog).unwrap();
+    assert!(
+        dag.multi_instance,
+        "recomputing root 3 must set multi_instance"
+    );
+    dag.canonicalize(&p).unwrap();
+    assert!(
+        dag.multi_instance,
+        "unguarded canonicalize must preserve split root op"
+    );
+    assert_eq!(dag.op_count(), 3);
+    verify_dag(&p, &dag).unwrap();
+}
+
+#[test]
+fn verify_dag_rejects_duplicate_root_register() {
+    let p = Puzzle {
+        id: "dup_root_reg".to_owned(),
+        starting_values: vec![3],
+        targets: vec![6],
+        value_limit: 20,
+        registers: 48,
+    };
+    let mut dag = ValueDag::new();
+    let r0a = dag.push_root(3, reg(0));
+    let r0b = dag.push_root(3, reg(0));
+    dag.push_op(6, Op::Add, r0a, r0b);
+    assert!(verify_dag(&p, &dag).is_err());
+}
+
+#[test]
+fn root_dominance_prefers_already_live_roots() {
+    let p = Puzzle {
+        id: "live_pref".to_owned(),
+        starting_values: vec![2, 3, 4, 6, 100],
+        targets: vec![1200, 12],
+        value_limit: 5_000,
+        registers: 48,
+    };
+    let mut dag = ValueDag::new();
+    let r0 = dag.push_root(2, reg(0));
+    let r3 = dag.push_root(6, reg(3));
+    let r4 = dag.push_root(100, reg(4));
+    let four = dag.push_op(4, Op::Add, r0, r0);
+    let eight = dag.push_op(8, Op::Mul, r0, four);
+    // 12 built in 3 ops (and r3=6 is live via a dummy consumer? No, target 6 isn't needed; make target 1206 = 1200 + 6).
+    let twelve = dag.push_op(12, Op::Add, eight, four);
+    let big = dag.push_op(1200, Op::Mul, twelve, r4);
+    dag.push_op(1206, Op::Add, big, r3);
+    let mut p2 = p.clone();
+    p2.targets = vec![1206];
+    // Guard rejects adding new roots (> 3 roots); `12 = 2 * 6` uses already-live r0 and r3 (<= 3 roots),
+    // while `12 = 3 * 4` would pull in dead roots r1 and r2 (> 3 roots).
+    dag.canonicalize_with_guard(&p2, |trial| {
+        trial
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.kind, slpebble_core::NodeKind::Root { .. }))
+            .count()
+            <= 3
+    })
+    .unwrap();
+    assert_eq!(dag.op_count(), 3);
+    verify_dag(&p2, &dag).unwrap();
 }

@@ -57,4 +57,25 @@ fn cli_verifier_accepts_example_and_rejects_illegal() {
         !bad.status.success(),
         "expected failure on uncovered/overshoot"
     );
+
+    let bad_spec_csv = dir.path().join("bad_spec.csv");
+    fs::write(
+        &bad_spec_csv,
+        "id,starting_values,targets,value_limit,registers\nexample_0001,[3],\"[1, 2, 10]\",9,48\n",
+    )
+    .unwrap();
+    let bad_spec = Command::new(bin)
+        .args([
+            "--puzzles",
+            bad_spec_csv.to_str().unwrap(),
+            "--submission",
+            valid_csv.to_str().unwrap(),
+            "--allow-subset",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_spec.status.success(),
+        "expected failure when target > value_limit"
+    );
 }

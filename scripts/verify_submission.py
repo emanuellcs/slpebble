@@ -32,8 +32,16 @@ def verify_submission(puzzles_path: str, submission_path: str, allow_subset: boo
                 raise ValueError(f"{pid}: registers={regs} expected {MAX_REGS}")
             if not (1 <= vl <= MAX_VALUE_LIMIT):
                 raise ValueError(f"{pid}: value_limit={vl} out of range")
-            if not (1 <= len(sv) <= MAX_REGS):
-                raise ValueError(f"{pid}: starting_values length {len(sv)} invalid")
+            if not isinstance(sv, list) or not (1 <= len(sv) <= MAX_REGS):
+                raise ValueError(f"{pid}: starting_values length invalid")
+            if not isinstance(tg, list):
+                raise ValueError(f"{pid}: targets must be a JSON array")
+            for val in sv:
+                if type(val) is not int or not (1 <= val <= vl):
+                    raise ValueError(f"{pid}: starting value {val!r} out of 1..{vl}")
+            for val in tg:
+                if type(val) is not int or not (1 <= val <= vl):
+                    raise ValueError(f"{pid}: target {val!r} out of 1..{vl}")
             specs[pid] = (sv, tg, vl)
 
     if not allow_subset:
@@ -129,9 +137,12 @@ def verify_submission(puzzles_path: str, submission_path: str, allow_subset: boo
 
     lengths.sort()
     total = sum(lengths)
+    min_len = lengths[0] if lengths else 0
+    med_len = lengths[len(lengths) // 2] if lengths else 0
+    max_len = lengths[-1] if lengths else 0
     print(
         f"PYTHON_VERIFIED rows={len(lengths)} total_score={total} "
-        f"min={lengths[0]} med={lengths[len(lengths) // 2]} max={lengths[-1]} "
+        f"min={min_len} med={med_len} max={max_len} "
         f"max_cell_bytes={max_bytes}"
     )
     return 0

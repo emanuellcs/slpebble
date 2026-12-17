@@ -269,8 +269,31 @@ impl LinearProgram {
         self.instructions.is_empty()
     }
 
-    /// Serializes to compact competition JSON and checks the 131,072-byte ceiling.
+    /// Returns exact compact JSON UTF-8 byte length without allocating.
+    #[must_use]
+    pub fn compact_json_len(&self) -> usize {
+        let n = self.instructions.len();
+        if n == 0 {
+            return 2;
+        }
+        // Each compact entry is `["op",a,b,d]` (11 bytes when a,b,d < 10), plus commas and `[]`.
+        let mut total = 2 + n * 11 + (n - 1);
+        for inst in &self.instructions {
+            total += usize::from(inst.a.raw() >= 10)
+                + usize::from(inst.b.raw() >= 10)
+                + usize::from(inst.dst.raw() >= 10);
+        }
+        total
+    }
+
+    /// Serializes to compact competition JSON and checks the 4,096-op and 131,072-byte ceilings.
     pub fn to_json_string(&self) -> Result<String, VerifyError> {
+        if self.instructions.len() > MAX_INSTRUCTIONS {
+            return Err(VerifyError::TooManyInstructions {
+                len: self.instructions.len(),
+                limit: MAX_INSTRUCTIONS,
+            });
+        }
         let json = serde_json::to_string(&self.instructions)
             .map_err(|e| VerifyError::InvalidProgramJson(e.to_string()))?;
         if json.len() > MAX_CELL_BYTES {

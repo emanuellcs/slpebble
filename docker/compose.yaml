@@ -13,7 +13,7 @@ services:
       LD_LIBRARY_PATH: /opt/ortools/lib
     volumes:
       - ..:/workspace
-      - ${HOME}/.cargo/registry:/usr/local/cargo/registry:ro
+      - ${HOME}/.cargo/registry:/workspace/target-docker-ortools/cargo-home/registry
 
   cuda-check:
     build:
@@ -27,4 +27,4 @@ services:
       CARGO_HOME: /workspace/target-docker-cuda/cargo-home
     volumes:
       - ..:/workspace
-      - ${HOME}/.cargo/registry:/usr/local/cargo/registry:ro
+      - ${HOME}/.cargo/registry:/workspace/target-docker-cuda/cargo-home/registry

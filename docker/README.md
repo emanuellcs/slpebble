@@ -2,7 +2,7 @@
 
 Native solver libraries, alternate Python runtimes (`Python 3.12` with `ortools` and `scipy`), and CUDA PTX toolchains are isolated inside reproducible Docker containers so host system packages and `.venv/` remain untouched.
 
-Containerized `cargo` commands mount an isolated target and `CARGO_HOME` directory (`target-docker-ortools/` or `target-docker-cuda/`, both excluded by `.gitignore`) and run with host UID/GID ownership (`--user "$(id -u):$(id -g)"`) to avoid root-owned build artifacts inside the workspace.
+Containerized `cargo` commands mount an isolated target and `CARGO_HOME` directory (`target-docker-ortools/` or `target-docker-cuda/`, both excluded by `.gitignore`), share `${HOME}/.cargo/registry` at `${CARGO_HOME}/registry` (avoid concurrent `cargo update` on the host while a container is writing), and run with host UID/GID ownership (`--user "$(id -u):$(id -g)"`) to avoid root-owned build artifacts inside the workspace.
 
 ## 1. OR-Tools C++ and Python 3.12 (`docker/ortools.Dockerfile`)
 
@@ -16,7 +16,7 @@ docker build -f docker/ortools.Dockerfile -t slpebble-ortools .
 docker run --rm \
   --user "$(id -u):$(id -g)" \
   -v "$(pwd):/workspace" \
-  -v "${HOME}/.cargo/registry:/usr/local/cargo/registry:ro" \
+  -v "${HOME}/.cargo/registry:/workspace/target-docker-ortools/cargo-home/registry" \
   -e CARGO_TARGET_DIR=/workspace/target-docker-ortools \
   -e CARGO_HOME=/workspace/target-docker-ortools/cargo-home \
   slpebble-ortools \
@@ -39,7 +39,7 @@ docker run --rm -i \
 docker run --rm \
   --user "$(id -u):$(id -g)" \
   -v "$(pwd):/workspace" \
-  -v "${HOME}/.cargo/registry:/usr/local/cargo/registry:ro" \
+  -v "${HOME}/.cargo/registry:/workspace/target-docker-ortools/cargo-home/registry" \
   -e CARGO_TARGET_DIR=/workspace/target-docker-ortools \
   -e CARGO_HOME=/workspace/target-docker-ortools/cargo-home \
   slpebble-ortools \
@@ -78,7 +78,7 @@ docker build -f docker/cuda-check.Dockerfile -t slpebble-cuda-check .
 docker run --rm \
   --user "$(id -u):$(id -g)" \
   -v "$(pwd):/workspace" \
-  -v "${HOME}/.cargo/registry:/usr/local/cargo/registry:ro" \
+  -v "${HOME}/.cargo/registry:/workspace/target-docker-cuda/cargo-home/registry" \
   -e CARGO_TARGET_DIR=/workspace/target-docker-cuda \
   -e CARGO_HOME=/workspace/target-docker-cuda/cargo-home \
   slpebble-cuda-check \

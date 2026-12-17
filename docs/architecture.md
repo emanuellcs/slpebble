@@ -1,160 +1,204 @@
 # SLPebble Architecture Specification
 
-`SLPebble` synthesizes minimal-length bounded-register arithmetic straight-line programs by decoupling arithmetic discovery (conducted in canonical Static Single Assignment Value-DAG space) from 48-register management (enforced by read-before-write black pebbling and linear-time interval coloring). Five layers communicate through typed, verified exchange contracts and feed a monotonic SQLite WAL archive.
+`SLPebble` synthesizes minimal-length bounded-register arithmetic straight-line programs by decoupling arithmetic discovery (performed in canonical Static Single Assignment Value-DAG space) from 48-register management (enforced via read-before-write black pebbling and interval graph coloring). Five architectural layers communicate through typed, verified exchange contracts backed by a monotonic SQLite WAL archive.
 
 ## System Topology and Dataflow
 
 ```mermaid
 flowchart LR
-    Data["puzzles.csv and practice_puzzles.csv"] --> L1["Layer 1: Fingerprinter and Solvers A-E"]
-    Sample["sample_submission.csv"] --> Lift["Layer 0: Program-to-DAG Lifter"]
+    Data["Competition CSVs<br/>puzzles and practice_puzzles"] --> L1["Layer 1: Fingerprinter and Solvers A-E"]
+    Sample["Baseline CSV"] --> Lift["Layer 0: Program-to-DAG Lifter"]
     Lift --> Store["Layer 0/4: SQLite WAL BKP Archive"]
     L1 -->|"Verified CandidateDag"| Store
     Store -->|"Snapshot"| L3["Layer 3: LNS Operators 1-5 and SA"]
     L3 <-->|"Fast CPU MITM"| L2["Layer 2: CPU and Feature-Gated CUDA MITM"]
     Store <-->|"Elite Archive"| L3
-    L3 -->|"Union Hypergraph + Bridges"| CPSAT["Layer 3: Exact Steiner Recombiner"]
+    L3 -->|"Union Hypergraph and Bridges"| CPSAT["Layer 3: Exact Steiner Recombiner"]
     CPSAT <-->|"Tier 1/2 Pebbling and Splits"| Pebble["Layer 0: RBW Pebbling and Coloring"]
     CPSAT -->|"Verified New BKP"| Store
-    L4["Layer 4: Bounds, Quantile Calibrator, Thompson Bandit"] -->|"3-Queue Dispatch"| L2
+    L4["Layer 4: Bounds, Calibrator, Thompson Bandit"] -->|"3-Queue Dispatch"| L2
     L4 -->|"3-Queue Dispatch"| L3
     L4 -->|"3-Queue Dispatch"| CPSAT
     Store --> Export["RFC-4180 submission.csv"]
-    Export --> Verify1["slpebble-verify (Standalone Rust)"]
-    Export --> Verify2["scripts/verify_submission.py (Pure Python)"]
+    Export --> Verify1["slpebble-verify<br/>Standalone Rust"]
+    Export --> Verify2["scripts/verify_submission.py<br/>Pure Python"]
 ```
+
+## Module Map
+
+| Layer | Crates | Key Modules | Core Responsibility |
+| :--- | :--- | :--- | :--- |
+| Layer 0 | `slpebble-core`, `slpebble-pebble`, `slpebble-store` | `arith.rs`, `dag.rs`, `lift.rs`, `tier1a.rs`, `tier1b.rs`, `tier2.rs`, `color.rs`, `codec.rs` | `u128` arithmetic laws, canonical Value-DAG, RBW pebbling, interval coloring, WAL storage |
+| Layer 1 | `slpebble-construct` | `fingerprint.rs`, `solver_tiny.rs`, `solver_mult.rs`, `solver_shared.rs`, `solver_indep.rs`, `solver_mixed.rs` | Target Affinity Graph, exact tiny IDA*, coprime VASC, MSA hubs, multi-scale MITM, co-synthesis |
+| Layer 2 | `slpebble-num`, `slpebble-mitm-cpu`, `slpebble-mitm-gpu` | `mont.rs`, `factor.rs`, `coprime.rs`, `lll.rs`, `frontier.rs`, `search.rs`, `reciprocal.rs`, `bloom.rs`, `cuda.rs` | Primality/factorization, LLL, $F_1/F_2$ frontiers, Primitives A/B/D, Granlund-Montgomery CUDA scanner |
+| Layer 3 | `slpebble-lns`, `slpebble-cpsat` | `archive.rs`, `ops.rs`, `egraph.rs`, `memetic.rs`, `hypergraph.rs`, `scc.rs`, `recombine.rs`, `backend.rs` | Non-descendant LNS, guarded `egg` rewrites, Elite Archive, Steiner-DAG IP, Tarjan SCC + lazy cuts |
+| Layer 4 | `slpebble-orchestrator` | `bounds.rs`, `calibrate.rs`, `bandit.rs`, `campaign.rs`, `main.rs` | Certified lower bounds, quantile calibrator, Thompson Sampling 3-queue dispatcher, CLI |
+| Standalone Gate | `slpebble-verify` | `src/main.rs` | Zero-shared-code RFC-4180 CSV and arithmetic/register submission verifier |
 
 ## 1. Layer 0: Trusted Core, Pebbling, and Storage
 
 ### 1.1 Arithmetic Invariants (`slpebble-core`)
 
 Every primitive operation evaluates in `u128` inside `checked_apply(op, a, b, value_limit) -> Option<u64>`:
-- **Addition:** $a + b \le V$ and $a, b \ge 1$.
-- **Subtraction:** $a > b$ (strictly positive result $a - b \ge 1$, $a - b \le V$).
-- **Multiplication:** `(a as u128) * (b as u128) <= value_limit as u128`.
+
+- **Addition:** $a + b \le V$ with $a, b \ge 1$.
+- **Subtraction:** $a > b$ (strictly positive result $1 \le a - b \le V$).
+- **Multiplication:** $`(a \text{ as } \text{u128}) \times (b \text{ as } \text{u128}) \le V`$.
 - **Division:** $b > 0$, $a \bmod b = 0$, and $1 \le a / b \le V$.
 
 Because roughly $10\%$ of competition puzzles satisfy $V / \max T \le 1.025$ (down to $1.000$), `Puzzle` exposes tight-headroom diagnostics:
 
-$$
+```math
 \text{headroom\_ratio}(p) = \frac{V}{\max(T)}, \qquad \text{slack}(v) = V - v, \qquad \text{is\_tight}(p) \iff V - \max(T) \le \frac{\max(T)}{40}.
-$$
+```
 
-Constructors and search engines query `slack(t)` and `can_multiply(a, b)` prior to generating multiplicative overshoots or ceiling affine candidates.
+Constructors and search engines query `slack(t)` and `can_multiply(a, b)` prior to generating multiplicative overshoots or ceiling affine steps.
 
 ### 1.2 Canonical SSA Value-DAG and Pebbling-Guarded Cleanup
 
-A `ValueDag` stores nodes in a contiguous arena (`Vec<Node>`) with `Root { reg: Reg }` nodes binding registers $0 \dots |S_0|-1$ (deduplicating repeated values in $S_0$ to the lowest slot index) and `Op { op, left: NodeId, right: NodeId }` nodes canonicalizing `left <= right` for commutative operators (`Add`, `Mul`). Two Zobrist hashes (`value_hash` over distinct non-root values and `edge_hash` over canonical node expressions) support $O(1)$ deduplication and archive Jaccard similarity.
+A `ValueDag` stores nodes in a contiguous arena (`Vec<Node>`) with `Root { reg: Reg }` nodes binding registers $0 \dots \lvert S_0 \rvert - 1$ (deduplicating repeated values in $S_0$ to the lowest slot index) and `Op { op, left: NodeId, right: NodeId }` nodes canonicalizing $`\text{left} \le \text{right}`$ for commutative operators (`Add`, `Mul`). Two Zobrist hashes (`value_hash` over distinct non-root values and `edge_hash` over canonical node expressions) support $O(1)$ deduplication and Jaccard similarity comparisons.
 
-To protect Tier 2B rematerialized DAGs (`multi_instance == true`, where a cheap node such as $1 = x/x$ was duplicated across a bottleneck interval), Layer 0 provides two distinct canonicalization routines:
-1. **`canonicalize()`:** Runs fixed-point target-rooted Dead-Code Elimination (DCE) unconditionally. When `!multi_instance`, it also applies Global Value Numbering (CSE) and 1-step root-dominance simplification; when `multi_instance == true`, CSE and root-dominance are skipped so existing register splits stay intact.
-2. **`canonicalize_with_guard(puzzle, is_feasible)`:** Runs fixed-point DCE, then tests every candidate GVN/CSE node merge (even across multi-instance nodes) and every candidate root-dominance simplification through the pebbling feasibility oracle `is_feasible(&trial)`. A merge or replacement commits only when peak register pressure remains $\le 48$. Whenever all computed values become unique after guarded merges, `multi_instance` resets to `false`.
+To preserve Tier 2B rematerialized DAGs (`multi_instance == true`, where a cheap constant such as $1 = x / x$ was duplicated across a bottleneck interval), Layer 0 provides two distinct canonicalization routines:
+
+1. **`canonicalize()`:** Runs fixed-point target-rooted Dead-Code Elimination (DCE) unconditionally. When `!multi_instance`, it also applies Global Value Numbering (CSE) and one-step root-dominance simplification; when `multi_instance == true`, CSE and root-dominance are skipped so existing register splits remain intact.
+2. **`canonicalize_with_guard(puzzle, is_feasible)`:** Runs fixed-point DCE, then tests every candidate GVN/CSE node merge (even across duplicated instances) and every candidate root-dominance simplification against the pebbling feasibility oracle `is_feasible(&trial)`. A merge or replacement commits only when peak register pressure stays at most `48`. Whenever all computed values become unique after guarded merges, `multi_instance` resets to `false`.
 
 ### 1.3 Read-Before-Write Pebbling Semantics (`slpebble-pebble`)
 
-Let $\pi = (v_1, \dots, v_N)$ be a topological order of a DAG $G$, $L_0 \subseteq S_0$ the subset of distinct starting values referenced by at least one node in $\pi$, $U_t$ the distinct source operands of $v_t$ ($|U_t| \in \{1, 2\}$), and $D_t = \{x \in U_t : \text{last\_use}_\pi(x) = t\}$ the operands whose final distinct consumer node is $v_t$. Self-operations (`["*", r, r, dst]`) count as one distinct consumer node of `r` so `rem_uses[r]` reaches zero if `v_t` is its last consumer.
+Let $\pi = (v_1, \dots, v_N)$ be a topological order of a DAG $G$, $L_0 \subseteq S_0$ the subset of distinct starting values referenced by at least one node in $\pi$, $U_t$ the distinct source operands of $v_t$ ($\lvert U_t \rvert \in \{1, 2\}$), and $`D_t = \{x \in U_t : \text{last\_use}_\pi(x) = t\}`$ the operands whose final distinct consumer node is $v_t$. Self-operations (`["*", r, r, dst]`) count as one distinct consumer node of `r` so `rem_uses[r]` reaches zero if $v_t$ is its final consumer.
 
-Because source operands are read before destination registers are overwritten, live occupancy during step $t$ and post-step live set $L_t$ satisfy:
+Because source operands are read before destination registers are overwritten, live occupancy during step $t$ and the post-step live set $L_t$ satisfy:
 
-$$
+```math
 R_t(\pi) =
 \begin{cases}
-|L_{t-1}| & \text{if } D_t \neq \emptyset \text{ (in-place overwrite; zero spike)}, \\
-|L_{t-1}| + 1 & \text{if } D_t = \emptyset \text{ (fresh register required)},
+\lvert L_{t-1} \rvert & \text{if } D_t \neq \emptyset \text{ (in-place overwrite; zero spike)}, \\
+\lvert L_{t-1} \rvert + 1 & \text{if } D_t = \emptyset \text{ (fresh register required)},
 \end{cases}
-$$
+```
 
-$$
+```math
 L_t =
 \begin{cases}
 (L_{t-1} \setminus D_t) \cup \{v_t\} & \text{if } \text{out\_deg}(v_t) > 0, \\
 L_{t-1} \setminus D_t & \text{if } \text{out\_deg}(v_t) = 0 \text{ (sink target; immediately freed)}.
 \end{cases}
-$$
+```
 
-Note the sink-target boundary condition: a sink target with $D_t = \emptyset$ does not remain in $L_t$, yet still requires $|L_{t-1}| + 1 \le 48$ during step $t$ to hold a destination slot distinct from all live values.
+Under the sink-target boundary condition, a sink target with $D_t = \emptyset$ does not remain in $L_t$, yet still requires $`\lvert L_{t-1} \rvert + 1 \le 48`$ during step $t$ so the instruction writes into a destination register distinct from all live operands.
 
-**Theorem 1 (Interval Graph Coloring):** For any fixed topological order $\pi$, every value occupies a contiguous half-open interval $[t_{\text{def}}, t_{\text{last\_use}})$ (with sink targets occupying $[t, t+\epsilon)$), and intervals meeting at $t$ do not interfere under read-before-write. Because interval graphs are perfect, the minimum register count equals the maximum clique size $\max_{1 \le t \le N} R_t(\pi)$, achieved in $O(N \log R)$ time by greedy left-to-right allocation using a min-heap over free registers $\{0, \dots, 47\}$. Choosing the smallest free index biases long-lived hubs toward single-digit indices (`0..9`), reducing JSON cell byte counts.
+**Theorem 1 (Interval Graph Coloring):** For any fixed topological order $\pi$, every value occupies a contiguous half-open interval $`[t_{\text{def}}, t_{\text{last\_use}})`$ (with sink targets occupying $[t, t+\epsilon)$), and intervals active at step $t$ do not interfere under read-before-write semantics. Because interval graphs are perfect, the minimum register count equals the maximum clique size $`\max_{1 \le t \le N} R_t(\pi)`$, achieved in $O(N \log R)$ time via greedy left-to-right allocation over a min-heap of free indices $\{0, \dots, 47\}$. Selecting the smallest free index biases long-lived hubs toward single-digit registers (`0..9`), shortening JSON instruction cells.
 
-**Theorem 2 (Zero-Spike Dominance):** From any partial live set $L$, if a ready node $v$ has $D(v, L) \neq \emptyset$, scheduling $v$ immediately cannot increase peak register pressure $\max_t R_t(\pi)$. By an exchange argument, moving $v$ ahead of any spike steps replaces a dying operand $u \in D(v, L)$ without adding to $|L|$, strictly shrinks remaining consumer counts on $v$'s other operand, and preserves or expands every subsequent dying set $D_s$.
+**Theorem 2 (Zero-Spike Dominance):** From any partial live set $L$, if a ready node $v$ has $D(v, L) \neq \emptyset$, scheduling $v$ immediately cannot increase peak register pressure $`\max_t R_t(\pi)`$. By an exchange argument, advancing $v$ ahead of any spike steps replaces a dying operand $u \in D(v, L)$ without enlarging $\lvert L \rvert$, shrinks remaining consumer counts on $v$'s other operand, and preserves or expands every subsequent dying set $D_s$.
 
 ```mermaid
-stateDiagram-v2
-    [*] --> DrainCascade: "Ready node exists with D(v, L) != empty"
-    DrainCascade --> DrainCascade: "Schedule top cascade node (|D|=2 sink -> |D|=2 int -> |D|=1 sink -> |D|=1 int)"
-    DrainCascade --> SpikeSelect: "Cascade queue empty"
-    SpikeSelect --> DrainCascade: "Schedule one Spike Frontier node (|D|=0, pressure +1)"
-    SpikeSelect --> ColoredProgram: "All nodes scheduled with max R_t <= 48"
-    SpikeSelect --> Tier1B_Tier2A: "Tier 1A peak > 48"
-    Tier1B_Tier2A --> ColoredProgram: "Beam or ExactOrderOracle finds <= 48"
-    Tier1B_Tier2A --> Tier2B_Split: "Proven > 48: split cheap spanning node across [t1, t2]"
-    Tier2B_Split --> ColoredProgram: "Multi-instance DAG feasible <= 48"
-    Tier2B_Split --> RejectCut: "Over budget: emit bottleneck antichain"
+flowchart TD
+    Start(["Initial State<br/>Live Roots L0"]) --> CheckCascade{"Ready node exists<br/>with D(v, L) non-empty"}
+    CheckCascade -->|"Yes: Schedule top cascade<br/>(largest dying set, sink first)"| CheckCascade
+    CheckCascade -->|"No: Cascade queue empty"| CheckDone{"All DAG nodes<br/>scheduled"}
+    CheckDone -->|"Yes: Peak at most 48"| Colored["Colored Program<br/>Valid RBW 48-reg schedule"]
+    CheckDone -->|"No: Select Spike node<br/>(pressure +1)"| CheckTier1{"Tier 1A peak<br/>exceeds 48"}
+    CheckTier1 -->|"No"| CheckCascade
+    CheckTier1 -->|"Yes: Escalate"| Tier2A["Tier 1B Beam and<br/>Tier 2A ExactOrderOracle"]
+    Tier2A -->|"Found schedule at most 48"| Colored
+    Tier2A -->|"Proven over 48"| Tier2B["Tier 2B Rematerialization<br/>Split cheap spanning node across bottleneck"]
+    Tier2B -->|"Multi-instance schedule at most 48"| Colored
+    Tier2B -->|"Budget exhausted"| Cut["Emit Bottleneck Antichain Cut"]
 ```
 
 Pebbling runs in four escalated tiers:
-- **Tier 1A (5 to 40 $\mu$s):** Dominance-collapsed portfolio of 6 priority rules (Last-Use Proximity, Generalized Ershov demand, Minimum Active-Cut, Target-Cone DFS, Reverse-DAG Dual, Peak-Biased Restart).
-- **Tier 1B (0.5 to 3 ms):** Width-64 dominance-collapsed beam search deduplicated by scheduled-node bitsets, pruning states with peak $> 48$.
-- **Tier 2A (`ExactOrderOracle`):** Contracts forced unary/self-op chains and pure $S_0$-rooted private trees into super-nodes carrying exact internal scratch demand, then runs exact dominance-collapsed branch-and-bound in `slpebble-pebble` or exact MILP/CP-SAT position ordering in `slpebble-cpsat` (keeping crate dependencies acyclic).
-- **Tier 2B (Rematerialization):** Over the peak interval $[t_1, t_2]$, scores long-lived spanning nodes by reconstruction cost ($1$ for $1 = x/x$ or post-bottleneck 1-step recomputations, $2$ for 2-step), clones the cheapest splitter into a second instance serving post-$t_2$ consumers (`multi_instance = true`), and re-runs Tier 1/2A.
 
-### 1.4 Persistence and Dual Zero-Trust Verification (`slpebble-store`, `slpebble-verify`)
+- **Tier 1A:** Dominance-collapsed portfolio of six priority rules (Last-Use Proximity, Generalized Ershov demand, Minimum Active-Cut, Target-Cone DFS, Reverse-DAG Dual, Peak-Biased Restart).
+- **Tier 1B:** Width-64 dominance-collapsed beam search deduplicated by scheduled-node bitsets, pruning partial states whose pressure exceeds `48`.
+- **Tier 2A (`ExactOrderOracle`):** Contracts forced unary/self-op chains and pure $S_0$-rooted private trees into super-nodes carrying exact internal scratch demand, then runs exact dominance-collapsed branch-and-bound in `slpebble-pebble` or exact MILP/CP-SAT position ordering in `slpebble-cpsat` while preserving an acyclic crate dependency graph.
+- **Tier 2B (Rematerialization):** Over the peak interval $[t_1, t_2]$, scores long-lived spanning nodes by reconstruction cost ($1$ for $1 = x/x$ or one-step recomputations, $2$ for two-step), clones the cheapest splitter into a separate instance serving post-$t_2$ consumers (`multi_instance = true`), and re-schedules.
 
-SQLite runs in WAL mode (`synchronous = NORMAL`) storing `puzzles`, `bkp`, `elite_archive` (`rkyv` + `zstd` binary `ValueDag` blobs), `hypergraph_bridges`, and `bandit_stats`. Every BKP promotion requires strict replay verification and monotonic improvement (`instructions` strictly smaller, or tie with strictly lower `peak_regs` then smaller intermediate bit sum). All exported `submission.csv` files pass two independent gates:
-1. `slpebble-verify`: standalone Rust binary depending strictly on `csv`, `serde`, `serde_json`, `clap` with zero shared `slpebble-*` code.
-2. `scripts/verify_submission.py`: pure-Python standard-library arbitrary-precision verifier run via `.venv/bin/python`.
+### 1.4 Persistence and Dual Verification (`slpebble-store`, `slpebble-verify`)
+
+SQLite operates in WAL mode (`synchronous = NORMAL`) storing `puzzles`, `bkp`, `elite_archive` (`rkyv` 0.8 + `zstd` level 3 snapshots), `hypergraph_bridges`, and `bandit_stats`. Every BKP promotion enforces replay verification and strict lexicographic improvement on `(instructions, peak_regs, bit_sum)`. Exported CSV files are written atomically via `sync_all()` + rename and validated by two independent checkers:
+
+1. `slpebble-verify`: standalone Rust binary depending exclusively on `anyhow`, `clap`, `csv`, `serde`, and `serde_json` with zero shared `slpebble-*` crates.
+2. `scripts/verify_submission.py`: pure-Python standard-library arbitrary-precision verifier executed inside `.venv/`.
 
 ## 2. Layer 1: Algebraic Fingerprinter and Family Constructors
 
-`slpebble-construct` avoids brittle whole-puzzle labels by constructing a typed **Target Affinity Graph** over $T$ using five diagnostic feature groups (< 100 ms/puzzle):
-1. Smoothness, $P^+(t_i)$, coprime basis rank $|\mathcal{B}(T)|$, pairwise GCDs, and divisibility edges.
-2. Nearest-neighbor gaps $|t_i - t_j|$ and difference-GCDs $\gcd(|t_i - t_j|, |t_k - t_l|)$.
-3. Small-denominator continued-fraction ratios, exact de Weger integer LLL linear relations, and shifted roots $\lfloor t_i^{1/2} \rfloor, \lfloor t_i^{1/3} \rfloor$.
-4. Pairwise intersections of 1-step backward neighborhoods $B_1(t_i, S_0 \cup F_1)$.
-5. Scale, $|T|$, `headroom_ratio`, and tight-$V$ flag.
+`slpebble-construct` constructs a typed **Target Affinity Graph** over required targets using five diagnostic signal groups:
 
-Connected components route target subsets to five constructors outputting diverse verified `CandidateDag` seeds:
-- **Solver A (`tiny`):** Canonicalized IDA* with Zobrist hashing and admissible $\max(h_1, h_2, h_3)$ combining unique target count $h_1 = |T_{\text{rem}}|$, squaring-growth horizon $h_2$ under $M_{k+1} = \min(V, \max(M_k^2, 2M_k))$, and 1-step lookahead $h_3$, plus bounded exact MILP/CP-SAT certification (`L <= 16`).
-- **Solver B (`multiplicative`):** Bernstein coprime basis + correlation-contracted composite super-atoms, co-optimized basis factory, and three Vector Addition-Subtraction Chain (VASC) topologies (signed Bos-Coster/Olivos with explicit $V$-guarded divisive overshoot skipping when $z \cdot b > V$, Pippenger frequent-subvector hub mining, and exponent-space exact Steiner optimization), plus $t = M \pm c$ impure wrappers.
+1. Smoothness, largest prime factor $P^+(t_i)$, Bernstein coprime-basis rank $\lvert \mathcal{B}(T) \rvert$, pairwise GCDs, and divisibility edges.
+2. Nearest-neighbor gaps $\lvert t_i - t_j \rvert$ and difference-GCDs $`\gcd(\lvert t_i - t_j \rvert, \lvert t_k - t_l \rvert)`$.
+3. Small-denominator continued-fraction ratios, exact de Weger integer LLL linear relations, and shifted roots $\lfloor t_i^{1/2} \rfloor$, $\lfloor t_i^{1/3} \rfloor$.
+4. Pairwise intersections of one-step backward neighborhoods $B_1(t_i, S_0 \cup F_1)$.
+5. Scale, $\lvert T \rvert$, `headroom_ratio`, and tight-$V$ flag.
+
+Connected components route target subsets to five constructors emitting verified `CandidateDag` seeds:
+
+- **Solver A (`tiny`):** Canonicalized IDA* with Zobrist hashing and admissible $\max(h_1, h_2, h_3)$ combining required target count $h_1 = \lvert T_{\text{req}} \rvert$, squaring-growth horizon $h_2$ under $M_{k+1} = \min(V, \max(M_k^2, 2M_k))$, and one-step lookahead $h_3$, paired with bounded exact MILP/CP-SAT certification.
+- **Solver B (`multiplicative`):** Bernstein coprime basis with correlation-contracted composite super-atoms, joint basis factory, three Vector Addition-Subtraction Chain (VASC) topologies (signed Bos-Coster/Olivos with $V$-guarded divisive overshoot skipping when $z \cdot b > V$, Pippenger frequent-subvector hub mining, and exponent-space exact Steiner optimization), and $t = M \pm c$ impure wrappers.
 - **Solver C (`shared`):** Four-probe latent hub mining (GCD/diff-GCD, CF ratio voting, integer LLL + simultaneous Diophantine approximation, shifted-root/$B_1$ intersections), directed arithmetic proximity graph, Chu-Liu/Edmonds Minimum Spanning Arborescence with greedy Steiner hub activation, and pool-aware beam decoding.
-- **Solver D (`independent`):** Multi-scale dictionary engineering ($K \in \{4, 10, 16, 22, 28\}$) reserving 5 to 8 scratch slots, maximizing unique scale-weighted $F_2(P)$ log-bucket expansion plus Primitive D multi-target bridge votes, paired with entropy-preserving eviction when $|P| \ge 42$.
-- **Solver E (`mixed`):** Three-phase backbone-first co-synthesis (structured sub-clusters first, scale-histogram audit, selective top-up for independent residuals, plus interleaved diversification seeds).
+- **Solver D (`independent`):** Multi-scale dictionary engineering ($K \in \{4, 10, 16, 22, 28\}$) reserving scratch slots, maximizing unique scale-weighted $F_2(P)$ log-bucket expansion plus Primitive D multi-target bridge votes, and entropy-preserving eviction when $\lvert P \rvert \ge 42$.
+- **Solver E (`mixed`):** Three-phase backbone-first co-synthesis resolving structured sub-clusters first, auditing the intermediate scale histogram, topping up independent tails selectively, and emitting interleaved diversification seeds.
 
-## 3. Layer 2: Factorization-Augmented CPU and GPU MITM
+## 3. Layer 2: Factorization-Augmented CPU and CUDA MITM
 
-Let $F_0 = P$, $F_1(P)$ ($\le 4{,}500$ legal 1-step values), $F_2(P)$ ($\sim 5 \times 10^5$ legal 2-step values stored with `parent_f1_idx` for shared-root collapse), and $B_1(x, P)$ ($\le 150$ legal 1-step backward pre-images respecting $V$). Because every instruction reads at most two operands and every non-final intermediate feeds another, an unshared $k$-step single-target DAG consumes at most $k+1$ leaves from $P$, bounding distinct reachable values near $2^{7.4k + 5.4}$ and putting random 60-bit targets at an information-theoretic floor of roughly 7 to 8 steps.
+Let $F_0 = P$, $F_1(P)$ be the legal one-step closure, $F_2(P)$ be the deduplicated two-step closure tracking `parent_f1_idx` for shared-root detection, and $B_1(x, P)$ denote legal one-step backward pre-images respecting $V$. Because each instruction reads at most two operands and every non-final intermediate feeds a consumer, an unshared $k$-step single-target tree consumes at most $k + 1$ leaves from $P$, bounding distinct reachable targets per step and motivating structural reuse, factorization, and affine decomposition on large 60-bit targets.
 
-- **CPU Primitives A, B, and D (`slpebble-mitm-cpu`):** Zero-allocation thread-local `FrontierScratch` runs Depth 1 to 4 bidirectional MITM (`F1`, `F2`, `B1`, `B2`) plus 64-bit factorization (7-base Sinclair Miller-Rabin, trial division to 97, batched-GCD Brent Pollard-Rho) across $t$ and every legal $N \in B_1(t, P)$ (skipping $t \cdot p > V$). Divisor pairs yield Topologies 3A, 3C (also via integer discriminant $\Delta = p^2 \pm 4t$), 4A, 4B, 4C (Diamond), 5A, 6A, and 7A. Primitive D ranks shared non-pool intermediates by global net step savings plus log-bucket entropy gain.
-- **Affine-Product Scanner & Feature-Gated CUDA (`slpebble-mitm-gpu`):** Reduces $t = u \cdot v \pm w$ ($w < u$) from $O(|U| \cdot |F_2|)$ to $O(|U|)$ via Euclidean division $t = q u + r$: exact split ($r=0$), floor hit ($v = q, w = r$, unconditionally $\le t \le V$), and ceiling hit ($v = q+1, w = u - r$, strictly guarded by $u - r \le V - t$). For every $2 \le u \le 2^{60}$ with $\ell = \lceil \log_2 u \rceil \in [1, 60]$, setting $s = \ell - 1$ and $m = \lceil 2^{63+\ell}/u \rceil \le 2^{64}-1$ guarantees $t(mu - 2^{64+s}) < 2^{60+\ell} = 2^{61+s} < 2^{64+s}$ for all $t < 2^{60}$, so $\lfloor t / u \rfloor = \lfloor m t / 2^{64} \rfloor \gg s$ executes branchlessly without correction (`u = 1` handled explicitly). Stage 1 probes an L2-resident 32/64-byte sector-aligned blocked Bloom filter of $F_2(P)$, and Stage 2 verifies exact VRAM membership plus 1-step $B_1(x, P) \cap F_2(P)$ escalation. Every GPU candidate is verified on CPU via `checked_apply`.
+- **CPU Primitives A, B, and D (`slpebble-mitm-cpu`):** Zero-allocation thread-local `FrontierScratch` performs Depth 1 to 4 bidirectional MITM and 64-bit factorization (trial division to `97`, 7-base deterministic Sinclair Miller-Rabin, batched-GCD Brent Pollard-Rho) across $t$ and every legal $N \in B_1(t, P)$ (skipping $t \cdot p > V$). Divisor pairs synthesize Topologies 3A, 3C (including discriminant search $\Delta = p^2 \pm 4t$), 4A, 4B, 4C (Diamond), 5A, 6A, and 7A. Primitive D ranks non-pool intermediates by global net instruction savings plus log-bucket entropy gain.
+- **Affine-Product Scanner and CUDA Bridge (`slpebble-mitm-gpu`):** Reduces $t = u \cdot v \pm w$ ($w < u$) from $O(\lvert U \rvert \cdot \lvert F_2 \rvert)$ to $O(\lvert U \rvert)$ via Euclidean division $t = q u + r$: exact split ($r = 0$), floor hit ($v = q, w = r$, unconditionally $\le t \le V$), and ceiling hit ($v = q + 1, w = u - r$, strictly guarded by $u - r \le V - t$). For $u = 1$, quotient is trivial ($q = t, r = 0$); for every $2 \le u \le 2^{60}$ with $\ell = \lceil \log_2 u \rceil \in [1, 60]$ and $s = \ell - 1$, precomputing $m = \lceil 2^{64+s} / u \rceil \le 2^{64} - 1$ satisfies:
+
+```math
+0 \le m u - 2^{64+s} < u \le 2^\ell = 2^{s+1} \implies t(m u - 2^{64+s}) < 2^{60+s+1} < 2^{64+s} \quad (\forall t \le 2^{60}),
+```
+
+guaranteeing exact branchless quotient extraction $\lfloor t / u \rfloor = \lfloor m t / 2^{64} \rfloor \gg s$ without correction logic. Stage 1 probes a 32-byte L2 cache-sector blocked Bloom filter (`8` `u32` words = `256` bits, default `28` bits per key with 8 lane probes via `splitmix64` matching CUDA `bloom_contains_dev` bit-for-bit); Stage 2 verifies exact membership plus one-step $B_1(x, P) \cap F_2(P)$ escalation. `build.rs` compiles `kernels/affine_scan.cu` to PTX via `nvcc --ptx -O3 -arch=compute_75` under `--features cuda`, and every GPU hit is verified on CPU via `checked_apply`.
 
 ## 4. Layer 3: Memetic LNS and Exact Steiner-DAG Recombination
 
 ```mermaid
 flowchart LR
-    Archive["Elite Diversity Archive (Cap 60-150)"] -->|"Sample Seeds"| LNS["Wave 1: Parallel LNS + SA Plateau Walk"]
-    LNS -->|"Novelties + Provenance"| Archive
-    Archive -->|"Union Hypergraph + Cross-Bridges"| Recomb["Wave 2: Exact Steiner Recombiner"]
-    Recomb -->|"Check Peak <= 48"| PebbleCheck["Layer 0 Pebbling + Tier 2B Split"]
-    PebbleCheck -->|"Feasible BKP Drop"| Ratchet["Wave 3: Update BKP and Re-Seed LNS"]
-    PebbleCheck -->|"Proven > 48: Lazy Antichain Cut"| Recomb
+    Archive["Elite Diversity Archive<br/>Capacity 60-150"] -->|"Sample Seeds"| LNS["Wave 1: Parallel LNS and SA Plateau Walk"]
+    LNS -->|"Novelties and Provenance"| Archive
+    Archive -->|"Union Hypergraph and Cross-Bridges"| Recomb["Wave 2: Exact Steiner Recombiner"]
+    Recomb -->|"Check Peak at most 48"| PebbleCheck["Layer 0 Pebbling and Tier 2B Split"]
+    PebbleCheck -->|"Feasible BKP Improvement"| Ratchet["Wave 3: Update BKP and Re-Seed LNS"]
+    PebbleCheck -->|"Proven over 48: Lazy Antichain Cut"| Recomb
     Ratchet --> Archive
 ```
 
-- **Five Orthogonal LNS Operators (`slpebble-lns`):** Always compute legal context from all **non-descendants** $I(K) = \mathcal{V} \setminus \text{Desc}(K)$: (1) Joint Multi-Cone Cut Resynthesis; (2) Hub Perturbation & Suffix Rebuild; (3) Sliding-Window Target-Order Beam Search; (4) Bounded Value-Guarded `egg` E-Graph Rewrites (`Option<u64>` `Analysis` enforcing $1 \le v \le V$ and exact division, exporting both CSE drops and hyperedges); (5) Dead-Weight Pruning & Register-Pressure Squeeze. A Simulated Annealing walker accepts $\Delta = 0$ moves improving structural health potential $\Phi(G)$ and manages an Elite Archive preserving Jaccard novelty ($< 0.75$) or per-target exclusive-cone dominance.
-- **Exact Union Hypergraph Recombiner (`slpebble-cpsat`):** Builds $\mathcal{H} = (\mathcal{V}, \mathcal{E})$ across archive candidates, mines additive, exact multiplicative/divisive (`({v, d}, Div -> v/d)` and `({v, v/d}, Div -> d)`), and 1-node cross-bridges, applies reachability and root-dominance pruning, and solves:
+- **Five Orthogonal LNS Operators (`slpebble-lns`):** Compute legal context from non-descendants $I(K) = \mathcal{V} \setminus \text{Desc}(K)$: (1) Joint Multi-Cone Cut Resynthesis; (2) Hub Perturbation and Suffix Rebuild; (3) Sliding-Window Target-Order Beam Search; (4) Bounded Value-Guarded `egg` E-Graph Rewrites (`Option<u64>` `Analysis` enforcing $1 \le v \le V$ and exact divisibility, bounded at `2,000` e-nodes, `5` iterations, and `40 ms`); (5) Dead-Weight Pruning and Register-Pressure Squeeze. A Simulated Annealing walker accepts $\Delta = 0$ moves improving structural health potential $\Phi(G)$, while `EliteArchive` (default capacity `80`) enforces Jaccard novelty ($< 0.75$) or exclusive per-target cone dominance.
+- **Exact Union Hypergraph Recombiner (`slpebble-cpsat`):** Builds $\mathcal{H} = (\mathcal{V}, \mathcal{E})$ across archive candidates, mines additive, exact multiplicative/divisive (`({v, d}, Div -> v/d)` and `({v, v/d}, Div -> d)`), and single-node cross-bridges, applies reachability and root-dominance pruning, and solves:
 
-$$
-\min \sum_{v \in \mathcal{V} \setminus S_0} x_v \quad \text{s.t.} \quad x_t = 1 \; (\forall t \in T_{\text{req}}), \quad \sum_{e \in \mathcal{E}^-(v)} y_e = x_v, \quad \sum_{e \in \mathcal{E}^-(v):\, u \in U_e} y_e \le x_u.
-$$
+```math
+\begin{aligned}
+\min \quad & \sum_{v \in \mathcal{V} \setminus S_0} x_v \\
+\text{s.t.} \quad & x_t = 1 && \forall t \in T_{\text{req}}, \\
+& \sum_{e \in \mathcal{E}^-(v)} y_e = x_v && \forall v \in \mathcal{V} \setminus S_0, \\
+& \sum_{e \in \mathcal{E}^-(v) : u \in U_e} y_e \le x_u && \forall v \in \mathcal{V} \setminus S_0,\; \forall u \in \bigcup_{e \in \mathcal{E}^-(v)} U_e, \\
+& x_v \in \{0, 1\},\; y_e \in \{0, 1\}.
+\end{aligned}
+```
 
-Tarjan SCCs eliminate ordering variables across acyclic inter-SCC edges; SCCs with $2 \le |C| \le 150$ receive precedence constraints, while $|C| > 150$ use lazy external-support cuts $\sum_{v_e \in K_{\text{cyc}},\, U_e \cap K_{\text{cyc}} = \emptyset} y_e \ge x_{v^*}$. Large puzzles (> 4,000 nodes or 150+ ops) apply RINS consensus fixing and overlapping target-cluster solves. `ExactSolverBackend` isolates pure-Rust `microlp`/`pumpkin-solver`, Python container `ortools`/`scipy` subprocesses, and feature-gated `cpsat-rs`.
+Tarjan strongly connected components eliminate ordering variables across acyclic inter-SCC edges; cyclic SCCs up to `scc_rank_limit = 400` receive explicit rank precedence constraints, while larger SCCs use up to `max_cycle_cuts = 10` lazy external-support cuts $`\sum_{v_e \in K_{\text{cyc}},\, U_e \cap K_{\text{cyc}} = \emptyset} y_e \ge x_{v^*}`$. Large hypergraphs (`> 4,000` nodes or `>= 400` ops) invoke RINS consensus fixing and overlapping target-cluster sweeps (`cluster_window = 24`, `cluster_stride = 16`, up to `6` windows). `ExactSolverBackend` unifies pure-Rust `MicrolpBackend` and `PumpkinBackend`, subprocess OR-Tools/SciPy (`scripts/solve_exact.py`), and native `--features ortools` `OrToolsBackend`, coupled with a lazy `max_pebble_cuts = 4` 48-register verification and rematerialization repair loop.
 
 ## 5. Layer 4: Bounds, Calibration, and Non-Stationary Thompson Bandit
 
-`slpebble-orchestrator` computes Tier A certified hard lower bounds (target count, squaring-growth envelope, 1-step reachability/disjoint-$B_1$ floor, exact tiny certificates) and Tier B within-family 10th-percentile quantile floors $\hat{L}_p^{\text{ach}}$ calibrated conditionally on structural features (never using practice-set marginal family proportions). Three hardware queues (GPU, Heavy-CPU, Fast-CPU) dispatch `(puzzle, operator)` arms via discounted Gamma-Poisson Thompson Sampling:
+`slpebble-orchestrator` computes Tier A certified hard lower bounds combining required targets $h_1$, bounded squaring-growth horizon $h_2$, and disjoint one-/two-step reachability $h_3$:
 
-$$
+```math
+\text{hard\_lb}(p) = \max(h_1, h_2, h_3), \qquad h_3 \ge h_1 + \mathbb{I}[T_{\text{req}} \cap F_1(S_0) = \emptyset].
+```
+
+Tier B fits regularized 10th-percentile quantile weights ($\tau = 0.10$, $\lambda = 10^{-3}$) strictly within each puzzle family over six non-negative RMS-scaled structural features ($`n_{\text{req}}`$, $`n_{\text{req}} \cdot \bar{b}/60`$, coprime rank, $`(1 - f_{\text{smooth}}) n_{\text{req}}`$, $`\mathbb{I}[\text{is\_tight}] n_{\text{req}}`$, and $`\bar{b}/60`$), preventing marginal practice-set family proportions from biasing scored headroom estimates.
+
+Three hardware worker queues (`FastCpu`, `HeavyCpu`, `Gpu`) dispatch `(puzzle, arm)` pairs over nine arms via non-stationary discounted Gamma-Poisson Thompson Sampling:
+
+```math
 \alpha_{p,m} \leftarrow \gamma_m \alpha_{p,m} + (1 - \gamma_m)\alpha_{p,m}^{\text{floor}} + \Delta L, \qquad \beta_{p,m} \leftarrow \gamma_m \beta_{p,m} + (1 - \gamma_m)\beta_{p,m}^{(0)} + c,
-$$
+```
 
-sampling $\tilde{\lambda}_{p,m} \sim \text{Gamma}(\alpha_{p,m}, \text{scale} = 1 / \beta_{p,m})$, scaled by lineage-novelty freshness reheating $F(\nu_{p,m}) = 1 + \theta_{\text{fresh}} e^{-t_{\text{spent}}/\tau}$ and precondition indicators, with 50/50 delayed provenance credit splitting when CP-SAT selects operator-discovered hyperedges. Rolling atomic exports run automatically after every batch of $\ge 5$ instructions saved and pass dual verification.
+with $\gamma_m \in \{0.88, 0.90, 0.92, 0.94\}$. Candidates are scored by drawing $\tilde{\lambda}_{p,m} \sim \text{Gamma}(\alpha_{p,m}, \text{scale} = 1 / \beta_{p,m})$ and multiplying by lineage-novelty freshness reheating and achievable headroom potential:
+
+```math
+S_{p,m} = \tilde{\lambda}_{p,m} \cdot \left(1 + \theta_{\text{fresh}} \cdot \text{clamp}(\nu_{p,m}, 0, 2) \cdot e^{-\text{age} / \max(\tau_{\text{fresh}}, 1)}\right) \cdot \max(\text{gap}_p, 0.5)^{0.35},
+```
+
+with defaults $\theta_{\text{fresh}} = 0.45$, $\tau_{\text{fresh}} = 8.0$, and `OPERATOR_VERSION = 1` guarding stale persisted posteriors. Precondition gates disable saturated (`bkp <= hard_lb`) or novelty-exhausted arms, while `split_delayed_credit` assigns `50%` of each BKP reduction directly to the winning arm and distributes `50%` proportionally across earlier arms whose canonical edges survived into the winning DAG.

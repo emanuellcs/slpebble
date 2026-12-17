@@ -1,4 +1,4 @@
-//! Ring 3 criterion micro-benchmark for 64-bit factorization near 10^18.
+//! Criterion benchmark for 64-bit factorization near 10^18.
 
 use std::hint::black_box;
 

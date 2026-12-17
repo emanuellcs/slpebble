@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata from this file."
+title: "SLPebble"
+type: software
+version: "0.1.0"
+date-released: "2026-12-17"
+license: "Apache-2.0"
+repository-code: "https://github.com/emanuellcs/slpebble"
+abstract: "A Rust solver for minimum-length, bounded-register arithmetic straight-line program synthesis, combining canonical SSA Value-DAG discovery, read-before-write black pebbling, factorization-augmented CPU and feature-gated CUDA meet-in-the-middle search, memetic large neighborhood search with value-guarded equality saturation, exact Steiner-DAG hypergraph recombination, and non-stationary Gamma-Poisson Thompson sampling."
+keywords:
+  - "straight-line programs"
+  - "addition chains"
+  - "black pebbling"
+  - "register allocation"
+  - "combinatorial optimization"
+  - "CP-SAT"
+  - "large neighborhood search"
+  - "meet-in-the-middle"
+  - "equality saturation"
+  - "rust"
+authors:
+  - family-names: "Silva"
+    given-names: "Emanuel Lázaro Custódio"

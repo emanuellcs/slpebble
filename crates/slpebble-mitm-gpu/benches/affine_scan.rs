@@ -1,4 +1,4 @@
-//! Ring 3 criterion benchmark for 60-bit Granlund-Montgomery blocked-Bloom CPU affine scanning.
+//! Criterion benchmark for 60-bit Granlund-Montgomery blocked-Bloom CPU affine scanning.
 
 use std::hint::black_box;
 

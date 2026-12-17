@@ -1,4 +1,4 @@
-//! `SLPebble` CLI entrypoint (baseline lift, Layer 1 construction, practice scorecard, export, stats).
+//! CLI entrypoint for `SLPebble` construction, recombination, LNS, calibration, campaigns, and export.
 
 use std::path::PathBuf;
 

@@ -1,4 +1,4 @@
-//! Ring 3 criterion benchmarks for `F1+F2` frontier building and `fast_repair` synthesis.
+//! Criterion benchmarks for `F1+F2` frontier building and `fast_repair` synthesis.
 
 use std::hint::black_box;
 

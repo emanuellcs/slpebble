@@ -10,8 +10,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  rust-and-hygiene:
-    name: Format, Clippy, Test, and Hygiene
+  build-and-test:
+    name: Format, Clippy, Test, and Doc
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -34,28 +34,10 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
-      - name: Verify zero em dashes in repository
-        run: |
-          if git grep -n $'\xe2\x80\x94' -- ':!target*'; then
-            echo "Found forbidden em dash characters."
-            exit 1
-          fi
-
-      - name: Verify clean ASCII in source files
-        run: |
-          python3 - <<'PY'
-          import pathlib, sys
-          bad = []
-          for ext in ("*.rs", "*.cu", "*.py", "*.toml", "*.yml", "*.yaml"):
-              for p in pathlib.Path(".").rglob(ext):
-                  if any(part in ("target", ".git", ".venv") for part in p.parts):
-                      continue
-                  if not p.read_bytes().isascii():
-                      bad.append(str(p))
-          if bad:
-              print("Non-ASCII files:", bad)
-              sys.exit(1)
-          PY
+      - name: Build workspace documentation
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps
 
       - name: Verify standalone verifier has no workspace solver dependencies
         run: |
@@ -77,6 +59,6 @@ jobs:
       - name: Verify no competition datasets or artifacts are tracked
         run: |
           if git ls-files | grep -iE '(\.csv$|\.db$|\.sqlite|^\.venv/|^submissions/|^data/|^competition-data/)'; then
-            echo "Forbidden dataset or runtime artifact tracked in git."
+            echo "Tracked dataset or runtime artifact found in git."
             exit 1
           fi

@@ -19,6 +19,7 @@ struct ReadyKey {
 }
 
 /// Target representation for GVN/CSE node unification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum MergeTarget {
     Existing(usize),
     NewRoot(Reg),
@@ -82,7 +83,9 @@ impl ValueDag {
             if root_map.contains_key(&val) {
                 continue;
             }
-            if let Ok(reg) = Reg::new(idx as u8) {
+            if let Ok(idx_u8) = u8::try_from(idx)
+                && let Ok(reg) = Reg::new(idx_u8)
+            {
                 let id = dag.push_root(val, reg);
                 root_map.insert(val, id);
             }
@@ -167,6 +170,12 @@ impl ValueDag {
 
     /// Recomputes `multi_instance`, `value_hash`, and `edge_hash` from current nodes.
     pub fn recompute_hashes(&mut self) {
+        let mut root_vals = HashSet::new();
+        for n in &self.nodes {
+            if matches!(n.kind, NodeKind::Root { .. }) {
+                root_vals.insert(n.val);
+            }
+        }
         let mut seen_vals = HashSet::new();
         let mut v_hash = 0u64;
         let mut e_hash = 0u64;
@@ -176,6 +185,9 @@ impl ValueDag {
             if let NodeKind::Op { op, left, right } = n.kind {
                 if seen_vals.insert(n.val) {
                     v_hash ^= zobrist::value_token(n.val);
+                    if root_vals.contains(&n.val) {
+                        has_dup = true;
+                    }
                 } else {
                     has_dup = true;
                 }
@@ -227,17 +239,22 @@ impl ValueDag {
         puzzle: &Puzzle,
         guard: Option<&dyn Fn(&Self) -> bool>,
     ) -> Result<(), VerifyError> {
+        let was_multi = self.multi_instance;
         self.normalize_roots_and_ops(puzzle);
         self.dce_and_compact(puzzle)?;
 
-        let run_cse_and_dom = guard.is_some() || !self.multi_instance;
+        let run_cse_and_dom = guard.is_some() || !was_multi;
         if run_cse_and_dom {
             loop {
                 let prev_ops = self.op_count();
+                let prev_nodes = self.nodes.len();
                 let prev_hash = self.edge_hash;
                 self.cse_pass(puzzle, guard)?;
                 self.root_dominance_pass(puzzle, guard)?;
-                if self.op_count() == prev_ops && self.edge_hash == prev_hash {
+                if self.op_count() == prev_ops
+                    && self.nodes.len() == prev_nodes
+                    && self.edge_hash == prev_hash
+                {
                     break;
                 }
             }
@@ -251,7 +268,9 @@ impl ValueDag {
     fn normalize_roots_and_ops(&mut self, puzzle: &Puzzle) {
         let mut val_to_min_reg: HashMap<u64, Reg> = HashMap::new();
         for (idx, &val) in puzzle.starting_values.iter().enumerate() {
-            if let Ok(reg) = Reg::new(idx as u8) {
+            if let Ok(idx_u8) = u8::try_from(idx)
+                && let Ok(reg) = Reg::new(idx_u8)
+            {
                 val_to_min_reg.entry(val).or_insert(reg);
             }
         }
@@ -298,7 +317,6 @@ impl ValueDag {
             return Ok(());
         }
 
-        let anc_counts = self.compute_ancestor_counts();
         let mut val_to_nodes: HashMap<u64, Vec<usize>> = HashMap::new();
         for (idx, node) in self.nodes.iter().enumerate() {
             val_to_nodes.entry(node.val).or_default().push(idx);
@@ -310,25 +328,32 @@ impl ValueDag {
 
         let mut live = vec![false; n];
         let mut stack = Vec::new();
+        let mut anc_counts: Option<Vec<usize>> = None;
 
         for target in ordered_targets {
             let candidates = val_to_nodes
                 .get(&target)
                 .ok_or_else(|| VerifyError::UncoveredTargets(vec![target]))?;
 
-            let mut best_idx = candidates[0];
-            let mut best_cost = usize::MAX;
-            for &cand in candidates {
-                if live[cand] {
-                    best_idx = cand;
-                    break;
+            let best_idx = if candidates.len() == 1 {
+                candidates[0]
+            } else if let Some(&already_live) = candidates.iter().find(|&&c| live[c]) {
+                already_live
+            } else {
+                let anc = anc_counts.get_or_insert_with(|| self.compute_ancestor_op_counts());
+                let mut best = candidates[0];
+                let mut best_cost = (usize::MAX, usize::MAX);
+                for &cand in candidates {
+                    let cost = self.count_unmarked_op_ancestors(cand, &live);
+                    if (cost.0, anc[cand], cost.1, cand)
+                        < (best_cost.0, anc[best], best_cost.1, best)
+                    {
+                        best_cost = cost;
+                        best = cand;
+                    }
                 }
-                let cost = self.count_unmarked_ancestors(cand, &live);
-                if (cost, anc_counts[cand], cand) < (best_cost, anc_counts[best_idx], best_idx) {
-                    best_cost = cost;
-                    best_idx = cand;
-                }
-            }
+                best
+            };
 
             if !live[best_idx] {
                 live[best_idx] = true;
@@ -349,22 +374,29 @@ impl ValueDag {
         self.compact_subset(&live)
     }
 
-    fn count_unmarked_ancestors(&self, start: usize, live: &[bool]) -> usize {
+    /// Returns `(unmarked_op_ancestors, unmarked_root_ancestors)` reachable from `start`.
+    fn count_unmarked_op_ancestors(&self, start: usize, live: &[bool]) -> (usize, usize) {
         if live[start] {
-            return 0;
+            return (0, 0);
         }
         let mut seen = HashSet::new();
         let mut stack = vec![start];
+        let mut op_count = 0usize;
+        let mut root_count = 0usize;
         while let Some(cur) = stack.pop() {
             if live[cur] || !seen.insert(cur) {
                 continue;
             }
-            if let NodeKind::Op { left, right, .. } = self.nodes[cur].kind {
-                stack.push(left.index());
-                stack.push(right.index());
+            match self.nodes[cur].kind {
+                NodeKind::Root { .. } => root_count += 1,
+                NodeKind::Op { left, right, .. } => {
+                    op_count += 1;
+                    stack.push(left.index());
+                    stack.push(right.index());
+                }
             }
         }
-        seen.len()
+        (op_count, root_count)
     }
 
     fn compact_subset(&mut self, live: &[bool]) -> Result<(), VerifyError> {
@@ -479,28 +511,50 @@ impl ValueDag {
         Ok(())
     }
 
-    /// Computes exact ancestor set cardinality per node in topological order.
-    fn compute_ancestor_counts(&self) -> Vec<usize> {
+    /// Computes exact inclusive ancestor `Op` node count per node (roots count as 0).
+    fn compute_ancestor_op_counts(&self) -> Vec<usize> {
         let n = self.nodes.len();
-        let words = n.div_ceil(64);
-        let mut bitsets = vec![0u64; n * words];
-        let mut counts = vec![0usize; n];
-
-        for i in 0..n {
-            let base = i * words;
-            bitsets[base + (i >> 6)] |= 1u64 << (i & 63);
-            if let NodeKind::Op { left, right, .. } = self.nodes[i].kind {
-                let l_base = left.index() * words;
-                let r_base = right.index() * words;
-                for w in 0..words {
-                    bitsets[base + w] |= bitsets[l_base + w] | bitsets[r_base + w];
-                }
+        let mut op_idx_of = vec![usize::MAX; n];
+        let mut op_count = 0usize;
+        for (i, node) in self.nodes.iter().enumerate() {
+            if matches!(node.kind, NodeKind::Op { .. }) {
+                op_idx_of[i] = op_count;
+                op_count += 1;
             }
-            let ones: u32 = bitsets[base..base + words]
-                .iter()
-                .map(|w| w.count_ones())
-                .sum();
-            counts[i] = ones as usize;
+        }
+        let mut counts = vec![0usize; n];
+        if op_count == 0 {
+            return counts;
+        }
+
+        let words = op_count.div_ceil(64);
+        let mut bitsets = vec![0u64; op_count * words];
+
+        for (i, node) in self.nodes.iter().enumerate() {
+            if let NodeKind::Op { left, right, .. } = node.kind {
+                let oi = op_idx_of[i];
+                let base = oi * words;
+                bitsets[base + (oi >> 6)] |= 1u64 << (oi & 63);
+                let lo = op_idx_of[left.index()];
+                if lo != usize::MAX {
+                    let l_base = lo * words;
+                    for w in 0..words {
+                        bitsets[base + w] |= bitsets[l_base + w];
+                    }
+                }
+                let ro = op_idx_of[right.index()];
+                if ro != usize::MAX && ro != lo {
+                    let r_base = ro * words;
+                    for w in 0..words {
+                        bitsets[base + w] |= bitsets[r_base + w];
+                    }
+                }
+                let ones: u32 = bitsets[base..base + words]
+                    .iter()
+                    .map(|w| w.count_ones())
+                    .sum();
+                counts[i] = ones as usize;
+            }
         }
         counts
     }
@@ -514,13 +568,17 @@ impl ValueDag {
     ) -> Result<(), VerifyError> {
         let mut start_min_reg: HashMap<u64, Reg> = HashMap::new();
         for (idx, &val) in puzzle.starting_values.iter().enumerate() {
-            if let Ok(reg) = Reg::new(idx as u8) {
+            if let Ok(idx_u8) = u8::try_from(idx)
+                && let Ok(reg) = Reg::new(idx_u8)
+            {
                 start_min_reg.entry(val).or_insert(reg);
             }
         }
 
+        let mut visited_states: HashSet<(usize, usize, u64)> = HashSet::new();
+        visited_states.insert((self.op_count(), self.nodes.len(), self.edge_hash));
+
         loop {
-            let anc = self.compute_ancestor_counts();
             let mut groups: HashMap<u64, Vec<usize>> = HashMap::new();
             let mut existing_root_by_val: HashMap<u64, usize> = HashMap::new();
             for (idx, node) in self.nodes.iter().enumerate() {
@@ -530,8 +588,25 @@ impl ValueDag {
                 }
             }
 
+            let needs_anc = groups.values().any(|ids| ids.len() > 1);
+            let has_new_root = groups.keys().any(|val| {
+                start_min_reg.contains_key(val) && !existing_root_by_val.contains_key(val)
+            });
+            if !needs_anc && !has_new_root {
+                break;
+            }
+
+            let anc = if needs_anc {
+                Some(self.compute_ancestor_op_counts())
+            } else {
+                None
+            };
+
+            let mut sorted_groups: Vec<(u64, Vec<usize>)> = groups.into_iter().collect();
+            sorted_groups.sort_unstable_by_key(|(val, _)| *val);
+
             let mut merges: Vec<(usize, MergeTarget)> = Vec::new();
-            for (val, mut ids) in groups {
+            for (val, mut ids) in sorted_groups {
                 if let Some(&reg) = start_min_reg.get(&val)
                     && !existing_root_by_val.contains_key(&val)
                 {
@@ -543,10 +618,11 @@ impl ValueDag {
                 if ids.len() <= 1 {
                     continue;
                 }
-                // Smaller ancestor count guarantees `keep` cannot depend on `dup`.
+                let anc_ref = anc.as_deref().unwrap_or(&[]);
+                // Smaller Op-ancestor count guarantees `keep` cannot depend on `dup`.
                 ids.sort_by_key(|&id| {
                     let is_op = usize::from(!matches!(self.nodes[id].kind, NodeKind::Root { .. }));
-                    (is_op, anc[id], id)
+                    (is_op, anc_ref[id], id)
                 });
                 let keep = ids[0];
                 for &dup in &ids[1..] {
@@ -556,6 +632,7 @@ impl ValueDag {
             if merges.is_empty() {
                 break;
             }
+            merges.sort_unstable();
 
             let apply = |pairs: &[(usize, &MergeTarget)]| -> Result<Self, VerifyError> {
                 let mut trial = self.clone();
@@ -591,10 +668,20 @@ impl ValueDag {
                         };
                     }
                 }
-                let all_live = vec![true; trial.nodes.len()];
+                let mut all_live = vec![true; trial.nodes.len()];
+                for &(dup, _) in pairs {
+                    all_live[dup] = false;
+                }
                 trial.compact_subset(&all_live)?;
                 trial.dce_and_compact(puzzle)?;
                 Ok(trial)
+            };
+
+            let is_strict_progress = |trial: &Self, cur: &Self| -> bool {
+                trial.op_count() < cur.op_count()
+                    || (trial.op_count() == cur.op_count()
+                        && (trial.nodes.len() < cur.nodes.len()
+                            || (trial.edge_hash != cur.edge_hash && trial.nodes != cur.nodes)))
             };
 
             if let Some(check) = guard {
@@ -602,7 +689,9 @@ impl ValueDag {
                     merges.iter().map(|(d, t)| (*d, t)).collect();
                 if all_refs.len() > 1
                     && let Ok(trial) = apply(&all_refs)
+                    && is_strict_progress(&trial, self)
                     && check(&trial)
+                    && visited_states.insert((trial.op_count(), trial.nodes.len(), trial.edge_hash))
                 {
                     *self = trial;
                     continue;
@@ -611,8 +700,13 @@ impl ValueDag {
                 let mut progressed = false;
                 for (dup, target) in &merges {
                     if let Ok(trial) = apply(&[(*dup, target)])
-                        && trial.op_count() <= self.op_count()
+                        && is_strict_progress(&trial, self)
                         && check(&trial)
+                        && visited_states.insert((
+                            trial.op_count(),
+                            trial.nodes.len(),
+                            trial.edge_hash,
+                        ))
                     {
                         *self = trial;
                         progressed = true;
@@ -625,7 +719,17 @@ impl ValueDag {
             } else {
                 let all_refs: Vec<(usize, &MergeTarget)> =
                     merges.iter().map(|(d, t)| (*d, t)).collect();
-                *self = apply(&all_refs)?;
+                let trial = apply(&all_refs)?;
+                if !is_strict_progress(&trial, self)
+                    || !visited_states.insert((
+                        trial.op_count(),
+                        trial.nodes.len(),
+                        trial.edge_hash,
+                    ))
+                {
+                    break;
+                }
+                *self = trial;
             }
         }
         Ok(())
@@ -641,7 +745,8 @@ impl ValueDag {
         let mut seen_start_vals = HashSet::new();
         for (idx, &val) in puzzle.starting_values.iter().enumerate() {
             if seen_start_vals.insert(val)
-                && let Ok(reg) = Reg::new(idx as u8)
+                && let Ok(idx_u8) = u8::try_from(idx)
+                && let Ok(reg) = Reg::new(idx_u8)
             {
                 unique_starts.push((reg, val));
             }
@@ -650,25 +755,37 @@ impl ValueDag {
             return Ok(());
         }
 
-        let mut one_step: HashMap<u64, (Op, Reg, Reg)> = HashMap::new();
+        let mut one_step: HashMap<u64, Vec<(Op, Reg, Reg)>> = HashMap::new();
         for &(ra, va) in &unique_starts {
             for &(rb, vb) in &unique_starts {
                 for op in [Op::Add, Op::Sub, Op::Mul, Op::Div] {
                     if let Some(res) = checked_apply(op, va, vb, puzzle.value_limit) {
-                        one_step
-                            .entry(res)
-                            .and_modify(|existing| {
-                                if ra == rb && existing.1 != existing.2 {
-                                    *existing = (op, ra, rb);
-                                }
-                            })
-                            .or_insert((op, ra, rb));
+                        let (ca, cb) = if op.is_commutative() && ra > rb {
+                            (rb, ra)
+                        } else {
+                            (ra, rb)
+                        };
+                        let entry = one_step.entry(res).or_default();
+                        let cand = (op, ca, cb);
+                        if !entry.contains(&cand) {
+                            entry.push(cand);
+                        }
                     }
                 }
             }
         }
+        if one_step.is_empty() {
+            return Ok(());
+        }
 
         loop {
+            let mut live_roots_mask = 0u64;
+            for node in &self.nodes {
+                if let NodeKind::Root { reg } = node.kind {
+                    live_roots_mask |= 1u64 << reg.index();
+                }
+            }
+
             let mut improved = false;
             for idx in 0..self.nodes.len() {
                 let node = self.nodes[idx];
@@ -681,53 +798,75 @@ impl ValueDag {
                 if already_root_pair {
                     continue;
                 }
-                let Some(&(op_r, ra, rb)) = one_step.get(&node.val) else {
+                let Some(recipes) = one_step.get(&node.val) else {
                     continue;
                 };
 
-                let mut trial = self.clone();
-                let mut root_by_reg: HashMap<Reg, NodeId> = HashMap::new();
-                for (n_idx, n) in trial.nodes.iter().enumerate() {
-                    if let NodeKind::Root { reg } = n.kind {
-                        root_by_reg.insert(reg, NodeId(n_idx as u32));
-                    }
-                }
-                let ensure_root = |r: Reg, d: &mut ValueDag, map: &mut HashMap<Reg, NodeId>| {
-                    if let Some(&id) = map.get(&r) {
-                        id
+                let mut ranked = recipes.clone();
+                ranked.sort_unstable_by_key(|&(op, ra, rb)| {
+                    let add_a = u8::from((live_roots_mask & (1u64 << ra.index())) == 0);
+                    let add_b = if ra == rb {
+                        0
                     } else {
-                        let id = d.push_root(puzzle.starting_values[r.index()], r);
-                        map.insert(r, id);
-                        id
-                    }
-                };
-                let ida = ensure_root(ra, &mut trial, &mut root_by_reg);
-                let idb = ensure_root(rb, &mut trial, &mut root_by_reg);
-                let (cl, cr) = trial.canonical_operands(op_r, ida, idb);
-                trial.nodes[idx].kind = NodeKind::Op {
-                    op: op_r,
-                    left: cl,
-                    right: cr,
-                };
-                let all_live = vec![true; trial.nodes.len()];
-                trial.compact_subset(&all_live)?;
-                trial.dce_and_compact(puzzle)?;
+                        u8::from((live_roots_mask & (1u64 << rb.index())) == 0)
+                    };
+                    (
+                        add_a + add_b,
+                        u8::from(ra != rb),
+                        op as u8,
+                        ra.raw(),
+                        rb.raw(),
+                    )
+                });
 
-                let better = trial.op_count() < self.op_count()
-                    || (guard.is_some()
-                        && trial.op_count() == self.op_count()
-                        && trial.bit_sum() < self.bit_sum());
-                if !better {
-                    continue;
+                for (op_r, ra, rb) in ranked {
+                    let mut trial = self.clone();
+                    let mut root_by_reg: HashMap<Reg, NodeId> = HashMap::new();
+                    for (n_idx, n) in trial.nodes.iter().enumerate() {
+                        if let NodeKind::Root { reg } = n.kind {
+                            root_by_reg.insert(reg, NodeId(n_idx as u32));
+                        }
+                    }
+                    let ensure_root = |r: Reg, d: &mut ValueDag, map: &mut HashMap<Reg, NodeId>| {
+                        if let Some(&id) = map.get(&r) {
+                            id
+                        } else {
+                            let id = d.push_root(puzzle.starting_values[r.index()], r);
+                            map.insert(r, id);
+                            id
+                        }
+                    };
+                    let ida = ensure_root(ra, &mut trial, &mut root_by_reg);
+                    let idb = ensure_root(rb, &mut trial, &mut root_by_reg);
+                    let (cl, cr) = trial.canonical_operands(op_r, ida, idb);
+                    trial.nodes[idx].kind = NodeKind::Op {
+                        op: op_r,
+                        left: cl,
+                        right: cr,
+                    };
+                    let all_live = vec![true; trial.nodes.len()];
+                    trial.compact_subset(&all_live)?;
+                    trial.dce_and_compact(puzzle)?;
+
+                    let better = trial.op_count() < self.op_count()
+                        || (guard.is_some()
+                            && trial.op_count() == self.op_count()
+                            && trial.bit_sum() < self.bit_sum());
+                    if !better {
+                        continue;
+                    }
+                    if let Some(check) = guard
+                        && !check(&trial)
+                    {
+                        continue;
+                    }
+                    *self = trial;
+                    improved = true;
+                    break;
                 }
-                if let Some(check) = guard
-                    && !check(&trial)
-                {
-                    continue;
+                if improved {
+                    break;
                 }
-                *self = trial;
-                improved = true;
-                break;
             }
             if !improved {
                 break;

@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
+use hashbrown::HashSet;
 use serde::Deserialize;
 
 use crate::types::{DesignTier, Family, LinearProgram, PracticePuzzle, Puzzle, VerifyError};
@@ -61,9 +62,16 @@ fn parse_puzzle_fields(
 pub fn load_puzzles_csv(path: &Path) -> Result<Vec<Puzzle>, VerifyError> {
     let file = File::open(path)?;
     let mut reader = csv::Reader::from_reader(BufReader::new(file));
+    let mut seen_ids = HashSet::new();
     let mut out = Vec::new();
     for rec in reader.deserialize::<RawPuzzleRow>() {
         let row = rec?;
+        if !seen_ids.insert(row.id.clone()) {
+            return Err(VerifyError::InvalidPuzzleSpec(format!(
+                "duplicate puzzle id: {}",
+                row.id
+            )));
+        }
         out.push(parse_puzzle_fields(
             row.id,
             &row.starting_values,
@@ -79,9 +87,16 @@ pub fn load_puzzles_csv(path: &Path) -> Result<Vec<Puzzle>, VerifyError> {
 pub fn load_practice_puzzles_csv(path: &Path) -> Result<Vec<PracticePuzzle>, VerifyError> {
     let file = File::open(path)?;
     let mut reader = csv::Reader::from_reader(BufReader::new(file));
+    let mut seen_ids = HashSet::new();
     let mut out = Vec::new();
     for rec in reader.deserialize::<RawPracticeRow>() {
         let row = rec?;
+        if !seen_ids.insert(row.id.clone()) {
+            return Err(VerifyError::InvalidPuzzleSpec(format!(
+                "duplicate puzzle id: {}",
+                row.id
+            )));
+        }
         let puzzle = parse_puzzle_fields(
             row.id,
             &row.starting_values,

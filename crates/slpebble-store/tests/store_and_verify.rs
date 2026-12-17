@@ -1,9 +1,10 @@
 //! Integration tests for `slpebble-store` WAL persistence, rkyv+zstd codecs, and CSV export.
 
 use slpebble_core::{
-    CandidateDag, Instruction, LinearProgram, Op, Puzzle, Reg, lift_program_to_dag,
+    CandidateDag, DesignTier, Family, Instruction, LinearProgram, Op, PracticePuzzle, Puzzle, Reg,
+    lift_program_to_dag,
 };
-use slpebble_store::{Store, decode_dag, encode_dag};
+use slpebble_store::{HypergraphBridge, Store, decode_dag, encode_dag};
 use tempfile::TempDir;
 
 #[test]
@@ -79,4 +80,42 @@ fn wal_bkp_promotion_codec_and_export_round_trip() {
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].0, "example_0001");
     assert_eq!(loaded[0].1.len(), 4);
+
+    let puzzles = store.load_puzzles(Some(false)).unwrap();
+    assert_eq!(puzzles.len(), 1);
+    assert_eq!(puzzles[0].0.id, "example_0001");
+    assert_eq!(puzzles[0].1, 4);
+
+    let elites = store.load_elites(&puzzle.id, 10).unwrap();
+    assert_eq!(elites.len(), 1);
+    assert_eq!(elites[0].op_count, 4);
+    assert_eq!(elites[0].provenance, "best");
+
+    let bridges = vec![HypergraphBridge {
+        op: Op::Add,
+        left_val: 1,
+        right_val: 2,
+        result_val: 3,
+        provenance: "test_bridge".to_owned(),
+    }];
+    assert_eq!(store.insert_bridges(&puzzle.id, &bridges).unwrap(), 1);
+    assert_eq!(store.insert_bridges(&puzzle.id, &bridges).unwrap(), 0);
+    let loaded_bridges = store.load_bridges(&puzzle.id).unwrap();
+    assert_eq!(loaded_bridges, bridges);
+
+    let pp = PracticePuzzle {
+        puzzle: Puzzle {
+            id: "practice_0001".to_owned(),
+            starting_values: vec![2],
+            targets: vec![4],
+            value_limit: 100,
+            registers: 48,
+        },
+        family: Family::Tiny,
+        design_tier: DesignTier::Easy,
+        lower_bound: 1,
+    };
+    store.upsert_practice_puzzle(&pp).unwrap();
+    let loaded_pp = store.load_practice_puzzles().unwrap();
+    assert_eq!(loaded_pp, vec![pp]);
 }

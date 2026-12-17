@@ -14,20 +14,20 @@ enum SpikeRule {
     PeakBiased { seed: u64 },
 }
 
-struct DagMeta {
-    n: usize,
-    op_count: usize,
-    is_op: Vec<bool>,
-    init_rem_uses: Vec<u32>,
-    init_unsched_preds: Vec<u8>,
+pub(crate) struct DagMeta {
+    pub(crate) n: usize,
+    pub(crate) op_count: usize,
+    pub(crate) is_op: Vec<bool>,
+    pub(crate) init_rem_uses: Vec<u32>,
+    pub(crate) init_unsched_preds: Vec<u8>,
     consumer_offsets: Vec<u32>,
     consumer_data: Vec<u32>,
-    ershov: Vec<u32>,
+    pub(crate) ershov: Vec<u32>,
     cone_info: Option<(Vec<usize>, Vec<usize>)>,
 }
 
 impl DagMeta {
-    fn from_dag(dag: &ValueDag) -> Self {
+    pub(crate) fn from_dag(dag: &ValueDag) -> Self {
         let n = dag.nodes.len();
         let mut is_op = vec![false; n];
         let mut op_count = 0usize;
@@ -100,7 +100,7 @@ impl DagMeta {
     }
 
     #[inline]
-    fn consumers(&self, node: usize) -> &[u32] {
+    pub(crate) fn consumers(&self, node: usize) -> &[u32] {
         let start = self.consumer_offsets[node] as usize;
         let end = self.consumer_offsets[node + 1] as usize;
         &self.consumer_data[start..end]
@@ -160,7 +160,7 @@ const fn splitmix(mut x: u64) -> u64 {
 }
 
 #[inline]
-fn cascade_score(
+pub(crate) fn cascade_score(
     dag: &ValueDag,
     meta: &DagMeta,
     rem_uses: &[u32],

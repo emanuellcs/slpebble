@@ -7,7 +7,10 @@ use std::io::BufWriter;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use slpebble_core::{CandidateDag, LinearProgram, PracticePuzzle, Puzzle, VerifyError};
+use slpebble_core::{
+    CandidateDag, DesignTier, Family, LinearProgram, Op, PracticePuzzle, Puzzle, ValueDag,
+    VerifyError,
+};
 use thiserror::Error;
 
 pub use codec::{decode_dag, encode_dag};
@@ -124,6 +127,79 @@ pub struct ExportSummary {
     pub total_ops: usize,
     /// Largest JSON UTF-8 cell byte count exported.
     pub max_cell_bytes: usize,
+}
+
+/// Decoded snapshot loaded from `elite_archive`.
+#[derive(Clone, Debug)]
+pub struct StoredElite {
+    /// Decompressed canonical or multi-instance `ValueDag`.
+    pub dag: ValueDag,
+    /// Recorded operation count.
+    pub op_count: usize,
+    /// Recorded peak register usage.
+    pub peak_regs: u8,
+    /// Intermediate bit sum.
+    pub bit_sum: u64,
+    /// Discovery operator or seed identifier.
+    pub provenance: String,
+    /// Value-level Zobrist hash.
+    pub value_hash: u64,
+    /// Edge-level Zobrist hash.
+    pub edge_hash: u64,
+}
+
+/// Persisted cross-candidate bridge operation in `hypergraph_bridges`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HypergraphBridge {
+    /// Arithmetic operator.
+    pub op: Op,
+    /// Left input integer value.
+    pub left_val: u64,
+    /// Right input integer value.
+    pub right_val: u64,
+    /// Output value.
+    pub result_val: u64,
+    /// Origin annotation.
+    pub provenance: String,
+}
+
+const fn op_to_i64(op: Op) -> i64 {
+    match op {
+        Op::Add => 0,
+        Op::Sub => 1,
+        Op::Mul => 2,
+        Op::Div => 3,
+    }
+}
+
+fn i64_to_op(code: i64) -> Option<Op> {
+    match code {
+        0 => Some(Op::Add),
+        1 => Some(Op::Sub),
+        2 => Some(Op::Mul),
+        3 => Some(Op::Div),
+        _ => None,
+    }
+}
+
+fn parse_family(s: &str) -> Option<Family> {
+    match s {
+        "independent" => Some(Family::Independent),
+        "shared" => Some(Family::Shared),
+        "multiplicative" => Some(Family::Multiplicative),
+        "mixed" => Some(Family::Mixed),
+        "tiny" => Some(Family::Tiny),
+        _ => None,
+    }
+}
+
+fn parse_design_tier(s: &str) -> Option<DesignTier> {
+    match s {
+        "easy" => Some(DesignTier::Easy),
+        "medium" => Some(DesignTier::Medium),
+        "hard" => Some(DesignTier::Hard),
+        _ => None,
+    }
 }
 
 /// SQLite WAL-backed persistence layer for puzzles, BKPs, elite archives, bridges, and bandit state.
@@ -419,5 +495,210 @@ impl Store {
             total_ops,
             max_cell_bytes,
         })
+    }
+
+    /// Loads stored puzzles filtered by `is_practice` (`None` returns all registered puzzles),
+    /// paired with their recorded `hard_lb`.
+    pub fn load_puzzles(
+        &self,
+        is_practice: Option<bool>,
+    ) -> Result<Vec<(Puzzle, usize)>, StoreError> {
+        let filter = match is_practice {
+            None => "",
+            Some(true) => " WHERE is_practice = 1",
+            Some(false) => " WHERE is_practice = 0",
+        };
+        let sql = format!(
+            "SELECT id, starting_values_json, targets_json, value_limit, registers, hard_lb
+             FROM puzzles{filter}
+             ORDER BY id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, sv_json, tg_json, vl, regs, hard_lb) = row?;
+            let puzzle = Puzzle {
+                id,
+                starting_values: serde_json::from_str(&sv_json)?,
+                targets: serde_json::from_str(&tg_json)?,
+                value_limit: vl.cast_unsigned(),
+                registers: u8::try_from(regs).unwrap_or(48),
+            };
+            out.push((puzzle, usize::try_from(hard_lb).unwrap_or(0)));
+        }
+        Ok(out)
+    }
+
+    /// Loads labeled practice puzzles registered in the database ordered by `id`.
+    pub fn load_practice_puzzles(&self) -> Result<Vec<PracticePuzzle>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, family, design_tier, starting_values_json, targets_json,
+                    value_limit, registers, hard_lb
+             FROM puzzles
+             WHERE is_practice = 1
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, fam_opt, tier_opt, sv_json, tg_json, vl, regs, hard_lb) = row?;
+            let family = fam_opt
+                .as_deref()
+                .and_then(parse_family)
+                .ok_or_else(|| StoreError::Codec(format!("invalid family for puzzle {id}")))?;
+            let design_tier = tier_opt
+                .as_deref()
+                .and_then(parse_design_tier)
+                .ok_or_else(|| StoreError::Codec(format!("invalid design_tier for puzzle {id}")))?;
+            let puzzle = Puzzle {
+                id,
+                starting_values: serde_json::from_str(&sv_json)?,
+                targets: serde_json::from_str(&tg_json)?,
+                value_limit: vl.cast_unsigned(),
+                registers: u8::try_from(regs).unwrap_or(48),
+            };
+            out.push(PracticePuzzle {
+                puzzle,
+                family,
+                design_tier,
+                lower_bound: usize::try_from(hard_lb).unwrap_or(0),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Loads up to `limit` compressed elite DAGs for `puzzle_id`, ordered best-first.
+    pub fn load_elites(
+        &self,
+        puzzle_id: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredElite>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT edge_hash, value_hash, op_count, peak_regs, bit_sum, provenance, dag_rkyv_zstd
+             FROM elite_archive
+             WHERE puzzle_id = ?1
+             ORDER BY op_count ASC, peak_regs ASC, bit_sum ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![puzzle_id, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Vec<u8>>(6)?,
+                ))
+            },
+        )?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (edge_h, val_h, op_c, peak, bsum, prov, blob) = row?;
+            let dag = decode_dag(&blob)?;
+            out.push(StoredElite {
+                dag,
+                op_count: usize::try_from(op_c).unwrap_or(0),
+                peak_regs: u8::try_from(peak).unwrap_or(u8::MAX),
+                bit_sum: bsum.cast_unsigned(),
+                provenance: prov,
+                value_hash: val_h.cast_unsigned(),
+                edge_hash: edge_h.cast_unsigned(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Inserts bridge hyperedges into `hypergraph_bridges`, ignoring duplicates.
+    pub fn insert_bridges(
+        &mut self,
+        puzzle_id: &str,
+        bridges: &[HypergraphBridge],
+    ) -> Result<usize, StoreError> {
+        if bridges.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO hypergraph_bridges (
+                    puzzle_id, op, left_val, right_val, result_val, provenance
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for b in bridges {
+                inserted += stmt.execute(params![
+                    puzzle_id,
+                    op_to_i64(b.op),
+                    b.left_val.cast_signed(),
+                    b.right_val.cast_signed(),
+                    b.result_val.cast_signed(),
+                    b.provenance,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    /// Loads stored cross-candidate hypergraph bridges for `puzzle_id`.
+    pub fn load_bridges(&self, puzzle_id: &str) -> Result<Vec<HypergraphBridge>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT op, left_val, right_val, result_val, provenance
+             FROM hypergraph_bridges
+             WHERE puzzle_id = ?1
+             ORDER BY result_val ASC, op ASC",
+        )?;
+        let rows = stmt.query_map(params![puzzle_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (op_code, l, r, res, provenance) = row?;
+            let op = i64_to_op(op_code)
+                .ok_or_else(|| StoreError::Codec(format!("invalid bridge op code {op_code}")))?;
+            out.push(HypergraphBridge {
+                op,
+                left_val: l.cast_unsigned(),
+                right_val: r.cast_unsigned(),
+                result_val: res.cast_unsigned(),
+                provenance,
+            });
+        }
+        Ok(out)
     }
 }

@@ -1,6 +1,6 @@
 # SLPebble
 
-`SLPebble` is a Rust solver for **Santa 2026 - The Elf Calculator**, synthesizing minimal-length bounded-register arithmetic straight-line programs over $\{+, -, \times, \div\}$ by decoupling canonical Static Single Assignment (SSA) Value-DAG discovery from read-before-write 48-register management.
+`SLPebble` is a Rust solver for **[Santa 2026 - The Elf Calculator](https://www.kaggle.com/competitions/santa-2026)**, synthesizing minimal-length bounded-register arithmetic straight-line programs over $\{+, -, \times, \div\}$ by decoupling canonical Static Single Assignment (SSA) Value-DAG discovery from read-before-write 48-register management.
 
 Key components of the solver architecture include:
 

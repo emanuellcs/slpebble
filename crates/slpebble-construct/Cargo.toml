@@ -15,6 +15,12 @@ slpebble-num.workspace = true
 slpebble-mitm-cpu.workspace = true
 slpebble-mitm-gpu.workspace = true
 slpebble-cpsat.workspace = true
+hashbrown.workspace = true
+rayon.workspace = true
+smallvec.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
 
 [lints]
 workspace = true

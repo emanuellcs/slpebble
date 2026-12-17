@@ -1,0 +1,568 @@
+//! Solver D (`independent`): multi-scale dictionary engineering, shared-radix Horner, and `AffineScanner`.
+
+use slpebble_core::{CandidateDag, Op, Puzzle};
+use slpebble_mitm_cpu::{
+    AffineScanner, FrontierScratch, MitmConfig, TargetScratch, ValLoc, b1_single, build_frontiers,
+    search_batch, search_target,
+};
+
+use crate::builder::{DagBuilder, compact_entropy_pool};
+use crate::fingerprint::PuzzleProfile;
+
+/// Computes scale-coverage target demand weights per bit-length bucket from `targets`.
+fn compute_scale_weights(targets: &[u64]) -> [f64; 64] {
+    let mut weights = [0.5f64; 64];
+    for &t in targets {
+        if t == 0 {
+            continue;
+        }
+        let b = (64 - t.leading_zeros()).min(63) as usize;
+        weights[b] += 2.0;
+        weights[b / 2] += 1.5;
+        if b >= 10 {
+            weights[b - 10] += 0.8;
+        }
+    }
+    weights
+}
+
+struct DictStepState<'a> {
+    remaining: &'a mut Vec<u64>,
+    active_pool: &'a mut Vec<u64>,
+    cached_bridges: Vec<slpebble_mitm_cpu::BridgeVote>,
+    dict_steps_added: usize,
+    scale_weights: [f64; 64],
+    tight_v: bool,
+    max_t: u64,
+}
+
+fn advance_dictionary_step(
+    builder: &mut DagBuilder<'_>,
+    state: &mut DictStepState<'_>,
+    max_budget: usize,
+    scanner: Option<&dyn AffineScanner>,
+    scratch: &mut FrontierScratch,
+) -> bool {
+    let value_limit = builder.puzzle.value_limit;
+    if state.active_pool.len() > 38 {
+        *state.active_pool = compact_entropy_pool(state.active_pool, value_limit, 34);
+    }
+
+    if state.dict_steps_added == 0 || state.dict_steps_added.is_multiple_of(4) {
+        let mut bridge_cfg = MitmConfig::fast_repair();
+        bridge_cfg.enable_bridges = true;
+        bridge_cfg.max_bridges = 8;
+        bridge_cfg.keep_alt_paths = 2;
+        bridge_cfg.max_b1_factorizations = 8;
+
+        let sample_end = state.remaining.len().min(12);
+        let batch_res = search_batch(
+            state.active_pool,
+            &state.remaining[..sample_end],
+            value_limit,
+            &bridge_cfg,
+            scratch,
+        );
+        state.cached_bridges = batch_res.bridges;
+
+        let mut solved_any = false;
+        for path in batch_res.paths.into_iter().flatten() {
+            if path.cost() <= 4 && builder.apply_path(&path) {
+                solved_any = true;
+                if state.active_pool.len() < 38 && !state.active_pool.contains(&path.target) {
+                    state.active_pool.push(path.target);
+                }
+            }
+        }
+        if solved_any {
+            state.remaining.retain(|&t| !builder.contains(t));
+            if state.remaining.is_empty() {
+                return false;
+            }
+            state.active_pool.sort_unstable();
+            state.active_pool.dedup();
+            build_frontiers(state.active_pool, value_limit, scratch);
+        }
+    } else {
+        build_frontiers(state.active_pool, value_limit, scratch);
+    }
+
+    let mut scanner_bonus_val: Option<u64> = None;
+    if let Some(sc) = scanner {
+        let f2_vals: Vec<u64> = scratch.f2.iter().take(65_536).map(|e| e.val).collect();
+        let u_cands: Vec<u64> = state
+            .active_pool
+            .iter()
+            .copied()
+            .filter(|&u| (2..=1_000_000).contains(&u))
+            .collect();
+        let hits = sc.scan_affine(&u_cands, &f2_vals, state.remaining, value_limit, 8);
+        if let Some(hit) = hits.first() {
+            scanner_bonus_val = Some(hit.v_val);
+        }
+    }
+
+    let mut best_f1_score = f64::NEG_INFINITY;
+    let mut best_f1_entry = None;
+
+    for entry in &scratch.f1 {
+        let val = entry.val;
+        if builder.contains(val) {
+            continue;
+        }
+        if state.tight_v && val > state.max_t && !state.remaining.contains(&val) {
+            continue;
+        }
+
+        let bucket = (64 - val.leading_zeros()).min(63) as usize;
+        let mut score = if scratch.pool_histogram.is_empty_bucket(val) {
+            3.2 * state.scale_weights[bucket]
+        } else {
+            0.05 * state.scale_weights[bucket]
+        };
+
+        if Some(val) == scanner_bonus_val {
+            score += 6.0;
+        }
+        if entry.op == Op::Mul && entry.left_val == entry.right_val {
+            score += 1.2;
+        }
+        if state.remaining.contains(&val) {
+            score += 1_000.0;
+        }
+
+        for &t in state.remaining.iter().take(16) {
+            for (u_val, _, _) in b1_single(t, val, value_limit) {
+                if scratch.is_in_pool(u_val) {
+                    score += 60.0;
+                } else if matches!(scratch.lookup(u_val), Some(ValLoc::F1(_))) {
+                    score += 12.0;
+                }
+            }
+            if val > 1 && t.is_multiple_of(val) {
+                score += 10.0;
+            }
+        }
+
+        if score > best_f1_score {
+            best_f1_score = score;
+            best_f1_entry = Some(*entry);
+        }
+    }
+
+    let top_bridge = state.cached_bridges.iter().find(|b| {
+        !builder.contains(b.value)
+            && (!state.tight_v || b.value <= state.max_t)
+            && state.dict_steps_added + usize::from(b.step_cost) <= max_budget
+    });
+
+    let applied = if let Some(br) = top_bridge
+        && f64::from(br.net_savings) * 2.5 >= best_f1_score
+    {
+        let steps = br.steps.clone();
+        let bval = br.value;
+        let cost = usize::from(br.step_cost);
+        let mut ok = true;
+        for &step in &steps {
+            if !builder.apply_step(step) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            state.dict_steps_added += cost;
+            if !state.active_pool.contains(&bval) {
+                state.active_pool.push(bval);
+            }
+            true
+        } else {
+            false
+        }
+    } else if let Some(f1_e) = best_f1_entry {
+        if builder.try_apply(f1_e.op, f1_e.left_val, f1_e.right_val) == Some(f1_e.val) {
+            state.dict_steps_added += 1;
+            if !state.active_pool.contains(&f1_e.val) {
+                state.active_pool.push(f1_e.val);
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if applied {
+        state.active_pool.sort_unstable();
+        state.active_pool.dedup();
+        state.remaining.retain(|&t| !builder.contains(t));
+    }
+    applied
+}
+
+fn finish_independent_residuals(
+    targets: &[u64],
+    builder: &mut DagBuilder<'_>,
+    scratch: &mut FrontierScratch,
+    tscratch: &mut TargetScratch,
+) {
+    let value_limit = builder.puzzle.value_limit;
+    let mut remaining: Vec<u64> = targets
+        .iter()
+        .copied()
+        .filter(|&t| !builder.contains(t) && t >= 1 && t <= value_limit)
+        .collect();
+    remaining.sort_unstable();
+    remaining.dedup();
+
+    let mut wave_cfg = MitmConfig::fast_repair();
+    wave_cfg.max_depth = 5;
+    wave_cfg.max_b1_factorizations = 24;
+    wave_cfg.enable_bridges = false;
+
+    for _ in 0..6 {
+        remaining.retain(|&t| !builder.contains(t));
+        if remaining.is_empty() {
+            break;
+        }
+        let active_pool = compact_entropy_pool(&builder.pool, value_limit, 36);
+        let res = search_batch(&active_pool, &remaining, value_limit, &wave_cfg, scratch);
+        let mut sorted_hits: Vec<_> = res.paths.into_iter().flatten().collect();
+        sorted_hits.sort_by_key(|p| (p.cost(), p.target));
+        let mut any = false;
+        for path in sorted_hits.into_iter().take(6) {
+            if builder.apply_path(&path) {
+                any = true;
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+
+    let _ = builder.finish_targets(targets, 38, scratch, tscratch);
+}
+
+/// Runs Solver D multi-scale dictionary expansion with budget `dict_budget` (`K`) into `builder`.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_independent_into(
+    targets: &[u64],
+    builder: &mut DagBuilder<'_>,
+    dict_budget: usize,
+    scanner: Option<&dyn AffineScanner>,
+    profile: &PuzzleProfile,
+    scratch: &mut FrontierScratch,
+    tscratch: &mut TargetScratch,
+) {
+    let value_limit = builder.puzzle.value_limit;
+    let mut remaining: Vec<u64> = targets
+        .iter()
+        .copied()
+        .filter(|&t| !builder.contains(t) && t >= 1 && t <= value_limit)
+        .collect();
+    remaining.sort_unstable();
+    remaining.dedup();
+    if remaining.is_empty() {
+        return;
+    }
+
+    let scale_weights = compute_scale_weights(&remaining);
+    let mut active_pool = compact_entropy_pool(&builder.pool, value_limit, 36);
+    let mut state = DictStepState {
+        remaining: &mut remaining,
+        active_pool: &mut active_pool,
+        cached_bridges: Vec::new(),
+        dict_steps_added: 0,
+        scale_weights,
+        tight_v: profile.is_tight,
+        max_t: builder.puzzle.max_target().max(1),
+    };
+
+    let mut empty_rounds = 0usize;
+    while state.dict_steps_added < dict_budget && !state.remaining.is_empty() && empty_rounds < 3 {
+        if advance_dictionary_step(builder, &mut state, dict_budget, scanner, scratch) {
+            empty_rounds = 0;
+        } else {
+            empty_rounds += 1;
+        }
+    }
+
+    finish_independent_residuals(targets, builder, scratch, tscratch);
+}
+
+/// Runs a single incremental Solver D pass up to `max_k`, finishing clones at each checkpoint `K`.
+#[must_use]
+pub fn solve_independent_portfolio_with(
+    puzzle: &Puzzle,
+    profile: &PuzzleProfile,
+    scanner: Option<&dyn AffineScanner>,
+    scratch: &mut FrontierScratch,
+    tscratch: &mut TargetScratch,
+) -> Vec<CandidateDag> {
+    let checkpoints: &[usize] = if puzzle.targets.len() <= 12 {
+        &[4, 10, 16]
+    } else {
+        &[4, 10, 16, 22, 28]
+    };
+    let max_budget = *checkpoints.last().unwrap_or(&4);
+
+    let mut builder = DagBuilder::new(puzzle);
+    let value_limit = puzzle.value_limit;
+    let mut remaining: Vec<u64> = puzzle
+        .required_targets()
+        .into_iter()
+        .filter(|&t| !builder.contains(t) && t >= 1 && t <= value_limit)
+        .collect();
+    if remaining.is_empty() {
+        return builder.finalize("solver_d_trivial").into_iter().collect();
+    }
+
+    let scale_weights = compute_scale_weights(&remaining);
+    let mut active_pool = compact_entropy_pool(&builder.pool, value_limit, 36);
+    let mut state = DictStepState {
+        remaining: &mut remaining,
+        active_pool: &mut active_pool,
+        cached_bridges: Vec::new(),
+        dict_steps_added: 0,
+        scale_weights,
+        tight_v: profile.is_tight,
+        max_t: puzzle.max_target().max(1),
+    };
+
+    let mut candidates = Vec::new();
+    let mut next_ckpt_idx = 0usize;
+    let mut empty_rounds = 0usize;
+
+    while next_ckpt_idx < checkpoints.len() && empty_rounds < 3 {
+        let ckpt = checkpoints[next_ckpt_idx];
+        while state.dict_steps_added < ckpt && !state.remaining.is_empty() && empty_rounds < 3 {
+            if advance_dictionary_step(&mut builder, &mut state, max_budget, scanner, scratch) {
+                empty_rounds = 0;
+            } else {
+                empty_rounds += 1;
+            }
+        }
+
+        let mut ckpt_builder = builder.clone();
+        finish_independent_residuals(&puzzle.targets, &mut ckpt_builder, scratch, tscratch);
+        if let Some(cand) = ckpt_builder.finalize(&format!("solver_d_dict_k{ckpt}")) {
+            candidates.push(cand);
+        }
+        next_ckpt_idx += 1;
+
+        if state.remaining.is_empty() {
+            break;
+        }
+    }
+
+    candidates
+}
+
+/// Runs Solver D multi-budget sweep (`K in [4, 10, 16, 22, 28]`) producing verified candidates.
+#[must_use]
+pub fn solve_independent_portfolio(
+    puzzle: &Puzzle,
+    profile: &PuzzleProfile,
+    scanner: Option<&dyn AffineScanner>,
+) -> Vec<CandidateDag> {
+    let mut scratch = FrontierScratch::new();
+    let mut tscratch = TargetScratch::default();
+    solve_independent_portfolio_with(puzzle, profile, scanner, &mut scratch, &mut tscratch)
+}
+
+fn synthesize_radix_limb(
+    limb: u64,
+    builder: &mut DagBuilder<'_>,
+    scratch: &FrontierScratch,
+    tscratch: &mut TargetScratch,
+) -> bool {
+    if limb == 0 {
+        return true;
+    }
+    if builder.contains(limb) {
+        return true;
+    }
+    if let Some(step) = builder.find_one_step_to(limb)
+        && builder.apply_step(step)
+    {
+        return true;
+    }
+    let limb_cfg = MitmConfig {
+        max_depth: 3,
+        exact_depth4: false,
+        enable_factorization: false,
+        max_divisors: 0,
+        max_b1_factorizations: 0,
+        enable_bridges: false,
+        max_bridges: 0,
+        keep_alt_paths: 1,
+    };
+    if let Some(path) = search_target(scratch, limb, &limb_cfg, tscratch)
+        && builder.apply_path(&path)
+    {
+        return true;
+    }
+    if limb >= 256 && builder.contains(256) {
+        let hi = limb >> 8;
+        let lo = limb & 255;
+        if synthesize_radix_limb(hi, builder, scratch, tscratch)
+            && synthesize_radix_limb(lo, builder, scratch, tscratch)
+            && let Some(shifted) = builder.try_apply(Op::Mul, hi, 256)
+        {
+            if lo == 0 {
+                return builder.contains(limb);
+            }
+            if builder.try_apply(Op::Add, shifted, lo) == Some(limb) {
+                return true;
+            }
+        }
+    }
+    if limb >= 16 && builder.contains(16) {
+        let hi = limb >> 4;
+        let lo = limb & 15;
+        if synthesize_radix_limb(hi, builder, scratch, tscratch)
+            && synthesize_radix_limb(lo, builder, scratch, tscratch)
+            && let Some(shifted) = builder.try_apply(Op::Mul, hi, 16)
+        {
+            if lo == 0 {
+                return builder.contains(limb);
+            }
+            if builder.try_apply(Op::Add, shifted, lo) == Some(limb) {
+                return true;
+            }
+        }
+    }
+    builder.synthesize_value_safe(limb, 0)
+}
+
+/// Fast shared-radix Horner portfolio across `radix in [256, 4096, 65536]`.
+///
+/// Zero transient overshoot: every intermediate prefix `acc * radix + limb <= target <= value_limit`.
+#[must_use]
+pub fn solve_radix_portfolio_with(
+    puzzle: &Puzzle,
+    scratch: &mut FrontierScratch,
+    tscratch: &mut TargetScratch,
+) -> Vec<CandidateDag> {
+    let mut candidates = Vec::new();
+    let required = puzzle.required_targets();
+    if required.is_empty() {
+        return candidates;
+    }
+
+    let seed_ops: &[(Op, u64, u64, u64)] = &[
+        (Op::Add, 1, 1, 2),
+        (Op::Add, 2, 1, 3),
+        (Op::Add, 2, 2, 4),
+        (Op::Add, 4, 1, 5),
+        (Op::Add, 4, 2, 6),
+        (Op::Add, 4, 4, 8),
+        (Op::Sub, 8, 1, 7),
+        (Op::Add, 8, 1, 9),
+        (Op::Add, 8, 2, 10),
+        (Op::Add, 8, 4, 12),
+        (Op::Add, 8, 8, 16),
+        (Op::Add, 16, 8, 24),
+        (Op::Add, 16, 16, 32),
+        (Op::Add, 32, 16, 48),
+        (Op::Add, 32, 32, 64),
+        (Op::Add, 64, 64, 128),
+        (Op::Add, 128, 128, 256),
+    ];
+
+    for &(bits, radix) in &[(8u32, 256u64), (12, 4_096), (16, 65_536)] {
+        if radix > puzzle.value_limit {
+            continue;
+        }
+        let mut builder = DagBuilder::new(puzzle);
+        if !builder.ensure_unit() {
+            continue;
+        }
+
+        for &(op, l, r, expect) in seed_ops {
+            if expect <= puzzle.value_limit && !builder.contains(expect) {
+                if builder.contains(l) && builder.contains(r) {
+                    let _ = builder.try_apply(op, l, r);
+                } else {
+                    let _ = builder.synthesize_value_safe(expect, 0);
+                }
+            }
+        }
+        if radix == 4_096 && !builder.contains(4_096) {
+            if builder.contains(64) {
+                let _ = builder.try_apply(Op::Mul, 64, 64);
+            } else {
+                let _ = builder.synthesize_value_safe(4_096, 0);
+            }
+        }
+        if radix == 65_536 && !builder.contains(65_536) {
+            if builder.contains(256) {
+                let _ = builder.try_apply(Op::Mul, 256, 256);
+            } else {
+                let _ = builder.synthesize_value_safe(65_536, 0);
+            }
+        }
+        if !builder.contains(radix) {
+            continue;
+        }
+
+        let dict_pool = compact_entropy_pool(&builder.pool, puzzle.value_limit, 32);
+        build_frontiers(&dict_pool, puzzle.value_limit, scratch);
+
+        let mut ok = true;
+        for &target in &required {
+            if builder.contains(target) {
+                continue;
+            }
+            if let Some(step) = builder.find_one_step_to(target)
+                && builder.apply_step(step)
+            {
+                continue;
+            }
+            let mut limbs = Vec::with_capacity(8);
+            let mut rem = target;
+            while rem > 0 {
+                limbs.push(rem % radix);
+                rem /= radix;
+            }
+            limbs.reverse();
+            let Some(&ms_limb) = limbs.first() else {
+                ok = false;
+                break;
+            };
+            if !synthesize_radix_limb(ms_limb, &mut builder, scratch, tscratch) {
+                ok = false;
+                break;
+            }
+            let mut acc = ms_limb;
+            for &limb in &limbs[1..] {
+                let Some(shifted) = builder.try_apply(Op::Mul, acc, radix) else {
+                    ok = false;
+                    break;
+                };
+                acc = shifted;
+                if limb > 0 {
+                    if !synthesize_radix_limb(limb, &mut builder, scratch, tscratch) {
+                        ok = false;
+                        break;
+                    }
+                    let Some(added) = builder.try_apply(Op::Add, acc, limb) else {
+                        ok = false;
+                        break;
+                    };
+                    acc = added;
+                }
+            }
+            if !ok || !builder.contains(target) {
+                ok = false;
+                break;
+            }
+        }
+
+        if ok && let Some(cand) = builder.finalize(&format!("solver_d_radix_b{bits}")) {
+            candidates.push(cand);
+        }
+    }
+
+    candidates
+}

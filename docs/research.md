@@ -53,13 +53,13 @@ Two structural consequences shape the implementation:
 | 6 | Permissive arbitrary-precision LLL | `malachite` is licensed under `LGPL-3.0-only`, creating licensing friction under Apache-2.0. | Use `i128` fast paths with `num-bigint` (`MIT OR Apache-2.0`) fallback for exact integer de Weger LLL. |
 | 7 | Pebbling-guarded CSE on multi-instance DAGs | Unguarded GVN/CSE on a Tier 2B rematerialized DAG merges split constants and reintroduces a spill above 48 registers. | Gate GVN/CSE merges and root-dominance replacements through `canonicalize_with_guard` whenever `multi_instance == true`. |
 | 8 | Distinct-consumer tracking for self-operations | Instructions such as `["*", r, r, dst]` read operand `r` twice in a single read-before-write step. | Count `rem_uses[r]` as distinct unscheduled consumer nodes so `r` dies cleanly if the self-operation is its final user. |
-| 9 | Gamma parameterization and tight-$V$ pruning | `rand_distr::Gamma::new(shape, scale)` expects scale $1 / \beta$ rather than rate $\beta$, and tight puzzles hit $V = \max T$. | Sample with `Gamma::new(alpha, 1.0 / beta)` and enforce early pruning whenever backward multiplications or ceiling affine steps exceed $V$. |
+| 9 | Gamma parameterization and tight $V$ pruning | `rand_distr::Gamma::new(shape, scale)` expects scale $1 / \beta$ rather than rate $\beta$, and tight puzzles hit $V = \max T$. | Sample with `Gamma::new(alpha, 1.0 / beta)` and enforce early pruning whenever backward multiplications or ceiling affine steps exceed $V$. |
 
 ## 4. Rust 2024, Compiler, and Crate Ecosystem
 
 ### Edition, `u128` Code Generation, LTO/PGO, and Safety Boundary
 
-1. **Edition and `u128` ABI:** Since Rust 2024 (`rustc >= 1.77`, LLVM 23.1.5 on the reference host), `u128` and `i128` follow 16-byte System V alignment on `x86_64`, eliminating unaligned split loads across cache lines [1]. Widening multiplications `(a as u128) * (b as u128)` inside `checked_apply` and `Mont64` lower directly to single-cycle `mulx` pairs on `bmi2`/`adx` CPUs.
+1. **Edition and `u128` ABI:** Since Rust 1.77 (and in the Rust 2024 edition, built with LLVM 23.1.5 on the reference host), `u128` and `i128` follow 16-byte System V alignment on `x86_64`, eliminating unaligned split loads across cache lines [1]. Widening multiplications `(a as u128) * (b as u128)` inside `checked_apply` and `Mont64` lower directly to single-cycle `mulx` pairs on `bmi2`/`adx` CPUs.
 2. **LTO and PGO Trade-Offs:** `[profile.release]` configures `lto = "thin"` for fast incremental builds and cross-crate inlining across `slpebble-core`, `slpebble-num`, and `slpebble-mitm-cpu`, while `[profile.dist]` enables `lto = "fat"`, `codegen-units = 1`, and `panic = "abort"`. Optional Profile-Guided Optimization (`-C profile-generate` on `practice_puzzles.csv`, merged with `llvm-profdata`, followed by `-C profile-use`) supports campaign-tuned binaries without slowing CI [2].
 3. **`unsafe` Soundness Boundary:** Workspace lints enforce `unsafe_code = "deny"`. All core, pebbling, number-theory, MITM, constructive, LNS, storage, orchestration, and standalone verification code contains zero `unsafe` blocks. Only low-level CUDA driver module/kernel launch calls under `--features cuda` in `crates/slpebble-mitm-gpu/src/cuda.rs` carry tightly scoped `#[allow(unsafe_code)]` annotations with explicit `SAFETY:` invariants.
 
@@ -126,7 +126,7 @@ Two structural consequences shape the implementation:
 17. A. Schonhage, "A Lower Bound for the Length of Addition Chains," *Theor. Comput. Sci.* 1(1), 1975.
 18. E. Bach, J. Driscoll, and J. Shallit, "Factor Refinement," *J. Algorithms* 15(2), 1993.
 19. D. J. Bernstein, "Factoring into Coprimes in Essentially Linear Time," *J. Algorithms* 54(1), 2005.
-20. J. Sinclair, *Deterministic Bases for the Miller-Rabin Primality Test up to $2^{64}$*, 2011.
+20. J. Sinclair, *Deterministic Bases for the Miller-Rabin Primality Test up to* $2^{64}$, 2011.
 21. P. L. Montgomery, "Modular Multiplication Without Trial Division," *Math. Comp.* 44(170), 1985.
 22. R. P. Brent, "An Improved Monte Carlo Factorization Algorithm," *BIT* 20(2), 1980.
 23. A. K. Lenstra, H. W. Lenstra, and L. Lovasz, "Factoring Polynomials with Rational Coefficients," *Math. Ann.* 261, 1982.

@@ -10,11 +10,22 @@ description = "Layer 2 Granlund-Montgomery 60-bit cofactor scanner and feature-g
 
 [features]
 default = []
-cuda = []
+cuda = ["dep:cudarc"]
 
 [dependencies]
 slpebble-core.workspace = true
 slpebble-mitm-cpu.workspace = true
+hashbrown.workspace = true
+cudarc = { workspace = true, optional = true }
+
+[dev-dependencies]
+criterion.workspace = true
+rand.workspace = true
+rand_xoshiro.workspace = true
+
+[[bench]]
+name = "affine_scan"
+harness = false
 
 [lints]
 workspace = true

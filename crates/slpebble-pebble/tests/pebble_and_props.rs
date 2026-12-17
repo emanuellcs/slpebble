@@ -1,8 +1,14 @@
 //! Ring 1 register boundary tests and Ring 2 property tests for `slpebble-pebble`.
 
 use proptest::prelude::*;
-use slpebble_core::{NodeId, Op, Puzzle, Reg, ValueDag, checked_apply, verify_dag, verify_program};
-use slpebble_pebble::{PebbleResult, canonicalize_pebble_safe, schedule_tier1a};
+use slpebble_core::{
+    NodeId, NodeKind, Op, Puzzle, Reg, ValueDag, checked_apply, verify_dag, verify_program,
+};
+use slpebble_pebble::{
+    CompressedDag, DEFAULT_BEAM_WIDTH, DEFAULT_MAX_SPLITS, PebbleResult, canonicalize_pebble_safe,
+    color_schedule, eval_order, find_exact_min_peak_bnb, rematerialize_bottleneck, schedule_tier1a,
+    schedule_tier1b, schedule_tier2a,
+};
 
 fn reg(i: u8) -> Reg {
     Reg::new(i).unwrap()
@@ -219,4 +225,285 @@ proptest! {
             verify_program(&p, &program).unwrap();
         }
     }
+}
+
+fn bf_dfs(
+    dag: &ValueDag,
+    op_nodes: &[usize],
+    preds: &[Vec<usize>],
+    used: &mut [bool],
+    cur: &mut Vec<NodeId>,
+    best: &mut u8,
+) {
+    if cur.len() == op_nodes.len() {
+        let (peak, _, _) = eval_order(dag, cur);
+        if peak < *best {
+            *best = peak;
+        }
+        return;
+    }
+    for &v in op_nodes {
+        if !used[v] && preds[v].iter().all(|&p| used[p]) {
+            used[v] = true;
+            cur.push(NodeId(v as u32));
+            bf_dfs(dag, op_nodes, preds, used, cur, best);
+            cur.pop();
+            used[v] = false;
+        }
+    }
+}
+
+fn bruteforce_exact_min_peak(dag: &ValueDag) -> u8 {
+    let n = dag.nodes.len();
+    let op_nodes: Vec<usize> = dag
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, node)| matches!(node.kind, NodeKind::Op { .. }).then_some(i))
+        .collect();
+    if op_nodes.is_empty() {
+        return 0;
+    }
+
+    let mut preds = vec![vec![]; n];
+    for &i in &op_nodes {
+        if let NodeKind::Op { left, right, .. } = dag.nodes[i].kind {
+            if matches!(dag.nodes[left.index()].kind, NodeKind::Op { .. }) {
+                preds[i].push(left.index());
+            }
+            if right != left && matches!(dag.nodes[right.index()].kind, NodeKind::Op { .. }) {
+                preds[i].push(right.index());
+            }
+        }
+    }
+
+    let mut best = u8::MAX;
+    let mut used = vec![false; n];
+    let mut cur = Vec::with_capacity(op_nodes.len());
+    bf_dfs(dag, &op_nodes, &preds, &mut used, &mut cur, &mut best);
+    best
+}
+
+#[test]
+fn theorem2_bruteforce_exact_audit_small_dags() {
+    for seed in 1u64..=24 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(13);
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let n_starts = 2 + (next_u64() % 3) as usize;
+        let starts: Vec<u64> = (0..n_starts).map(|i| 2 + (i as u64) * 3).collect();
+        let value_limit = 1_000_000u64;
+        let mut p = Puzzle {
+            id: format!("bf_{seed}"),
+            starting_values: starts,
+            targets: vec![],
+            value_limit,
+            registers: 48,
+        };
+        let (mut dag, _) = ValueDag::with_roots(&p);
+
+        let target_ops = 5 + (next_u64() % 4) as usize;
+        let mut attempts = 0usize;
+        while dag.op_count() < target_ops && attempts < 200 {
+            attempts += 1;
+            let len = dag.nodes.len();
+            let a = NodeId((next_u64() as usize % len) as u32);
+            let b = NodeId((next_u64() as usize % len) as u32);
+            let op = match next_u64() % 4 {
+                0 => Op::Add,
+                1 => Op::Sub,
+                2 => Op::Mul,
+                _ => Op::Div,
+            };
+            if let Some(val) = checked_apply(
+                op,
+                dag.nodes[a.index()].val,
+                dag.nodes[b.index()].val,
+                value_limit,
+            ) {
+                dag.push_op(val, op, a, b);
+            }
+        }
+        let mut targets: Vec<u64> = dag
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.kind, NodeKind::Op { .. }))
+            .map(|n| n.val)
+            .collect();
+        targets.sort_unstable();
+        targets.dedup();
+        if targets.is_empty() {
+            continue;
+        }
+        if targets.len() > 3 {
+            targets.truncate(3);
+        }
+        p.targets = targets;
+        dag.canonicalize(&p).unwrap();
+        if dag.op_count() == 0 || dag.op_count() > 9 {
+            continue;
+        }
+
+        let bf_min = bruteforce_exact_min_peak(&dag);
+        let (bnb_ord, bnb_min, proven) = find_exact_min_peak_bnb(&dag, u8::MAX, false, 100_000);
+        assert!(proven, "seed {seed}: BnB did not exhaust small DAG");
+        assert_eq!(bnb_min, bf_min, "seed {seed}: BnB peak != brute-force");
+        let ord = bnb_ord.unwrap();
+        assert_eq!(eval_order(&dag, &ord).0, bf_min);
+        let (prog, colored_peak) = color_schedule(&dag, &ord).unwrap();
+        assert_eq!(colored_peak, bf_min);
+        verify_program(&p, &prog).unwrap();
+
+        let _ = CompressedDag::from_dag(&dag);
+        if let PebbleResult::Feasible { peak_regs, program } = schedule_tier1a(&p, &dag).unwrap() {
+            assert!(peak_regs >= bf_min);
+            verify_program(&p, &program).unwrap();
+        }
+        if let PebbleResult::Feasible { peak_regs, program } =
+            schedule_tier1b(&p, &dag, DEFAULT_BEAM_WIDTH).unwrap()
+        {
+            assert!(peak_regs >= bf_min);
+            verify_program(&p, &program).unwrap();
+        }
+        if let PebbleResult::Feasible { peak_regs, program } =
+            schedule_tier2a(&p, &dag, None).unwrap()
+        {
+            assert!(peak_regs >= bf_min);
+            verify_program(&p, &program).unwrap();
+        }
+    }
+}
+
+#[test]
+fn tier2b_rematerialization_rescues_49_reg_bottleneck_and_is_preserved() {
+    // Construct a strict chain requiring 49 live values without splitting `one = r0 / r0`:
+    // 47 roots (r0..r46): v1 = r0/r0 (48 live), c1 = v1+v1 (49 live since final still needs v1),
+    // followed by c2..c48 consuming r0..r46, final = c48 + v1, tail = final + r46.
+    // Use values `100_000 + 100*i` (all 0 mod 100, bounded quotient < 2) so no chain value
+    // (`2 or 3 mod 100`) equals any 1-step operation over roots.
+    let starts: Vec<u64> = (0..47u64).map(|i| 100_000 + i * 100).collect();
+    assert_eq!(starts.len(), 47);
+
+    let mut dag = ValueDag::new();
+    let roots: Vec<NodeId> = (0..47u8)
+        .map(|i| dag.push_root(starts[i as usize], reg(i)))
+        .collect();
+
+    let v1 = dag.push_op(1, Op::Div, roots[0], roots[0]);
+    let mut cur = dag.push_op(2, Op::Add, v1, v1);
+    let mut cur_val = 2u64;
+    for i in 0..47usize {
+        cur_val += starts[i];
+        cur = dag.push_op(cur_val, Op::Add, cur, roots[i]);
+    }
+    let fin_val = cur_val + 1;
+    let fin = dag.push_op(fin_val, Op::Add, cur, v1);
+    let tail_val = fin_val + starts[46];
+    dag.push_op(tail_val, Op::Add, fin, roots[46]);
+    dag.recompute_hashes();
+
+    let puzzle = Puzzle {
+        id: "tier2b_rescue".to_owned(),
+        starting_values: starts,
+        targets: vec![tail_val],
+        value_limit: 20_000_000_000,
+        registers: 48,
+    };
+    verify_dag(&puzzle, &dag).unwrap();
+
+    // Tiers 1A, 1B, and 2A all prove 49 registers unavoidable without duplication.
+    assert!(matches!(
+        schedule_tier1a(&puzzle, &dag).unwrap(),
+        PebbleResult::Infeasible { peak_regs: 49, .. }
+    ));
+    assert!(matches!(
+        schedule_tier1b(&puzzle, &dag, DEFAULT_BEAM_WIDTH).unwrap(),
+        PebbleResult::Infeasible { peak_regs: 49, .. }
+    ));
+    assert!(matches!(
+        schedule_tier2a(&puzzle, &dag, None).unwrap(),
+        PebbleResult::Infeasible {
+            peak_regs: 49,
+            proven_exact: true,
+            ..
+        }
+    ));
+
+    // Tier 2B splits `v1` at cost +1 op (recomputing 1 = r46/r46 later) to achieve <= 48 regs.
+    let (mut split_dag, res) =
+        rematerialize_bottleneck(&puzzle, &dag, None, DEFAULT_MAX_SPLITS).unwrap();
+    match res {
+        PebbleResult::Rematerialized {
+            program,
+            peak_regs,
+            extra_ops,
+        } => {
+            assert!(peak_regs <= 48);
+            assert!(extra_ops >= 1);
+            verify_program(&puzzle, &program).unwrap();
+        }
+        other => panic!("expected Rematerialized, got {other:?}"),
+    }
+
+    assert!(split_dag.multi_instance);
+    let guard_res = canonicalize_pebble_safe(&puzzle, &mut split_dag).unwrap();
+    assert!(guard_res.is_feasible());
+    assert!(split_dag.multi_instance);
+    if let PebbleResult::Feasible { program, peak_regs } = guard_res {
+        assert!(peak_regs <= 48);
+        verify_program(&puzzle, &program).unwrap();
+    }
+}
+
+#[test]
+fn theorem2_bruteforce_exact_audit_14_op_layered_dag() {
+    // Construct a structured 14-op balanced binary/layered reduction DAG (8 leaves + 6 pairwise trees)
+    // whose valid permutation space is tractable for full brute-force audit.
+    let starts: Vec<u64> = vec![3, 5, 7, 11, 13, 17, 19, 23];
+    let mut dag = ValueDag::new();
+    let r: Vec<NodeId> = starts
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| dag.push_root(v, reg(i as u8)))
+        .collect();
+    // Layer 1 (4 disjoint pairs -> 4 ops)
+    let p0 = dag.push_op(starts[0] + starts[1], Op::Add, r[0], r[1]); // 8
+    let p1 = dag.push_op(starts[2] + starts[3], Op::Add, r[2], r[3]); // 18
+    let p2 = dag.push_op(starts[4] + starts[5], Op::Add, r[4], r[5]); // 30
+    let p3 = dag.push_op(starts[6] + starts[7], Op::Add, r[6], r[7]); // 42
+    // Layer 2 (4 cross links -> 4 ops)
+    let q0 = dag.push_op(8 * 18, Op::Mul, p0, p1); // 144
+    let q1 = dag.push_op(30 * 42, Op::Mul, p2, p3); // 1260
+    let q2 = dag.push_op(18 + 30, Op::Add, p1, p2); // 48
+    let q3 = dag.push_op(8 + 42, Op::Add, p0, p3); // 50
+    // Layer 3 (4 ops)
+    let s0 = dag.push_op(144 + 1260, Op::Add, q0, q1); // 1404
+    let s1 = dag.push_op(48 * 50, Op::Mul, q2, q3); // 2400
+    let s2 = dag.push_op(1404 + 2400, Op::Add, s0, s1); // 3804
+    let s3 = dag.push_op(1260 - 144, Op::Sub, q1, q0); // 1116
+    // Layer 4 (2 ops -> total 14 ops!)
+    let u0 = dag.push_op(3804 - 1116, Op::Sub, s2, s3); // 2688
+    let fin_v = 2688 + starts[0];
+    dag.push_op(fin_v, Op::Add, u0, r[0]);
+    dag.recompute_hashes();
+    // Wait s3 is unused unless consumed in fin; make u0 use s3 and s2, and fin = u0 + p0 (already 2696), or just target both u0 and (s2 - 8):
+    let puzzle = Puzzle {
+        id: "bf_14".to_owned(),
+        starting_values: starts,
+        targets: vec![fin_v],
+        value_limit: 100_000,
+        registers: 48,
+    };
+    dag.canonicalize(&puzzle).unwrap();
+    // Note: keep op_count <= 14 (`bf_dfs` checks all valid topological orderings).
+    assert_eq!(dag.op_count(), 14);
+    let bf_min = bruteforce_exact_min_peak(&dag);
+    let (_, bnb_min, proven) = find_exact_min_peak_bnb(&dag, u8::MAX, false, 200_000);
+    assert!(proven);
+    assert_eq!(bnb_min, bf_min);
 }

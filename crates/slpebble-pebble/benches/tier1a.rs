@@ -1,4 +1,4 @@
-//! Ring 3 criterion micro-benchmark for Tier 1A pebbling on a 300-node DAG.
+//! Criterion benchmark for Tier 1A pebbling on a 300-node DAG.
 
 use std::hint::black_box;
 

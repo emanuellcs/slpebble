@@ -1,4 +1,4 @@
-//! Comprehensive Ring 1 and Ring 2 tests for `slpebble-num`.
+//! Boundary and property tests for `slpebble-num`.
 
 use num_bigint::BigInt;
 use num_traits::Signed;

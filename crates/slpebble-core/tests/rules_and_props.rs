@@ -1,4 +1,4 @@
-//! Ring 1 boundary tests and Ring 2 property tests for `slpebble-core`.
+//! Boundary and property tests for `slpebble-core`.
 
 use proptest::prelude::*;
 use slpebble_core::{

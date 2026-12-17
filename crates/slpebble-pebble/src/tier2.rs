@@ -7,10 +7,10 @@ use slpebble_core::{
 };
 use smallvec::SmallVec;
 
-use crate::color::{color_schedule, compute_distinct_consumer_counts, eval_order};
+use crate::color::{color_schedule, eval_order, eval_order_trace};
 use crate::tier1a::{DagMeta, schedule_tier1a_unchecked};
 use crate::tier1b::{
-    DEFAULT_BEAM_WIDTH, PebbleSearchState, beam_min_peak_order, schedule_tier1b_unchecked,
+    DEFAULT_BEAM_WIDTH, PebbleSearchState, beam_min_peak_order, schedule_tier1a_or_1b_unchecked,
 };
 use crate::types::{ExactOrderOracle, PebbleError, PebbleResult};
 
@@ -42,8 +42,39 @@ pub struct CompressedDag {
     pub node_to_super: Vec<usize>,
 }
 
+fn collect_sethi_ullman(
+    dag: &ValueDag,
+    fused_into: &[Option<usize>],
+    local_demand: &[u32],
+    cur: usize,
+    out: &mut Vec<NodeId>,
+) {
+    let NodeKind::Op { left, right, .. } = dag.nodes[cur].kind else {
+        return;
+    };
+    let l = left.index();
+    let r = right.index();
+    let l_in = fused_into[l] == Some(cur);
+    let r_in = r != l && fused_into[r] == Some(cur);
+    if l_in && r_in {
+        if local_demand[l] >= local_demand[r] {
+            collect_sethi_ullman(dag, fused_into, local_demand, l, out);
+            collect_sethi_ullman(dag, fused_into, local_demand, r, out);
+        } else {
+            collect_sethi_ullman(dag, fused_into, local_demand, r, out);
+            collect_sethi_ullman(dag, fused_into, local_demand, l, out);
+        }
+    } else if l_in {
+        collect_sethi_ullman(dag, fused_into, local_demand, l, out);
+    } else if r_in {
+        collect_sethi_ullman(dag, fused_into, local_demand, r, out);
+    }
+    out.push(NodeId(cur as u32));
+}
+
 impl CompressedDag {
-    /// Contracts single-consumer forced unary/self-op chains and pure private chains into super-nodes.
+    /// Contracts single-consumer forced unary/self-op chains and pure private trees into super-nodes
+    /// ordered via recursive Sethi-Ullman (heavier subtree first) ordering.
     #[must_use]
     pub fn from_dag(dag: &ValueDag) -> Self {
         let meta = DagMeta::from_dag(dag);
@@ -61,7 +92,7 @@ impl CompressedDag {
                 let l = left.index();
                 let r = right.index();
                 // Fuse single-consumer node cleanly into `parent` when `parent` is a self-op
-                // or every other operand of `parent` also dies uniquely inside `parent`.
+                // or every operand of `parent` also dies uniquely inside `parent`.
                 let unique_in_parent =
                     meta.consumers(l).len() == 1 && (l == r || meta.consumers(r).len() == 1);
                 if unique_in_parent {
@@ -70,33 +101,51 @@ impl CompressedDag {
             }
         }
 
-        let mut node_to_super = vec![usize::MAX; meta.n];
-        let mut super_nodes: Vec<SuperNode> = Vec::new();
-        let mut chain_members: Vec<Vec<usize>> = vec![Vec::new(); meta.n];
-
+        // Compute subtree-local Sethi-Ullman demand (`local_demand`) inside each super-node.
+        let mut local_demand = vec![1u32; meta.n];
         for (idx, &is_op) in meta.is_op.iter().enumerate().take(meta.n) {
             if !is_op {
                 continue;
             }
-            let mut head = idx;
-            while let Some(next) = fused_into[head] {
-                head = next;
-            }
-            chain_members[head].push(idx);
+            let NodeKind::Op { left, right, .. } = dag.nodes[idx].kind else {
+                continue;
+            };
+            let l = left.index();
+            let r = right.index();
+            let dl = if fused_into[l] == Some(idx) {
+                local_demand[l]
+            } else {
+                1
+            };
+            let dr = if fused_into[r] == Some(idx) {
+                local_demand[r]
+            } else {
+                1
+            };
+            local_demand[idx] = if l == r {
+                dl
+            } else if dl == dr {
+                dl + 1
+            } else {
+                dl.max(dr)
+            };
         }
+
+        let mut node_to_super = vec![usize::MAX; meta.n];
+        let mut super_nodes: Vec<SuperNode> = Vec::new();
 
         for (idx, &is_op) in meta.is_op.iter().enumerate().take(meta.n) {
             if is_op && fused_into[idx].is_none() {
                 let s_id = super_nodes.len();
-                let members = &chain_members[idx];
-                let ops_in_order: Vec<NodeId> = members.iter().map(|&m| NodeId(m as u32)).collect();
-                for &m in members {
-                    node_to_super[m] = s_id;
+                let mut ops_in_order = Vec::new();
+                collect_sethi_ullman(dag, &fused_into, &local_demand, idx, &mut ops_in_order);
+                for &m in &ops_in_order {
+                    node_to_super[m.index()] = s_id;
                 }
                 super_nodes.push(SuperNode {
                     head: NodeId(idx as u32),
                     ops_in_order,
-                    internal_demand: meta.ershov[idx].min(u32::from(u8::MAX)) as u8,
+                    internal_demand: u8::try_from(local_demand[idx]).unwrap_or(u8::MAX),
                     preds: SmallVec::new(),
                     consumers: SmallVec::new(),
                 });
@@ -146,10 +195,10 @@ struct BnbCtx<'a> {
     nodes_visited: usize,
     hit_limit: bool,
     stop_on_first: bool,
-    upper_bound: u8,
+    upper_bound: usize,
     best_order: Option<Vec<NodeId>>,
-    best_peak: u8,
-    seen: HashMap<BitVec, u8>,
+    best_peak: usize,
+    seen: HashMap<BitVec, usize>,
 }
 
 impl BnbCtx<'_> {
@@ -173,7 +222,7 @@ impl BnbCtx<'_> {
         }
 
         // Quiescent non-terminal state contains only spike moves, so next peak is >= live_count + 1.
-        if state.live_count + 1 > usize::from(self.upper_bound) {
+        if state.live_count + 1 > self.upper_bound {
             return;
         }
 
@@ -183,12 +232,12 @@ impl BnbCtx<'_> {
             return;
         }
 
-        if let Some(&prev_peak) = self.seen.get(&state.scheduled)
-            && prev_peak <= state.peak
-        {
-            return;
-        }
-        if self.seen.len() < 200_000 {
+        if let Some(prev_peak) = self.seen.get_mut(&state.scheduled) {
+            if *prev_peak <= state.peak {
+                return;
+            }
+            *prev_peak = state.peak;
+        } else if self.seen.len() < 200_000 {
             self.seen.insert(state.scheduled.clone(), state.peak);
         }
 
@@ -203,7 +252,12 @@ impl BnbCtx<'_> {
             if child.peak > self.upper_bound {
                 continue;
             }
-            child.drain_zero_spikes(self.dag, self.meta);
+            let sink_limit = if self.stop_on_first {
+                self.upper_bound
+            } else {
+                child.peak
+            };
+            child.drain_zero_spikes(self.dag, self.meta, sink_limit);
             if child.peak <= self.upper_bound {
                 self.dfs(&child);
             }
@@ -228,14 +282,24 @@ pub fn find_exact_min_peak_bnb(
         return (Some(Vec::new()), 0, true);
     }
 
+    let max_allowed = usize::from(max_allowed_peak);
     let mut init = PebbleSearchState::new(&meta);
-    init.drain_zero_spikes(dag, &meta);
+    let init_sink_limit = if stop_on_first {
+        max_allowed
+    } else {
+        init.peak
+    };
+    init.drain_zero_spikes(dag, &meta, init_sink_limit);
 
-    if init.peak > max_allowed_peak {
-        return (None, init.peak, true);
+    if init.peak > max_allowed {
+        return (None, u8::try_from(init.peak).unwrap_or(u8::MAX), true);
     }
     if init.order.len() == meta.op_count {
-        return (Some(init.order), init.peak, true);
+        return (
+            Some(init.order),
+            u8::try_from(init.peak).unwrap_or(u8::MAX),
+            true,
+        );
     }
 
     let mut ctx = BnbCtx {
@@ -245,16 +309,16 @@ pub fn find_exact_min_peak_bnb(
         nodes_visited: 0,
         hit_limit: false,
         stop_on_first,
-        upper_bound: max_allowed_peak,
+        upper_bound: max_allowed,
         best_order: None,
-        best_peak: u8::MAX,
+        best_peak: usize::MAX,
         seen: HashMap::with_capacity(1024),
     };
     ctx.dfs(&init);
 
     let proven = !ctx.hit_limit;
     let peak = if ctx.best_order.is_some() {
-        ctx.best_peak
+        u8::try_from(ctx.best_peak).unwrap_or(u8::MAX)
     } else {
         max_allowed_peak.saturating_add(1)
     };
@@ -304,12 +368,10 @@ pub(crate) fn schedule_tier2a_unchecked(
         let (order, peak, proven_oracle) = exact_oracle.find_min_peak_order(puzzle, dag)?;
         if usize::from(peak) <= MAX_REGS && order.len() == dag.op_count() {
             let (program, colored_peak) = color_schedule(dag, &order)?;
-            if usize::from(colored_peak) <= MAX_REGS {
-                return Ok(PebbleResult::Feasible {
-                    program,
-                    peak_regs: colored_peak,
-                });
-            }
+            return Ok(PebbleResult::Feasible {
+                program,
+                peak_regs: colored_peak,
+            });
         }
         let (_, _, worst_live) = if order.len() == dag.op_count() {
             eval_order(dag, &order)
@@ -515,45 +577,7 @@ fn apply_bottleneck_split(
         step_of[nid.index()] = step;
     }
 
-    let mut rem_uses = compute_distinct_consumer_counts(dag);
-    let mut live = vec![false; n];
-    let mut live_count = 0usize;
-    for (idx, node) in dag.nodes.iter().enumerate() {
-        if matches!(node.kind, NodeKind::Root { .. }) && rem_uses[idx] > 0 {
-            live[idx] = true;
-            live_count += 1;
-        }
-    }
-
-    let mut r_step = Vec::with_capacity(m);
-    for &vid in order {
-        let NodeKind::Op { left, right, .. } = dag.nodes[vid.index()].kind else {
-            r_step.push(0);
-            continue;
-        };
-        let l = left.index();
-        let r = right.index();
-        let dying = rem_uses[l] == 1 || (r != l && rem_uses[r] == 1);
-        let r_t = if dying { live_count } else { live_count + 1 };
-        r_step.push(r_t);
-
-        rem_uses[l] -= 1;
-        if rem_uses[l] == 0 && live[l] {
-            live[l] = false;
-            live_count -= 1;
-        }
-        if r != l {
-            rem_uses[r] -= 1;
-            if rem_uses[r] == 0 && live[r] {
-                live[r] = false;
-                live_count -= 1;
-            }
-        }
-        if rem_uses[vid.index()] > 0 && !live[vid.index()] {
-            live[vid.index()] = true;
-            live_count += 1;
-        }
-    }
+    let r_step = eval_order_trace(dag, order, true).r_step;
 
     let mut t1 = worst_step.min(m - 1);
     while t1 > 0 && r_step[t1 - 1] > MAX_REGS {
@@ -731,13 +755,9 @@ fn schedule_tiers_1a_to_2a(
     dag: &ValueDag,
     oracle: Option<&dyn ExactOrderOracle>,
 ) -> Result<PebbleResult, PebbleError> {
-    let r1a = schedule_tier1a_unchecked(dag)?;
-    if r1a.is_feasible() {
-        return Ok(r1a);
-    }
-    let r1b = schedule_tier1b_unchecked(dag, DEFAULT_BEAM_WIDTH)?;
-    if r1b.is_feasible() {
-        return Ok(r1b);
+    let r1 = schedule_tier1a_or_1b_unchecked(dag, DEFAULT_BEAM_WIDTH)?;
+    if r1.is_feasible() {
+        return Ok(r1);
     }
     schedule_tier2a_unchecked(puzzle, dag, oracle)
 }
@@ -760,13 +780,31 @@ pub fn rematerialize_bottleneck(
     }
 
     let mut work_dag = dag.clone();
-    let mut last_res = first;
 
     for _ in 0..max_splits {
-        let Some((order, _, worst_step, _)) = beam_min_peak_order(&work_dag, DEFAULT_BEAM_WIDTH)
+        let Some((order, beam_peak, worst_step, _)) =
+            beam_min_peak_order(&work_dag, DEFAULT_BEAM_WIDTH)
         else {
             break;
         };
+        if usize::from(beam_peak) <= MAX_REGS
+            && let Ok((program, colored_peak)) = color_schedule(&work_dag, &order)
+        {
+            let extra = work_dag.op_count().saturating_sub(orig_ops);
+            let out = if extra == 0 {
+                PebbleResult::Feasible {
+                    program,
+                    peak_regs: colored_peak,
+                }
+            } else {
+                PebbleResult::Rematerialized {
+                    program,
+                    peak_regs: colored_peak,
+                    extra_ops: u8::try_from(extra).unwrap_or(u8::MAX),
+                }
+            };
+            return Ok((work_dag, out));
+        }
         let Some(next_dag) = apply_bottleneck_split(puzzle, &work_dag, &order, worst_step) else {
             break;
         };
@@ -775,25 +813,22 @@ pub fn rematerialize_bottleneck(
         }
         work_dag = next_dag;
         let res = schedule_tiers_1a_to_2a(puzzle, &work_dag, oracle)?;
-        match res {
-            PebbleResult::Feasible { program, peak_regs } => {
-                let extra = work_dag.op_count().saturating_sub(orig_ops);
-                let out = if extra == 0 {
-                    PebbleResult::Feasible { program, peak_regs }
-                } else {
-                    PebbleResult::Rematerialized {
-                        program,
-                        peak_regs,
-                        extra_ops: u8::try_from(extra).unwrap_or(u8::MAX),
-                    }
-                };
-                return Ok((work_dag, out));
-            }
-            other => last_res = other,
+        if let PebbleResult::Feasible { program, peak_regs } = res {
+            let extra = work_dag.op_count().saturating_sub(orig_ops);
+            let out = if extra == 0 {
+                PebbleResult::Feasible { program, peak_regs }
+            } else {
+                PebbleResult::Rematerialized {
+                    program,
+                    peak_regs,
+                    extra_ops: u8::try_from(extra).unwrap_or(u8::MAX),
+                }
+            };
+            return Ok((work_dag, out));
         }
     }
 
-    Ok((work_dag, last_res))
+    Ok((dag.clone(), first))
 }
 
 /// Escalates pebbling cleanly from Tier 1A through Tier 2B, discarding the modified DAG unless needed

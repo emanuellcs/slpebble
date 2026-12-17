@@ -2,7 +2,8 @@
 
 use bitvec::prelude::BitVec;
 use hashbrown::HashMap;
-use slpebble_core::{MAX_REGS, NodeId, NodeKind, Puzzle, ValueDag};
+use slpebble_core::{MAX_REGS, NodeId, NodeKind, Puzzle, ValueDag, zobrist};
+use smallvec::SmallVec;
 
 use crate::color::{color_schedule, eval_order};
 use crate::tier1a::{DagMeta, cascade_score, schedule_tier1a_unchecked};
@@ -16,11 +17,12 @@ const MAX_SPIKE_BRANCH: usize = 10;
 #[derive(Clone)]
 pub(crate) struct PebbleSearchState {
     pub(crate) scheduled: BitVec,
+    pub(crate) sched_hash: u64,
     pub(crate) rem_uses: Vec<u32>,
     pub(crate) unsched_preds: Vec<u8>,
     pub(crate) ready: Vec<u32>,
     pub(crate) live_count: usize,
-    pub(crate) peak: u8,
+    pub(crate) peak: usize,
     pub(crate) order: Vec<NodeId>,
 }
 
@@ -39,11 +41,12 @@ impl PebbleSearchState {
         }
         Self {
             scheduled: BitVec::repeat(false, meta.n),
+            sched_hash: 0,
             rem_uses: meta.init_rem_uses.clone(),
             unsched_preds: meta.init_unsched_preds.clone(),
             ready,
             live_count,
-            peak: live_count as u8,
+            peak: live_count,
             order: Vec::with_capacity(meta.op_count),
         }
     }
@@ -72,8 +75,9 @@ impl PebbleSearchState {
         } else {
             self.live_count + 1
         };
-        self.peak = self.peak.max(r_t as u8);
+        self.peak = self.peak.max(r_t);
         self.scheduled.set(v, true);
+        self.sched_hash ^= zobrist::splitmix64((v as u64) ^ 0x9E37_79B9_7F4A_7C15);
         self.order.push(NodeId(v as u32));
 
         self.rem_uses[l] -= 1;
@@ -101,8 +105,9 @@ impl PebbleSearchState {
         }
     }
 
-    /// Executes Theorem 2 zero-spike dominance drains until only spike steps (`|D| = 0`) remain ready.
-    pub(crate) fn drain_zero_spikes(&mut self, dag: &ValueDag, meta: &DagMeta) {
+    /// Executes Theorem 2 zero-spike dominance drains (`|D| >= 1`) first, followed by
+    /// ready sinks (`rem_uses[v] == 0`) whenever `live_count + 1 <= sink_limit`.
+    pub(crate) fn drain_zero_spikes(&mut self, dag: &ValueDag, meta: &DagMeta, sink_limit: usize) {
         loop {
             let mut best_pos: Option<usize> = None;
             let mut best_key = (0u8, 0u8, 0u32, 0usize);
@@ -116,11 +121,23 @@ impl PebbleSearchState {
                     }
                 }
             }
-            let Some(pos) = best_pos else {
-                break;
-            };
-            let chosen = self.ready.swap_remove(pos) as usize;
-            self.step_op(dag, meta, chosen);
+            if let Some(pos) = best_pos {
+                let chosen = self.ready.swap_remove(pos) as usize;
+                self.step_op(dag, meta, chosen);
+                continue;
+            }
+
+            if self.live_count < sink_limit
+                && let Some(pos) = self
+                    .ready
+                    .iter()
+                    .position(|&vid_u32| self.rem_uses[vid_u32 as usize] == 0)
+            {
+                let chosen = self.ready.swap_remove(pos) as usize;
+                self.step_op(dag, meta, chosen);
+                continue;
+            }
+            break;
         }
     }
 
@@ -175,6 +192,25 @@ impl PebbleSearchState {
     }
 }
 
+fn insert_dedup_state(
+    dedup_idx: &mut HashMap<u64, SmallVec<[usize; 2]>>,
+    next_beam: &mut Vec<PebbleSearchState>,
+    child: PebbleSearchState,
+) {
+    let entry = dedup_idx.entry(child.sched_hash).or_default();
+    for &slot in entry.iter() {
+        if next_beam[slot].scheduled == child.scheduled {
+            if (child.peak, child.live_count) < (next_beam[slot].peak, next_beam[slot].live_count) {
+                next_beam[slot] = child;
+            }
+            return;
+        }
+    }
+    let slot = next_beam.len();
+    entry.push(slot);
+    next_beam.push(child);
+}
+
 /// Runs Tier 1B dominance-collapsed beam search, verifying the DAG specification first.
 pub fn schedule_tier1b(
     puzzle: &Puzzle,
@@ -185,52 +221,53 @@ pub fn schedule_tier1b(
     schedule_tier1b_unchecked(dag, beam_width)
 }
 
-/// Runs Tier 1B beam search over an already-verified [`ValueDag`] without repeating `verify_dag`.
-pub fn schedule_tier1b_unchecked(
+/// Runs Tier 1B beam search alone, returning `Some(Feasible)` on success or `None` if exhausted.
+pub(crate) fn schedule_tier1b_only_unchecked(
     dag: &ValueDag,
     beam_width: usize,
-) -> Result<PebbleResult, PebbleError> {
+) -> Result<Option<PebbleResult>, PebbleError> {
     let meta = DagMeta::from_dag(dag);
     if meta.op_count == 0 {
-        return Ok(PebbleResult::Feasible {
+        return Ok(Some(PebbleResult::Feasible {
             program: slpebble_core::LinearProgram::default(),
             peak_regs: 0,
-        });
+        }));
     }
 
     let effective_width = if meta.op_count > 1_024 {
-        beam_width.clamp(8, 32)
+        beam_width.clamp(1, 32)
     } else {
         beam_width.max(1)
     };
 
     let mut init = PebbleSearchState::new(&meta);
-    init.drain_zero_spikes(dag, &meta);
-    if init.peak as usize <= MAX_REGS && init.order.len() == meta.op_count {
+    init.drain_zero_spikes(dag, &meta, MAX_REGS);
+    if init.peak <= MAX_REGS && init.order.len() == meta.op_count {
         let (program, peak) = color_schedule(dag, &init.order)?;
-        return Ok(PebbleResult::Feasible {
+        return Ok(Some(PebbleResult::Feasible {
             program,
             peak_regs: peak,
-        });
+        }));
     }
 
-    let mut beam: Vec<PebbleSearchState> = if (init.peak as usize) <= MAX_REGS {
+    let mut beam: Vec<PebbleSearchState> = if init.peak <= MAX_REGS {
         vec![init]
     } else {
         Vec::new()
     };
 
     while !beam.is_empty() {
-        let mut dedup_idx: HashMap<BitVec, usize> = HashMap::with_capacity(effective_width * 4);
+        let mut dedup_idx: HashMap<u64, SmallVec<[usize; 2]>> =
+            HashMap::with_capacity(effective_width * 4);
         let mut next_beam: Vec<PebbleSearchState> = Vec::with_capacity(effective_width * 4);
 
         for state in &beam {
             if state.order.len() == meta.op_count {
                 let (program, peak) = color_schedule(dag, &state.order)?;
-                return Ok(PebbleResult::Feasible {
+                return Ok(Some(PebbleResult::Feasible {
                     program,
                     peak_regs: peak,
-                });
+                }));
             }
             if state.live_count + 1 > MAX_REGS {
                 continue;
@@ -240,32 +277,22 @@ pub fn schedule_tier1b_unchecked(
                 let mut child = state.clone();
                 let chosen = child.ready.swap_remove(pos) as usize;
                 child.step_op(dag, &meta, chosen);
-                if (child.peak as usize) > MAX_REGS {
+                if child.peak > MAX_REGS {
                     continue;
                 }
-                child.drain_zero_spikes(dag, &meta);
-                if (child.peak as usize) > MAX_REGS {
+                child.drain_zero_spikes(dag, &meta, MAX_REGS);
+                if child.peak > MAX_REGS {
                     continue;
                 }
                 if child.order.len() == meta.op_count {
                     let (program, peak) = color_schedule(dag, &child.order)?;
-                    return Ok(PebbleResult::Feasible {
+                    return Ok(Some(PebbleResult::Feasible {
                         program,
                         peak_regs: peak,
-                    });
+                    }));
                 }
 
-                if let Some(&slot) = dedup_idx.get(&child.scheduled) {
-                    if (child.peak, child.live_count)
-                        < (next_beam[slot].peak, next_beam[slot].live_count)
-                    {
-                        next_beam[slot] = child;
-                    }
-                } else {
-                    let slot = next_beam.len();
-                    dedup_idx.insert(child.scheduled.clone(), slot);
-                    next_beam.push(child);
-                }
+                insert_dedup_state(&mut dedup_idx, &mut next_beam, child);
             }
         }
 
@@ -273,16 +300,28 @@ pub fn schedule_tier1b_unchecked(
             break;
         }
         if next_beam.len() > effective_width {
-            next_beam.sort_unstable_by_key(|s| {
+            next_beam.select_nth_unstable_by_key(effective_width - 1, |s| {
                 (
                     s.live_count,
-                    s.peak,
                     meta.op_count.saturating_sub(s.order.len()),
+                    s.peak,
                 )
             });
             next_beam.truncate(effective_width);
         }
         beam = next_beam;
+    }
+
+    Ok(None)
+}
+
+/// Runs Tier 1B beam search over an already-verified [`ValueDag`] without repeating `verify_dag`.
+pub fn schedule_tier1b_unchecked(
+    dag: &ValueDag,
+    beam_width: usize,
+) -> Result<PebbleResult, PebbleError> {
+    if let Some(res) = schedule_tier1b_only_unchecked(dag, beam_width)? {
+        return Ok(res);
     }
 
     match schedule_tier1a_unchecked(dag)? {
@@ -300,6 +339,21 @@ pub fn schedule_tier1b_unchecked(
     }
 }
 
+/// Runs Tier 1A scheduling first, escalating directly to Tier 1B without repeating Tier 1A on failure.
+pub fn schedule_tier1a_or_1b_unchecked(
+    dag: &ValueDag,
+    beam_width: usize,
+) -> Result<PebbleResult, PebbleError> {
+    let r1a = schedule_tier1a_unchecked(dag)?;
+    if r1a.is_feasible() {
+        return Ok(r1a);
+    }
+    if let Some(r1b) = schedule_tier1b_only_unchecked(dag, beam_width)? {
+        return Ok(r1b);
+    }
+    Ok(r1a)
+}
+
 /// Runs unconstrained-ceiling Tier 1B beam search to obtain the minimum-peak schedule
 /// (used by Tier 2B rematerialization when peak > 48).
 pub(crate) fn beam_min_peak_order(
@@ -312,23 +366,25 @@ pub(crate) fn beam_min_peak_order(
     }
 
     let effective_width = if meta.op_count > 1_024 {
-        beam_width.clamp(8, 32)
+        beam_width.clamp(1, 32)
     } else {
         beam_width.max(1)
     };
 
     let mut init = PebbleSearchState::new(&meta);
-    init.drain_zero_spikes(dag, &meta);
+    let init_limit = init.peak;
+    init.drain_zero_spikes(dag, &meta, init_limit);
     if init.order.len() == meta.op_count {
         let (peak, worst_step, worst_live) = eval_order(dag, &init.order);
         return Some((init.order, peak, worst_step, worst_live));
     }
 
     let mut beam = vec![init];
-    let mut best_done: Option<(Vec<NodeId>, u8)> = None;
+    let mut best_done: Option<(Vec<NodeId>, usize)> = None;
 
     while !beam.is_empty() {
-        let mut dedup_idx: HashMap<BitVec, usize> = HashMap::with_capacity(effective_width * 4);
+        let mut dedup_idx: HashMap<u64, SmallVec<[usize; 2]>> =
+            HashMap::with_capacity(effective_width * 4);
         let mut next_beam: Vec<PebbleSearchState> = Vec::with_capacity(effective_width * 4);
 
         for state in &beam {
@@ -348,7 +404,8 @@ pub(crate) fn beam_min_peak_order(
                 let mut child = state.clone();
                 let chosen = child.ready.swap_remove(pos) as usize;
                 child.step_op(dag, &meta, chosen);
-                child.drain_zero_spikes(dag, &meta);
+                let cur_peak = child.peak;
+                child.drain_zero_spikes(dag, &meta, cur_peak);
                 if let Some((_, bp)) = best_done
                     && child.peak >= bp
                 {
@@ -358,17 +415,7 @@ pub(crate) fn beam_min_peak_order(
                     best_done = Some((child.order.clone(), child.peak));
                     continue;
                 }
-                if let Some(&slot) = dedup_idx.get(&child.scheduled) {
-                    if (child.peak, child.live_count)
-                        < (next_beam[slot].peak, next_beam[slot].live_count)
-                    {
-                        next_beam[slot] = child;
-                    }
-                } else {
-                    let slot = next_beam.len();
-                    dedup_idx.insert(child.scheduled.clone(), slot);
-                    next_beam.push(child);
-                }
+                insert_dedup_state(&mut dedup_idx, &mut next_beam, child);
             }
         }
 
@@ -376,7 +423,7 @@ pub(crate) fn beam_min_peak_order(
             break;
         }
         if next_beam.len() > effective_width {
-            next_beam.sort_unstable_by_key(|s| {
+            next_beam.select_nth_unstable_by_key(effective_width - 1, |s| {
                 (
                     s.peak,
                     s.live_count,

@@ -1,6 +1,0 @@
-# Host Python virtual environment (.venv/) dependencies.
-# Host scripts (such as scripts/verify_submission.py) use the Python standard
-# library only so independent submission verification carries zero external
-# package risk.
-# Solver packages requiring alternate Python versions (Python 3.12 + ortools
-# + scipy) are isolated inside docker/ortools.Dockerfile and its requirements.

@@ -41,7 +41,7 @@ pub use calibrate::{
 };
 pub use campaign::{CampaignConfig, CampaignSummary, CampaignTelemetry, run_campaign};
 
-/// Touches workspace crate links during Milestone 1 skeleton integration.
+/// Returns the base layer identifier after linking all workspace library crates.
 #[must_use]
 pub const fn core_layer() -> u8 {
     let _ = (

@@ -4,7 +4,7 @@ use slpebble_core::{
     CandidateDag, DesignTier, Family, Instruction, LinearProgram, Op, PracticePuzzle, Puzzle, Reg,
     lift_program_to_dag,
 };
-use slpebble_store::{HypergraphBridge, Store, decode_dag, encode_dag};
+use slpebble_store::{BanditArmRow, HypergraphBridge, Store, decode_dag, encode_dag};
 use tempfile::TempDir;
 
 #[test]
@@ -118,4 +118,44 @@ fn wal_bkp_promotion_codec_and_export_round_trip() {
     store.upsert_practice_puzzle(&pp).unwrap();
     let loaded_pp = store.load_practice_puzzles().unwrap();
     assert_eq!(loaded_pp, vec![pp]);
+
+    let bandit_rows = vec![BanditArmRow {
+        puzzle_id: puzzle.id.clone(),
+        arm: "lns_cone".to_owned(),
+        alpha: 1.5,
+        beta: 2.25,
+        alpha_floor: 0.2,
+        beta_0: 1.0,
+        freshness: 0.75,
+        last_spent_quanta: 3.5,
+        operator_version: 1,
+    }];
+    assert_eq!(store.upsert_bandit_stats(&bandit_rows).unwrap(), 1);
+    let loaded_bandit = store.load_bandit_stats(Some(false)).unwrap();
+    assert_eq!(loaded_bandit, bandit_rows);
+
+    assert_eq!(
+        store
+            .update_puzzle_bounds(&[(puzzle.id.clone(), 3, 4.2, Some("{\"n\":4}".to_owned()))])
+            .unwrap(),
+        1
+    );
+    let bounds = store.load_puzzle_bounds(Some(false)).unwrap();
+    // hard_lb must remain monotonic MAX(4, 3) == 4.
+    assert_eq!(bounds, vec![(puzzle.id.clone(), 4, Some(4.2))]);
+
+    assert_eq!(
+        store.count_elites(Some(false)).unwrap(),
+        vec![(puzzle.id.clone(), 1)]
+    );
+    assert_eq!(
+        store.count_bridges(Some(false)).unwrap(),
+        vec![(puzzle.id.clone(), 1)]
+    );
+    assert_eq!(
+        store.load_bkp_op_counts(Some(false)).unwrap(),
+        vec![(puzzle.id.clone(), 4, 5, "best".to_owned())]
+    );
+    assert_eq!(store.integrity_check().unwrap(), "ok");
+    store.checkpoint_wal().unwrap();
 }

@@ -1,0 +1,16 @@
+services:
+  ortools:
+    build:
+      context: ..
+      dockerfile: docker/ortools.Dockerfile
+    image: slpebble-ortools:latest
+    working_dir: /workspace
+    user: "${UID:-1000}:${GID:-1000}"
+    environment:
+      CARGO_TARGET_DIR: /workspace/target-docker-ortools
+      CARGO_HOME: /workspace/target-docker-ortools/cargo-home
+      ORTOOLS_PREFIX: /opt/ortools
+      LD_LIBRARY_PATH: /opt/ortools/lib
+    volumes:
+      - ..:/workspace
+      - ${HOME}/.cargo/registry:/usr/local/cargo/registry:ro

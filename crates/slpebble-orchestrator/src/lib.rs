@@ -17,6 +17,7 @@ use slpebble_core::{
     load_practice_puzzles_csv, load_puzzles_csv, load_submission_csv, verify_program,
 };
 use slpebble_cpsat::{BackendChoice, RecombineConfig, recombine_candidates};
+use slpebble_lns::{LnsWorkspace, MemeticConfig, run_memetic};
 use slpebble_pebble::{
     DEFAULT_MAX_SPLITS, PebbleResult, canonicalize_pebble_safe, rematerialize_bottleneck,
     schedule_tier1a,
@@ -133,6 +134,50 @@ pub struct RecombineRunSummary {
     pub after_total_ops: usize,
     pub max_peak_regs: u8,
     pub by_family_tier: BTreeMap<(&'static str, &'static str), RecombineCellStats>,
+    pub elapsed_sec: f64,
+}
+
+/// Configuration for running memetic LNS bursts over stored archive candidates.
+#[derive(Clone, Debug)]
+pub struct LnsPartitionConfig {
+    pub practice: bool,
+    pub lns_time_secs: f64,
+    pub recombine_time_secs: f64,
+    pub backend: BackendChoice,
+    pub workers: usize,
+    pub solver_workers: usize,
+    pub max_elites: usize,
+    pub seed: u64,
+}
+
+/// Per-`(Family, DesignTier)` LNS ablation row.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LnsCellStats {
+    pub count: usize,
+    pub wins: usize,
+    pub hard_lb_sum: usize,
+    pub before_ops_sum: usize,
+    pub after_ops_sum: usize,
+    pub max_peak_regs: u8,
+}
+
+/// Aggregate summary returned by [`lns_store_partition`].
+#[derive(Clone, Debug)]
+pub struct LnsRunSummary {
+    pub puzzles: usize,
+    pub non_tiny_puzzles: usize,
+    pub wins: usize,
+    pub op_wins: [usize; 5],
+    pub recombine_wins: usize,
+    pub bridges_inserted: usize,
+    pub elites_inserted: usize,
+    pub moves_attempted: usize,
+    pub moves_accepted: usize,
+    pub total_hard_lb: usize,
+    pub before_total_ops: usize,
+    pub after_total_ops: usize,
+    pub max_peak_regs: u8,
+    pub by_family_tier: BTreeMap<(&'static str, &'static str), LnsCellStats>,
     pub elapsed_sec: f64,
 }
 
@@ -419,59 +464,67 @@ struct RecombineTaskOutput {
     candidate: Option<CandidateDag>,
 }
 
-/// Runs exact Steiner-DAG Union Hypergraph recombination across stored `elite_archive` sets
-/// in either the practice (`practice == true`) or scored partition of `db_path`.
-pub fn recombine_store_partition(
-    db_path: &Path,
-    cfg: &RecombinePartitionConfig,
-) -> Result<RecombineRunSummary> {
-    let start = Instant::now();
-    let mut store =
-        Store::open(db_path).with_context(|| format!("open db {}", db_path.display()))?;
+fn load_candidates_for_puzzle(
+    store: &Store,
+    puzzle: &Puzzle,
+    max_elites: usize,
+) -> Result<(
+    Vec<CandidateDag>,
+    Vec<slpebble_store::HypergraphBridge>,
+    usize,
+    u8,
+)> {
+    let bkp_opt = store.load_bkp(&puzzle.id)?;
+    let elites = store.load_elites(&puzzle.id, max_elites)?;
+    let bridges = store.load_bridges(&puzzle.id)?;
 
-    let mut tasks: Vec<RecombineTaskInput> = Vec::new();
-    if cfg.practice {
-        let rows = store.load_practice_puzzles()?;
-        for pp in rows {
-            let bkp_opt = store.load_bkp(&pp.puzzle.id)?;
-            let elites = store.load_elites(&pp.puzzle.id, cfg.max_elites)?;
-            let bridges = store.load_bridges(&pp.puzzle.id)?;
-
-            let mut candidates = Vec::with_capacity(elites.len() + 1);
-            if let Some((prog, peak)) = bkp_opt.as_ref()
-                && let Ok(mut dag) = lift_program_to_dag(&pp.puzzle, prog)
-            {
-                let _ = dag.canonicalize(&pp.puzzle);
-                candidates.push(CandidateDag {
-                    dag,
-                    program: prog.clone(),
-                    peak_regs: *peak,
-                    provenance: "store_bkp".to_owned(),
-                    discovery_cost_sec: 0.0,
-                });
-            }
-            for e in elites {
-                if let Ok((dag, res)) =
-                    rematerialize_bottleneck(&pp.puzzle, &e.dag, None, DEFAULT_MAX_SPLITS)
-                    && let Some((program, peak_regs)) = res.into_program()
-                    && verify_program(&pp.puzzle, &program).is_ok()
-                {
-                    candidates.push(CandidateDag {
-                        dag,
-                        program,
-                        peak_regs,
-                        provenance: e.provenance,
-                        discovery_cost_sec: 0.0,
-                    });
-                }
-            }
-            candidates.dedup_by(|a, b| {
-                a.dag.edge_hash == b.dag.edge_hash && a.dag.op_count() == b.dag.op_count()
+    let mut candidates = Vec::with_capacity(elites.len() + 1);
+    if let Some((prog, peak)) = bkp_opt.as_ref()
+        && let Ok(mut dag) = lift_program_to_dag(puzzle, prog)
+    {
+        let _ = dag.canonicalize(puzzle);
+        candidates.push(CandidateDag {
+            dag,
+            program: prog.clone(),
+            peak_regs: *peak,
+            provenance: "store_bkp".to_owned(),
+            discovery_cost_sec: 0.0,
+        });
+    }
+    for e in elites {
+        if let Ok((dag, res)) = rematerialize_bottleneck(puzzle, &e.dag, None, DEFAULT_MAX_SPLITS)
+            && let Some((program, peak_regs)) = res.into_program()
+            && verify_program(puzzle, &program).is_ok()
+        {
+            candidates.push(CandidateDag {
+                dag,
+                program,
+                peak_regs,
+                provenance: e.provenance,
+                discovery_cost_sec: 0.0,
             });
+        }
+    }
+    candidates.dedup_by(|a, b| {
+        a.dag.edge_hash == b.dag.edge_hash && a.dag.op_count() == b.dag.op_count()
+    });
 
-            let (inc_ops, inc_peak) = bkp_opt
-                .as_ref()
-                .map_or_else(|| (usize::MAX, 48u8), |(p, pk)| (p.len(), *pk));
+    let (inc_ops, inc_peak) = bkp_opt
+        .as_ref()
+        .map_or_else(|| (usize::MAX, 48u8), |(p, pk)| (p.len(), *pk));
+    Ok((candidates, bridges, inc_ops, inc_peak))
+}
+
+fn load_partition_tasks(
+    store: &Store,
+    practice: bool,
+    max_elites: usize,
+) -> Result<Vec<RecombineTaskInput>> {
+    let mut tasks = Vec::new();
+    if practice {
+        for pp in store.load_practice_puzzles()? {
+            let (candidates, bridges, inc_ops, inc_peak) =
+                load_candidates_for_puzzle(store, &pp.puzzle, max_elites)?;
             tasks.push(RecombineTaskInput {
                 puzzle: pp.puzzle,
                 family: Some(pp.family),
@@ -484,47 +537,9 @@ pub fn recombine_store_partition(
             });
         }
     } else {
-        let rows = store.load_puzzles(Some(false))?;
-        for (puzzle, hard_lb) in rows {
-            let bkp_opt = store.load_bkp(&puzzle.id)?;
-            let elites = store.load_elites(&puzzle.id, cfg.max_elites)?;
-            let bridges = store.load_bridges(&puzzle.id)?;
-
-            let mut candidates = Vec::with_capacity(elites.len() + 1);
-            if let Some((prog, peak)) = bkp_opt.as_ref()
-                && let Ok(mut dag) = lift_program_to_dag(&puzzle, prog)
-            {
-                let _ = dag.canonicalize(&puzzle);
-                candidates.push(CandidateDag {
-                    dag,
-                    program: prog.clone(),
-                    peak_regs: *peak,
-                    provenance: "store_bkp".to_owned(),
-                    discovery_cost_sec: 0.0,
-                });
-            }
-            for e in elites {
-                if let Ok((dag, res)) =
-                    rematerialize_bottleneck(&puzzle, &e.dag, None, DEFAULT_MAX_SPLITS)
-                    && let Some((program, peak_regs)) = res.into_program()
-                    && verify_program(&puzzle, &program).is_ok()
-                {
-                    candidates.push(CandidateDag {
-                        dag,
-                        program,
-                        peak_regs,
-                        provenance: e.provenance,
-                        discovery_cost_sec: 0.0,
-                    });
-                }
-            }
-            candidates.dedup_by(|a, b| {
-                a.dag.edge_hash == b.dag.edge_hash && a.dag.op_count() == b.dag.op_count()
-            });
-
-            let (inc_ops, inc_peak) = bkp_opt
-                .as_ref()
-                .map_or_else(|| (usize::MAX, 48u8), |(p, pk)| (p.len(), *pk));
+        for (puzzle, hard_lb) in store.load_puzzles(Some(false))? {
+            let (candidates, bridges, inc_ops, inc_peak) =
+                load_candidates_for_puzzle(store, &puzzle, max_elites)?;
             tasks.push(RecombineTaskInput {
                 puzzle,
                 family: None,
@@ -537,6 +552,19 @@ pub fn recombine_store_partition(
             });
         }
     }
+    Ok(tasks)
+}
+
+/// Runs exact Steiner-DAG Union Hypergraph recombination across stored `elite_archive` sets
+/// in either the practice (`practice == true`) or scored partition of `db_path`.
+pub fn recombine_store_partition(
+    db_path: &Path,
+    cfg: &RecombinePartitionConfig,
+) -> Result<RecombineRunSummary> {
+    let start = Instant::now();
+    let mut store =
+        Store::open(db_path).with_context(|| format!("open db {}", db_path.display()))?;
+    let tasks = load_partition_tasks(&store, cfg.practice, cfg.max_elites)?;
 
     let total_tasks = tasks.len();
     let done_cnt = AtomicUsize::new(0);
@@ -692,6 +720,200 @@ pub fn recombine_store_partition(
         cycle_exhausted,
         total_hg_nodes,
         total_hg_edges,
+        total_hard_lb,
+        before_total_ops,
+        after_total_ops,
+        max_peak_regs,
+        by_family_tier,
+        elapsed_sec: start.elapsed().as_secs_f64(),
+    })
+}
+
+struct LnsTaskOutput {
+    puzzle: Puzzle,
+    family: Option<Family>,
+    design_tier: Option<DesignTier>,
+    hard_lb: usize,
+    before_ops: usize,
+    after_ops: usize,
+    peak_regs: u8,
+    improved: bool,
+    best: Option<CandidateDag>,
+    elites: Vec<CandidateDag>,
+    bridges: Vec<slpebble_store::HypergraphBridge>,
+    op_wins: [usize; 5],
+    recombine_wins: usize,
+    moves_attempted: usize,
+    moves_accepted: usize,
+}
+
+/// Runs the 3-wave memetic LNS engine across stored archives in `db_path` (practice or scored).
+pub fn lns_store_partition(db_path: &Path, cfg: &LnsPartitionConfig) -> Result<LnsRunSummary> {
+    let start = Instant::now();
+    let mut store =
+        Store::open(db_path).with_context(|| format!("open db {}", db_path.display()))?;
+    let tasks = load_partition_tasks(&store, cfg.practice, cfg.max_elites)?;
+
+    let total_tasks = tasks.len();
+    let done_cnt = AtomicUsize::new(0);
+    let win_cnt = AtomicUsize::new(0);
+
+    let mcfg = MemeticConfig {
+        lns_time_secs: cfg.lns_time_secs,
+        recombine_time_secs: cfg.recombine_time_secs,
+        recombine_backend: cfg.backend.clone(),
+        recombine_workers: cfg.solver_workers.max(1),
+        max_recombine_elites: cfg.max_elites.max(2),
+        seed: cfg.seed,
+        ..MemeticConfig::default()
+    };
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(cfg.workers.max(1))
+        .build()
+        .context("build lns rayon pool")?;
+
+    let results: Vec<LnsTaskOutput> = pool.install(|| {
+        tasks
+            .into_par_iter()
+            .map_init(LnsWorkspace::default, |ws, task| {
+                let before_ops = task
+                    .candidates
+                    .iter()
+                    .map(|c| c.program.len())
+                    .min()
+                    .unwrap_or(task.incumbent_ops)
+                    .min(task.incumbent_ops);
+                let mut out_row = LnsTaskOutput {
+                    puzzle: task.puzzle,
+                    family: task.family,
+                    design_tier: task.design_tier,
+                    hard_lb: task.hard_lb,
+                    before_ops,
+                    after_ops: before_ops,
+                    peak_regs: task.incumbent_peak,
+                    improved: false,
+                    best: None,
+                    elites: Vec::new(),
+                    bridges: Vec::new(),
+                    op_wins: [0; 5],
+                    recombine_wins: 0,
+                    moves_attempted: 0,
+                    moves_accepted: 0,
+                };
+
+                let skip = task.family == Some(Family::Tiny) || before_ops <= task.hard_lb;
+                if !skip && !task.candidates.is_empty() {
+                    let mem = run_memetic(
+                        &out_row.puzzle,
+                        &task.candidates,
+                        &task.bridges,
+                        None,
+                        &mcfg,
+                        ws,
+                    );
+                    out_row.op_wins = mem.op_wins;
+                    out_row.recombine_wins = mem.recombine_wins;
+                    out_row.moves_attempted = mem.moves_attempted;
+                    out_row.moves_accepted = mem.moves_accepted;
+                    out_row.elites = mem.elites;
+                    out_row.bridges = mem.bridges;
+
+                    let new_ops = mem.best.program.len();
+                    if new_ops < before_ops
+                        || (new_ops == before_ops && mem.best.peak_regs < task.incumbent_peak)
+                    {
+                        out_row.after_ops = new_ops;
+                        out_row.peak_regs = mem.best.peak_regs;
+                        out_row.improved = new_ops < before_ops;
+                        out_row.best = Some(mem.best);
+                        if out_row.improved {
+                            win_cnt.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+
+                let done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                if done.is_multiple_of(25) || done == total_tasks {
+                    let wins = win_cnt.load(Ordering::Relaxed);
+                    eprintln!(
+                        "[lns] progress {done}/{total_tasks} wins={wins} elapsed={:.1}s",
+                        start.elapsed().as_secs_f64()
+                    );
+                }
+                out_row
+            })
+            .collect()
+    });
+
+    let mut non_tiny_puzzles = 0usize;
+    let mut wins = 0usize;
+    let mut op_wins = [0usize; 5];
+    let mut recombine_wins = 0usize;
+    let mut bridges_inserted = 0usize;
+    let mut elites_inserted = 0usize;
+    let mut moves_attempted = 0usize;
+    let mut moves_accepted = 0usize;
+    let mut total_hard_lb = 0usize;
+    let mut before_total_ops = 0usize;
+    let mut after_total_ops = 0usize;
+    let mut max_peak_regs = 0u8;
+    let mut by_family_tier: BTreeMap<(&'static str, &'static str), LnsCellStats> = BTreeMap::new();
+
+    for row in results {
+        total_hard_lb += row.hard_lb;
+        before_total_ops += row.before_ops;
+        after_total_ops += row.after_ops;
+        max_peak_regs = max_peak_regs.max(row.peak_regs);
+        for (i, w) in row.op_wins.iter().enumerate() {
+            op_wins[i] += *w;
+        }
+        recombine_wins += row.recombine_wins;
+        moves_attempted += row.moves_attempted;
+        moves_accepted += row.moves_accepted;
+        if row.improved {
+            wins += 1;
+        }
+        if let Some(ref best) = row.best {
+            let _ = store.promote_bkp(&row.puzzle, best)?;
+        }
+        for e in &row.elites {
+            if store.insert_elite(&row.puzzle.id, e, None)? {
+                elites_inserted += 1;
+            }
+        }
+        if !row.bridges.is_empty() {
+            bridges_inserted += store.insert_bridges(&row.puzzle.id, &row.bridges)?;
+        }
+
+        if let (Some(fam), Some(tier)) = (row.family, row.design_tier) {
+            if fam != Family::Tiny {
+                non_tiny_puzzles += 1;
+            }
+            let cell = by_family_tier
+                .entry((fam.as_str(), tier.as_str()))
+                .or_default();
+            cell.count += 1;
+            if row.improved {
+                cell.wins += 1;
+            }
+            cell.hard_lb_sum += row.hard_lb;
+            cell.before_ops_sum += row.before_ops;
+            cell.after_ops_sum += row.after_ops;
+            cell.max_peak_regs = cell.max_peak_regs.max(row.peak_regs);
+        }
+    }
+
+    Ok(LnsRunSummary {
+        puzzles: total_tasks,
+        non_tiny_puzzles,
+        wins,
+        op_wins,
+        recombine_wins,
+        bridges_inserted,
+        elites_inserted,
+        moves_attempted,
+        moves_accepted,
         total_hard_lb,
         before_total_ops,
         after_total_ops,

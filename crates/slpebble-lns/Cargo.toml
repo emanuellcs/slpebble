@@ -13,6 +13,15 @@ slpebble-core.workspace = true
 slpebble-pebble.workspace = true
 slpebble-mitm-cpu.workspace = true
 slpebble-cpsat.workspace = true
+slpebble-store.workspace = true
+egg.workspace = true
+hashbrown.workspace = true
+rand.workspace = true
+rand_xoshiro.workspace = true
+smallvec.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
 
 [lints]
 workspace = true

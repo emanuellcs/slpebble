@@ -1,0 +1,395 @@
+//! Tier 1B dominance-collapsed beam search over quiescent Theorem 2 states.
+
+use bitvec::prelude::BitVec;
+use hashbrown::HashMap;
+use slpebble_core::{MAX_REGS, NodeId, NodeKind, Puzzle, ValueDag};
+
+use crate::color::{color_schedule, eval_order};
+use crate::tier1a::{DagMeta, cascade_score, schedule_tier1a_unchecked};
+use crate::types::{PebbleError, PebbleResult};
+
+/// Default beam width for Tier 1B pebbling.
+pub const DEFAULT_BEAM_WIDTH: usize = 64;
+const MAX_SPIKE_BRANCH: usize = 10;
+
+/// Quiescent state after draining all ready zero-spike (`|D| >= 1`) cascades.
+#[derive(Clone)]
+pub(crate) struct PebbleSearchState {
+    pub(crate) scheduled: BitVec,
+    pub(crate) rem_uses: Vec<u32>,
+    pub(crate) unsched_preds: Vec<u8>,
+    pub(crate) ready: Vec<u32>,
+    pub(crate) live_count: usize,
+    pub(crate) peak: u8,
+    pub(crate) order: Vec<NodeId>,
+}
+
+impl PebbleSearchState {
+    pub(crate) fn new(meta: &DagMeta) -> Self {
+        let mut live_count = 0usize;
+        let mut ready = Vec::with_capacity(64);
+        for i in 0..meta.n {
+            if meta.is_op[i] {
+                if meta.init_unsched_preds[i] == 0 {
+                    ready.push(i as u32);
+                }
+            } else if meta.init_rem_uses[i] > 0 {
+                live_count += 1;
+            }
+        }
+        Self {
+            scheduled: BitVec::repeat(false, meta.n),
+            rem_uses: meta.init_rem_uses.clone(),
+            unsched_preds: meta.init_unsched_preds.clone(),
+            ready,
+            live_count,
+            peak: live_count as u8,
+            order: Vec::with_capacity(meta.op_count),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_cascade_node(&self, dag: &ValueDag, v: usize) -> bool {
+        let NodeKind::Op { left, right, .. } = dag.nodes[v].kind else {
+            return false;
+        };
+        let l = left.index();
+        let r = right.index();
+        self.rem_uses[l] == 1 || (r != l && self.rem_uses[r] == 1)
+    }
+
+    /// Executes operation `v`, which must already be removed from `self.ready`.
+    #[inline]
+    pub(crate) fn step_op(&mut self, dag: &ValueDag, meta: &DagMeta, v: usize) {
+        let NodeKind::Op { left, right, .. } = dag.nodes[v].kind else {
+            return;
+        };
+        let l = left.index();
+        let r = right.index();
+        let dying = self.rem_uses[l] == 1 || (r != l && self.rem_uses[r] == 1);
+        let r_t = if dying {
+            self.live_count
+        } else {
+            self.live_count + 1
+        };
+        self.peak = self.peak.max(r_t as u8);
+        self.scheduled.set(v, true);
+        self.order.push(NodeId(v as u32));
+
+        self.rem_uses[l] -= 1;
+        if self.rem_uses[l] == 0 {
+            self.live_count -= 1;
+        }
+        if r != l {
+            self.rem_uses[r] -= 1;
+            if self.rem_uses[r] == 0 {
+                self.live_count -= 1;
+            }
+        }
+        if self.rem_uses[v] > 0 {
+            self.live_count += 1;
+        }
+
+        for &w_u32 in meta.consumers(v) {
+            let w = w_u32 as usize;
+            if !self.scheduled[w] {
+                self.unsched_preds[w] -= 1;
+                if self.unsched_preds[w] == 0 {
+                    self.ready.push(w_u32);
+                }
+            }
+        }
+    }
+
+    /// Executes Theorem 2 zero-spike dominance drains until only spike steps (`|D| = 0`) remain ready.
+    pub(crate) fn drain_zero_spikes(&mut self, dag: &ValueDag, meta: &DagMeta) {
+        loop {
+            let mut best_pos: Option<usize> = None;
+            let mut best_key = (0u8, 0u8, 0u32, 0usize);
+            for (pos, &vid_u32) in self.ready.iter().enumerate() {
+                let vid = vid_u32 as usize;
+                if self.is_cascade_node(dag, vid) {
+                    let key = cascade_score(dag, meta, &self.rem_uses, vid);
+                    if best_pos.is_none() || key > best_key {
+                        best_key = key;
+                        best_pos = Some(pos);
+                    }
+                }
+            }
+            let Some(pos) = best_pos else {
+                break;
+            };
+            let chosen = self.ready.swap_remove(pos) as usize;
+            self.step_op(dag, meta, chosen);
+        }
+    }
+
+    /// Returns candidate spike positions inside `self.ready` ordered by heuristic quality.
+    pub(crate) fn sorted_spike_positions(&self, dag: &ValueDag, meta: &DagMeta) -> Vec<usize> {
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        struct SpikeScore(u8, usize, u8, u32, usize);
+
+        let mut cands: Vec<(SpikeScore, usize)> = self
+            .ready
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, &vid_u32)| {
+                let vid = vid_u32 as usize;
+                if self.is_cascade_node(dag, vid) {
+                    return None;
+                }
+                let NodeKind::Op { left, right, .. } = dag.nodes[vid].kind else {
+                    return None;
+                };
+                let l = left.index();
+                let r = right.index();
+                let rem_min = if l == r {
+                    self.rem_uses[l]
+                } else {
+                    self.rem_uses[l].min(self.rem_uses[r])
+                };
+                let mut unlocks_ready = 0usize;
+                let mut unlocks_casc = 0usize;
+                for &w_u32 in meta.consumers(vid) {
+                    let w = w_u32 as usize;
+                    if !self.scheduled[w] && self.unsched_preds[w] == 1 {
+                        unlocks_ready += 1;
+                        if self.is_cascade_node(dag, w) || self.rem_uses[vid] == 1 {
+                            unlocks_casc += 1;
+                        }
+                    }
+                }
+                let is_sink = u8::from(self.rem_uses[vid] == 0);
+                let key = SpikeScore(
+                    1 - is_sink,
+                    usize::MAX - unlocks_casc,
+                    u8::from(rem_min > 2),
+                    rem_min,
+                    usize::MAX - unlocks_ready,
+                );
+                Some((key, pos))
+            })
+            .collect();
+        cands.sort_unstable_by_key(|&(k, p)| (k, p));
+        cands.into_iter().map(|(_, pos)| pos).collect()
+    }
+}
+
+/// Runs Tier 1B dominance-collapsed beam search, verifying the DAG specification first.
+pub fn schedule_tier1b(
+    puzzle: &Puzzle,
+    dag: &ValueDag,
+    beam_width: usize,
+) -> Result<PebbleResult, PebbleError> {
+    slpebble_core::verify_dag(puzzle, dag)?;
+    schedule_tier1b_unchecked(dag, beam_width)
+}
+
+/// Runs Tier 1B beam search over an already-verified [`ValueDag`] without repeating `verify_dag`.
+pub fn schedule_tier1b_unchecked(
+    dag: &ValueDag,
+    beam_width: usize,
+) -> Result<PebbleResult, PebbleError> {
+    let meta = DagMeta::from_dag(dag);
+    if meta.op_count == 0 {
+        return Ok(PebbleResult::Feasible {
+            program: slpebble_core::LinearProgram::default(),
+            peak_regs: 0,
+        });
+    }
+
+    let effective_width = if meta.op_count > 1_024 {
+        beam_width.clamp(8, 32)
+    } else {
+        beam_width.max(1)
+    };
+
+    let mut init = PebbleSearchState::new(&meta);
+    init.drain_zero_spikes(dag, &meta);
+    if init.peak as usize <= MAX_REGS && init.order.len() == meta.op_count {
+        let (program, peak) = color_schedule(dag, &init.order)?;
+        return Ok(PebbleResult::Feasible {
+            program,
+            peak_regs: peak,
+        });
+    }
+
+    let mut beam: Vec<PebbleSearchState> = if (init.peak as usize) <= MAX_REGS {
+        vec![init]
+    } else {
+        Vec::new()
+    };
+
+    while !beam.is_empty() {
+        let mut dedup_idx: HashMap<BitVec, usize> = HashMap::with_capacity(effective_width * 4);
+        let mut next_beam: Vec<PebbleSearchState> = Vec::with_capacity(effective_width * 4);
+
+        for state in &beam {
+            if state.order.len() == meta.op_count {
+                let (program, peak) = color_schedule(dag, &state.order)?;
+                return Ok(PebbleResult::Feasible {
+                    program,
+                    peak_regs: peak,
+                });
+            }
+            if state.live_count + 1 > MAX_REGS {
+                continue;
+            }
+            let positions = state.sorted_spike_positions(dag, &meta);
+            for pos in positions.into_iter().take(MAX_SPIKE_BRANCH) {
+                let mut child = state.clone();
+                let chosen = child.ready.swap_remove(pos) as usize;
+                child.step_op(dag, &meta, chosen);
+                if (child.peak as usize) > MAX_REGS {
+                    continue;
+                }
+                child.drain_zero_spikes(dag, &meta);
+                if (child.peak as usize) > MAX_REGS {
+                    continue;
+                }
+                if child.order.len() == meta.op_count {
+                    let (program, peak) = color_schedule(dag, &child.order)?;
+                    return Ok(PebbleResult::Feasible {
+                        program,
+                        peak_regs: peak,
+                    });
+                }
+
+                if let Some(&slot) = dedup_idx.get(&child.scheduled) {
+                    if (child.peak, child.live_count)
+                        < (next_beam[slot].peak, next_beam[slot].live_count)
+                    {
+                        next_beam[slot] = child;
+                    }
+                } else {
+                    let slot = next_beam.len();
+                    dedup_idx.insert(child.scheduled.clone(), slot);
+                    next_beam.push(child);
+                }
+            }
+        }
+
+        if next_beam.is_empty() {
+            break;
+        }
+        if next_beam.len() > effective_width {
+            next_beam.sort_unstable_by_key(|s| {
+                (
+                    s.live_count,
+                    s.peak,
+                    meta.op_count.saturating_sub(s.order.len()),
+                )
+            });
+            next_beam.truncate(effective_width);
+        }
+        beam = next_beam;
+    }
+
+    match schedule_tier1a_unchecked(dag)? {
+        ok @ PebbleResult::Feasible { .. } => Ok(ok),
+        PebbleResult::Rematerialized { .. } => unreachable!(),
+        PebbleResult::Infeasible {
+            peak_regs,
+            bottleneck_antichain,
+            ..
+        } => Ok(PebbleResult::Infeasible {
+            peak_regs: peak_regs.max((MAX_REGS + 1) as u8),
+            bottleneck_antichain,
+            proven_exact: false,
+        }),
+    }
+}
+
+/// Runs unconstrained-ceiling Tier 1B beam search to obtain the minimum-peak schedule
+/// (used by Tier 2B rematerialization when peak > 48).
+pub(crate) fn beam_min_peak_order(
+    dag: &ValueDag,
+    beam_width: usize,
+) -> Option<(Vec<NodeId>, u8, usize, Vec<NodeId>)> {
+    let meta = DagMeta::from_dag(dag);
+    if meta.op_count == 0 {
+        return Some((Vec::new(), 0, 0, Vec::new()));
+    }
+
+    let effective_width = if meta.op_count > 1_024 {
+        beam_width.clamp(8, 32)
+    } else {
+        beam_width.max(1)
+    };
+
+    let mut init = PebbleSearchState::new(&meta);
+    init.drain_zero_spikes(dag, &meta);
+    if init.order.len() == meta.op_count {
+        let (peak, worst_step, worst_live) = eval_order(dag, &init.order);
+        return Some((init.order, peak, worst_step, worst_live));
+    }
+
+    let mut beam = vec![init];
+    let mut best_done: Option<(Vec<NodeId>, u8)> = None;
+
+    while !beam.is_empty() {
+        let mut dedup_idx: HashMap<BitVec, usize> = HashMap::with_capacity(effective_width * 4);
+        let mut next_beam: Vec<PebbleSearchState> = Vec::with_capacity(effective_width * 4);
+
+        for state in &beam {
+            if state.order.len() == meta.op_count {
+                if best_done.as_ref().is_none_or(|&(_, bp)| state.peak < bp) {
+                    best_done = Some((state.order.clone(), state.peak));
+                }
+                continue;
+            }
+            if let Some((_, bp)) = best_done
+                && state.peak >= bp
+            {
+                continue;
+            }
+            let positions = state.sorted_spike_positions(dag, &meta);
+            for pos in positions.into_iter().take(MAX_SPIKE_BRANCH) {
+                let mut child = state.clone();
+                let chosen = child.ready.swap_remove(pos) as usize;
+                child.step_op(dag, &meta, chosen);
+                child.drain_zero_spikes(dag, &meta);
+                if let Some((_, bp)) = best_done
+                    && child.peak >= bp
+                {
+                    continue;
+                }
+                if child.order.len() == meta.op_count {
+                    best_done = Some((child.order.clone(), child.peak));
+                    continue;
+                }
+                if let Some(&slot) = dedup_idx.get(&child.scheduled) {
+                    if (child.peak, child.live_count)
+                        < (next_beam[slot].peak, next_beam[slot].live_count)
+                    {
+                        next_beam[slot] = child;
+                    }
+                } else {
+                    let slot = next_beam.len();
+                    dedup_idx.insert(child.scheduled.clone(), slot);
+                    next_beam.push(child);
+                }
+            }
+        }
+
+        if next_beam.is_empty() {
+            break;
+        }
+        if next_beam.len() > effective_width {
+            next_beam.sort_unstable_by_key(|s| {
+                (
+                    s.peak,
+                    s.live_count,
+                    meta.op_count.saturating_sub(s.order.len()),
+                )
+            });
+            next_beam.truncate(effective_width);
+        }
+        beam = next_beam;
+    }
+
+    best_done.map(|(order, _)| {
+        let (peak, worst_step, worst_live) = eval_order(dag, &order);
+        (order, peak, worst_step, worst_live)
+    })
+}

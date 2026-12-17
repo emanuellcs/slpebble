@@ -1,4 +1,9 @@
-//! Layer 4 CLI orchestrator, floor calibrator, and 3-queue Thompson Sampling campaign driver.
+//! Layer 4 lower bounds, quantile calibrator, Thompson Sampling bandit, and CLI runner.
+
+pub mod bandit;
+pub mod bounds;
+pub mod calibrate;
+pub mod campaign;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -24,6 +29,17 @@ use slpebble_pebble::{
     schedule_tier1a,
 };
 use slpebble_store::Store;
+
+pub use bandit::{
+    ArmKind, ArmState, OPERATOR_VERSION, PuzzlePrecond, QueueKind, check_precondition,
+    split_delayed_credit,
+};
+pub use bounds::{ClusterFeature, PuzzleFeatures, compute_hard_lb, extract_features};
+pub use calibrate::{
+    CalibrateRow, CalibrationArtifact, CalibrationSummary, FamilyQuantileWeights, calibrate_store,
+    fit_within_family_artifact, predict_ach_floor,
+};
+pub use campaign::{CampaignConfig, CampaignSummary, CampaignTelemetry, run_campaign};
 
 /// Touches workspace crate links during Milestone 1 skeleton integration.
 #[must_use]
@@ -121,6 +137,8 @@ pub struct RecombineCellStats {
 #[derive(Clone, Debug)]
 pub struct RecombineRunSummary {
     pub puzzles: usize,
+    pub multi_cand: usize,
+    pub multi_cand_wins: usize,
     pub multi_cand_non_tiny: usize,
     pub multi_cand_non_tiny_wins: usize,
     pub total_wins: usize,
@@ -650,6 +668,8 @@ pub fn recombine_store_partition(
     });
 
     let mut total_wins = 0usize;
+    let mut multi_cand = 0usize;
+    let mut multi_cand_wins = 0usize;
     let mut multi_cand_non_tiny = 0usize;
     let mut multi_cand_non_tiny_wins = 0usize;
     let mut stage1_wins = 0usize;
@@ -688,6 +708,12 @@ pub fn recombine_store_partition(
                 let _ = store.insert_elite(&row.puzzle.id, cand, None);
             }
         }
+        if row.multi_cand {
+            multi_cand += 1;
+            if row.improved {
+                multi_cand_wins += 1;
+            }
+        }
         if let (Some(fam), Some(tier)) = (row.family, row.design_tier) {
             if fam != Family::Tiny && row.multi_cand {
                 multi_cand_non_tiny += 1;
@@ -714,6 +740,8 @@ pub fn recombine_store_partition(
 
     Ok(RecombineRunSummary {
         puzzles: total_tasks,
+        multi_cand,
+        multi_cand_wins,
         multi_cand_non_tiny,
         multi_cand_non_tiny_wins,
         total_wins,

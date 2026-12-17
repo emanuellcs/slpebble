@@ -6,8 +6,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use slpebble_cpsat::{BackendChoice, ortools_enabled};
 use slpebble_orchestrator::{
-    LnsPartitionConfig, RecombinePartitionConfig, benchmark_practice, construct_scored_into_store,
-    core_layer, lift_baseline_into_store, lns_store_partition, recombine_store_partition,
+    CampaignConfig, LnsPartitionConfig, RecombinePartitionConfig, benchmark_practice,
+    calibrate_store, construct_scored_into_store, core_layer, lift_baseline_into_store,
+    lns_store_partition, recombine_store_partition, run_campaign,
 };
 use slpebble_store::Store;
 
@@ -144,6 +145,84 @@ enum Commands {
         /// Export practice puzzles instead of scored puzzles.
         #[arg(long, default_value_t = false)]
         practice: bool,
+    },
+    /// Calibrate certified Tier A lower bounds and Tier B within-family 10th-percentile floors.
+    Calibrate {
+        /// SQLite WAL database path.
+        #[arg(long)]
+        db: PathBuf,
+        /// Optional output JSON file storing fitted quantile weights and family operator priors.
+        #[arg(long)]
+        model_out: Option<PathBuf>,
+        /// Worker threads used to analyze puzzle fingerprints.
+        #[arg(long, default_value_t = 8)]
+        workers: usize,
+    },
+    /// Run the continuous 3-queue Thompson Sampling campaign over `db`.
+    Run {
+        /// SQLite WAL database path.
+        #[arg(long)]
+        db: PathBuf,
+        /// Run over the practice partition (`is_practice = 1`) instead of scored puzzles.
+        #[arg(long, default_value_t = false)]
+        practice: bool,
+        /// Wall-clock campaign budget in hours (ignored if `--seconds` is supplied).
+        #[arg(long, default_value_t = 0.25)]
+        hours: f64,
+        /// Explicit wall-clock campaign budget in seconds overriding `--hours`.
+        #[arg(long)]
+        seconds: Option<f64>,
+        /// Worker threads for fast LNS and construction queues.
+        #[arg(long, default_value_t = 6)]
+        fast_workers: usize,
+        /// Worker threads for heavy CP-SAT / memetic recombination queues.
+        #[arg(long, default_value_t = 2)]
+        heavy_workers: usize,
+        /// Worker threads for the GPU / CPU affine cofactor scan queue (`0` disables queue).
+        #[arg(long, default_value_t = 1)]
+        gpu_workers: usize,
+        /// Internal threads per CP-SAT solve inside heavy workers.
+        #[arg(long, default_value_t = 2)]
+        solver_workers: usize,
+        /// Solver backend (`microlp`, `pumpkin`, `subprocess`, `ortools`).
+        #[arg(long, value_enum)]
+        backend: Option<CliBackend>,
+        /// Command tokens for `--backend subprocess` (whitespace separated).
+        #[arg(long, default_value = "/opt/venv/bin/python scripts/solve_exact.py")]
+        subprocess_cmd: String,
+        /// Maximum archived elites passed to each heavy recombination job.
+        #[arg(long, default_value_t = 10)]
+        max_elites: usize,
+        /// Enable CUDA hardware scanning when compiled with `--features cuda`.
+        #[arg(long, default_value_t = false)]
+        cuda: bool,
+        /// Deterministic PRNG seed.
+        #[arg(long, default_value_t = 2026)]
+        seed: u64,
+        /// Rolling CSV export trigger threshold (cumulative net instruction savings).
+        #[arg(long, default_value_t = 5)]
+        export_every_saved: usize,
+        /// Path to `puzzles.csv` enabling external verifier checks on rolling exports.
+        #[arg(long)]
+        puzzles: Option<PathBuf>,
+        /// Path to atomically maintained `submission.csv` output.
+        #[arg(long)]
+        export: Option<PathBuf>,
+        /// Optional standalone `slpebble-verify` executable gating rolling exports.
+        #[arg(long)]
+        verify_bin: Option<PathBuf>,
+        /// Optional project-local Python executable gating rolling exports.
+        #[arg(long)]
+        verify_python: Option<PathBuf>,
+        /// Optional pure-Python verifier script paired with `--verify-python`.
+        #[arg(long)]
+        verify_script: Option<PathBuf>,
+        /// Optional sentinel file path triggering graceful checkpoint shutdown when created.
+        #[arg(long)]
+        stop_file: Option<PathBuf>,
+        /// Optional JSON path for periodic and final campaign telemetry snapshots.
+        #[arg(long)]
+        telemetry: Option<PathBuf>,
     },
     /// Print summary statistics from the SQLite BKP store.
     Stats {
@@ -306,8 +385,10 @@ fn main() -> Result<()> {
                 0.0
             };
             println!(
-                "RECOMBINE_SUMMARY puzzles={} multi_cand_non_tiny={} wins={} win_rate_pct={:.2} total_wins={} stage1_wins={} stage2_wins={} cluster_wins={} cycle_exhausted={} avg_nodes={:.1} avg_edges={:.1} before={} after={} saved={} hard_lb={} max_peak={} elapsed_sec={:.2}",
+                "RECOMBINE_SUMMARY puzzles={} multi_cand={} multi_cand_wins={} multi_cand_non_tiny={} wins={} win_rate_pct={:.2} total_wins={} stage1_wins={} stage2_wins={} cluster_wins={} cycle_exhausted={} avg_nodes={:.1} avg_edges={:.1} before={} after={} saved={} hard_lb={} max_peak={} elapsed_sec={:.2}",
                 summary.puzzles,
+                summary.multi_cand,
+                summary.multi_cand_wins,
                 summary.multi_cand_non_tiny,
                 summary.multi_cand_non_tiny_wins,
                 win_pct,
@@ -464,6 +545,91 @@ fn main() -> Result<()> {
                 exp.total_ops,
                 exp.max_cell_bytes,
                 output.display()
+            );
+        }
+        Commands::Calibrate {
+            db,
+            model_out,
+            workers,
+        } => {
+            let summary = calibrate_store(&db, model_out.as_deref(), workers)?;
+            println!(
+                "CALIBRATE_SUMMARY total_puzzles={} practice_fit={} scored_hard_lb={} scored_ach_floor={:.1}",
+                summary.total_puzzles,
+                summary.practice_puzzles,
+                summary.scored_hard_lb_sum,
+                summary.scored_ach_floor_sum
+            );
+        }
+        Commands::Run {
+            db,
+            practice,
+            hours,
+            seconds,
+            fast_workers,
+            heavy_workers,
+            gpu_workers,
+            solver_workers,
+            backend,
+            subprocess_cmd,
+            max_elites,
+            cuda,
+            seed,
+            export_every_saved,
+            puzzles,
+            export,
+            verify_bin,
+            verify_python,
+            verify_script,
+            stop_file,
+            telemetry,
+        } => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                )
+                .with_writer(std::io::stderr)
+                .try_init();
+            let chosen = resolve_backend(backend, &subprocess_cmd);
+            let duration_secs = seconds.unwrap_or_else(|| (hours * 3600.0).max(1.0));
+            let cfg = CampaignConfig {
+                practice,
+                duration_secs,
+                fast_workers,
+                heavy_workers,
+                gpu_workers,
+                solver_workers,
+                backend: chosen,
+                max_elites,
+                use_cuda: cuda,
+                seed,
+                export_every_saved,
+                puzzles_csv: puzzles,
+                export_path: export,
+                verify_bin,
+                verify_python,
+                verify_script,
+                stop_file,
+                telemetry_path: telemetry,
+                ..CampaignConfig::default()
+            };
+            let summary = run_campaign(&db, &cfg)?;
+            println!(
+                "CAMPAIGN_SUMMARY puzzles={} initial_total={} final_total={} saved={} hard_lb={} ach_floor={:.1} jobs={} improved={} elites_added={} bridges_added={} exports={} cuda={} elapsed_sec={:.2}",
+                summary.puzzles,
+                summary.initial_total_ops,
+                summary.final_total_ops,
+                summary.ops_saved,
+                summary.total_hard_lb,
+                summary.total_ach_floor,
+                summary.jobs_completed,
+                summary.jobs_improved,
+                summary.elites_added,
+                summary.bridges_added,
+                summary.exports_completed,
+                summary.cuda_active,
+                summary.elapsed_sec
             );
         }
         Commands::Stats { db } => {

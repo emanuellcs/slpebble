@@ -6,8 +6,8 @@ use slpebble_core::{
 };
 use slpebble_pebble::{
     CompressedDag, DEFAULT_BEAM_WIDTH, DEFAULT_MAX_SPLITS, PebbleResult, canonicalize_pebble_safe,
-    color_schedule, eval_order, find_exact_min_peak_bnb, rematerialize_bottleneck, schedule_tier1a,
-    schedule_tier1b, schedule_tier2a,
+    color_schedule, eval_order, eval_order_trace, find_exact_min_peak_bnb,
+    rematerialize_bottleneck, schedule_tier1a, schedule_tier1b, schedule_tier2a,
 };
 
 fn reg(i: u8) -> Reg {
@@ -506,4 +506,84 @@ fn theorem2_bruteforce_exact_audit_14_op_layered_dag() {
     let (_, bnb_min, proven) = find_exact_min_peak_bnb(&dag, u8::MAX, false, 200_000);
     assert!(proven);
     assert_eq!(bnb_min, bf_min);
+}
+
+#[test]
+fn order_eval_reg_cost_and_large_peak_saturation() {
+    let (p47, dag47) = build_48_live_puzzle(false, false);
+    let r1a = schedule_tier1a(&p47, &dag47).unwrap();
+    assert!(r1a.is_feasible());
+    let op_order: Vec<NodeId> = dag47
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| matches!(n.kind, NodeKind::Op { .. }).then_some(NodeId(i as u32)))
+        .collect();
+    let ev = eval_order_trace(&dag47, &op_order, true);
+    assert_eq!(ev.r_step.len(), op_order.len());
+    if ev.peak <= 48 {
+        assert_eq!(ev.reg_cost(), 0);
+    } else {
+        let expected_near: usize = ev.r_step.iter().map(|&r| r.saturating_sub(46)).sum();
+        assert_eq!(ev.reg_cost(), 16 * (ev.peak - 48) + expected_near);
+    }
+
+    // Build an op chain holding > 256 live values simultaneously to check u8::MAX saturation.
+    let mut wide_dag = ValueDag::new();
+    let r0 = wide_dag.push_root(2, reg(0));
+    let mut leaves = Vec::with_capacity(260);
+    let mut cur = r0;
+    for k in 1..=260u64 {
+        cur = wide_dag.push_op(k * 2 + 2, Op::Add, cur, r0);
+        leaves.push(cur);
+    }
+    // Consume leaves[0] last so >= 260 intermediates stay live simultaneously.
+    let mut acc = leaves[1];
+    let mut acc_val = wide_dag.nodes[acc.index()].val;
+    for &leaf in &leaves[2..] {
+        acc_val += wide_dag.nodes[leaf.index()].val;
+        acc = wide_dag.push_op(acc_val, Op::Add, acc, leaf);
+    }
+    acc_val += wide_dag.nodes[leaves[0].index()].val;
+    wide_dag.push_op(acc_val, Op::Add, acc, leaves[0]);
+
+    let wide_ops: Vec<NodeId> = wide_dag
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| matches!(n.kind, NodeKind::Op { .. }).then_some(NodeId(i as u32)))
+        .collect();
+    let (peak_u8, _, _) = eval_order(&wide_dag, &wide_ops);
+    assert_eq!(peak_u8, u8::MAX);
+    let wide_ev = eval_order_trace(&wide_dag, &wide_ops, false);
+    assert!(wide_ev.peak >= 260);
+}
+
+#[test]
+fn compressed_dag_uses_sethi_ullman_order() {
+    let mut dag = ValueDag::new();
+    let r0 = dag.push_root(2, reg(0));
+    let r1 = dag.push_root(3, reg(1));
+    let r2 = dag.push_root(5, reg(2));
+    let r3 = dag.push_root(7, reg(3));
+
+    // Lighter left tree (1 op): 2 + 3 = 5.
+    let left_light = dag.push_op(5, Op::Add, r0, r1);
+    // Heavier right tree (demand 2): (5+7)=12, (2*3)=6 (not needed; make (5+7)*(r2+r3? use distinct leaves)).
+    let r4 = dag.push_root(11, reg(4));
+    let r5 = dag.push_root(13, reg(5));
+    let b1 = dag.push_op(12, Op::Add, r2, r3);
+    let b2 = dag.push_op(24, Op::Add, r4, r5);
+    let right_heavy = dag.push_op(288, Op::Mul, b1, b2);
+    let _top = dag.push_op(293, Op::Add, left_light, right_heavy);
+
+    let comp = CompressedDag::from_dag(&dag);
+    let all_super: Vec<usize> = (0..comp.super_nodes.len()).collect();
+    let expanded = comp.expand_order(&all_super);
+    assert_eq!(expanded.len(), dag.op_count());
+    let (peak, _, _) = eval_order(&dag, &expanded);
+    assert_eq!(
+        peak, 6,
+        "heavier subtree first must yield minimal tree demand"
+    );
 }

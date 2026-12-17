@@ -1,8 +1,9 @@
 //! Tier 1A dominance-collapsed priority scheduling portfolio (6 rules + peak restarts).
 
-use slpebble_core::{MAX_REGS, NodeId, NodeKind, Puzzle, ValueDag};
+use slpebble_core::{MAX_REGS, NodeId, NodeKind, Puzzle, ValueDag, zobrist};
 
-use crate::color::{color_schedule, compute_distinct_consumer_counts, eval_order};
+use crate::color::color_schedule;
+use crate::color::eval_order;
 use crate::types::{PebbleError, PebbleResult};
 
 #[derive(Clone, Copy)]
@@ -14,6 +15,12 @@ enum SpikeRule {
     PeakBiased { seed: u64 },
 }
 
+pub(crate) struct ConeInfo {
+    offsets: Vec<u32>,
+    ids: Vec<u32>,
+    sizes: Vec<usize>,
+}
+
 pub(crate) struct DagMeta {
     pub(crate) n: usize,
     pub(crate) op_count: usize,
@@ -23,7 +30,7 @@ pub(crate) struct DagMeta {
     consumer_offsets: Vec<u32>,
     consumer_data: Vec<u32>,
     pub(crate) ershov: Vec<u32>,
-    cone_info: Option<(Vec<usize>, Vec<usize>)>,
+    cone_info: Option<ConeInfo>,
 }
 
 impl DagMeta {
@@ -31,10 +38,9 @@ impl DagMeta {
         let n = dag.nodes.len();
         let mut is_op = vec![false; n];
         let mut op_count = 0usize;
-        let init_rem_uses = compute_distinct_consumer_counts(dag);
+        let mut init_rem_uses = vec![0u32; n];
         let mut init_unsched_preds = vec![0u8; n];
         let mut ershov = vec![1u32; n];
-        let mut consumer_counts = vec![0u32; n];
 
         for (idx, node) in dag.nodes.iter().enumerate() {
             if let NodeKind::Op { left, right, .. } = node.kind {
@@ -42,12 +48,12 @@ impl DagMeta {
                 op_count += 1;
                 let l = left.index();
                 let r = right.index();
-                consumer_counts[l] += 1;
+                init_rem_uses[l] += 1;
                 if is_op[l] {
                     init_unsched_preds[idx] += 1;
                 }
                 if r != l {
-                    consumer_counts[r] += 1;
+                    init_rem_uses[r] += 1;
                     if is_op[r] {
                         init_unsched_preds[idx] += 1;
                     }
@@ -65,7 +71,7 @@ impl DagMeta {
 
         let mut consumer_offsets = Vec::with_capacity(n + 1);
         let mut total_edges = 0u32;
-        for &cnt in &consumer_counts {
+        for &cnt in &init_rem_uses {
             consumer_offsets.push(total_edges);
             total_edges += cnt;
         }
@@ -106,6 +112,16 @@ impl DagMeta {
         &self.consumer_data[start..end]
     }
 
+    #[inline]
+    fn node_cones(&self, node: usize) -> &[u32] {
+        let Some(info) = &self.cone_info else {
+            return &[];
+        };
+        let start = info.offsets[node] as usize;
+        let end = info.offsets[node + 1] as usize;
+        &info.ids[start..end]
+    }
+
     fn ensure_cones(&mut self, dag: &ValueDag) {
         if self.cone_info.is_some() {
             return;
@@ -113,7 +129,7 @@ impl DagMeta {
         let sinks: Vec<usize> = (0..self.n)
             .filter(|&i| self.is_op[i] && self.init_rem_uses[i] == 0)
             .collect();
-        let mut sink_cones: Vec<(usize, Vec<usize>)> = Vec::with_capacity(sinks.len());
+        let mut sink_cones: Vec<Vec<usize>> = Vec::with_capacity(sinks.len());
         let mut seen = vec![usize::MAX; self.n];
         let mut stack = Vec::new();
         for (tag, &s) in sinks.iter().enumerate() {
@@ -133,30 +149,44 @@ impl DagMeta {
                     }
                 }
             }
-            sink_cones.push((s, cone));
+            sink_cones.push(cone);
         }
-        sink_cones.sort_by_key(|(_, c)| c.len());
+        sink_cones.sort_by_key(Vec::len);
 
-        let mut sink_cone_id = vec![usize::MAX; self.n];
+        let mut cone_counts = vec![0u32; self.n];
         let mut cone_sizes = Vec::with_capacity(sink_cones.len());
-        for (cid, (_, cone)) in sink_cones.iter().enumerate() {
+        let mut total_memberships = 0usize;
+        for cone in &sink_cones {
             cone_sizes.push(cone.len());
+            total_memberships += cone.len();
             for &node in cone {
-                if sink_cone_id[node] == usize::MAX {
-                    sink_cone_id[node] = cid;
-                }
+                cone_counts[node] += 1;
             }
         }
-        self.cone_info = Some((sink_cone_id, cone_sizes));
-    }
-}
 
-#[inline]
-const fn splitmix(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
+        let mut cone_offsets = Vec::with_capacity(self.n + 1);
+        let mut acc = 0u32;
+        for &cnt in &cone_counts {
+            cone_offsets.push(acc);
+            acc += cnt;
+        }
+        cone_offsets.push(acc);
+
+        let mut write_pos = cone_offsets[..self.n].to_vec();
+        let mut cone_ids = vec![0u32; total_memberships];
+        for (cid, cone) in sink_cones.iter().enumerate() {
+            let cid_u32 = cid as u32;
+            for &node in cone {
+                cone_ids[write_pos[node] as usize] = cid_u32;
+                write_pos[node] += 1;
+            }
+        }
+        self.cone_info = Some(ConeInfo {
+            offsets: cone_offsets,
+            ids: cone_ids,
+            sizes: cone_sizes,
+        });
+    }
 }
 
 #[inline]
@@ -188,7 +218,8 @@ fn schedule_with_rule(
     rule: SpikeRule,
     peak_set: Option<&[bool]>,
 ) -> Result<Vec<NodeId>, PebbleError> {
-    if matches!(rule, SpikeRule::ErshovDemand | SpikeRule::TargetConeDfs) {
+    let track_cones = matches!(rule, SpikeRule::ErshovDemand | SpikeRule::TargetConeDfs);
+    if track_cones {
         meta.ensure_cones(dag);
     }
 
@@ -196,10 +227,13 @@ fn schedule_with_rule(
     let mut unsched_preds = meta.init_unsched_preds.clone();
     let mut scheduled = vec![false; meta.n];
     let mut live = vec![false; meta.n];
-    let mut cone_rem = meta
-        .cone_info
-        .as_ref()
-        .map_or_else(Vec::new, |(_, sizes)| sizes.clone());
+    let mut cone_rem = if track_cones {
+        meta.cone_info
+            .as_ref()
+            .map_or_else(Vec::new, |info| info.sizes.clone())
+    } else {
+        Vec::new()
+    };
 
     for i in 0..meta.n {
         if !meta.is_op[i] && rem_uses[i] > 0 {
@@ -284,10 +318,9 @@ fn schedule_with_rule(
 
         scheduled[chosen] = true;
         order.push(NodeId(chosen as u32));
-        if let Some((sink_cone_id, _)) = &meta.cone_info {
-            let cid = sink_cone_id[chosen];
-            if cid != usize::MAX {
-                cone_rem[cid] = cone_rem[cid].saturating_sub(1);
+        if track_cones {
+            for &cid in meta.node_cones(chosen) {
+                cone_rem[cid as usize] = cone_rem[cid as usize].saturating_sub(1);
             }
         }
 
@@ -370,7 +403,11 @@ fn spike_priority(
     let l = left.index();
     let r = right.index();
     let min_rem = rem_uses[l].min(rem_uses[r]) as u64;
-    let sum_rem = (rem_uses[l] + rem_uses[r]) as u64;
+    let sum_rem = if l == r {
+        rem_uses[l]
+    } else {
+        rem_uses[l] + rem_uses[r]
+    } as u64;
 
     match rule {
         SpikeRule::LastUseProximity => (min_rem, sum_rem, u64::from(meta.ershov[vid]), vid),
@@ -379,14 +416,12 @@ fn spike_priority(
                 !(matches!(dag.nodes[l].kind, NodeKind::Root { .. })
                     && matches!(dag.nodes[r].kind, NodeKind::Root { .. })),
             );
-            let cone_left = meta.cone_info.as_ref().map_or(usize::MAX, |(ids, _)| {
-                let cid = ids[vid];
-                if cid == usize::MAX {
-                    usize::MAX
-                } else {
-                    cone_rem[cid]
-                }
-            });
+            let cone_left = meta
+                .node_cones(vid)
+                .iter()
+                .map(|&cid| cone_rem[cid as usize])
+                .min()
+                .unwrap_or(usize::MAX);
             (
                 1 - has_open_parent,
                 cone_left as u64,
@@ -409,19 +444,17 @@ fn spike_priority(
             )
         }
         SpikeRule::TargetConeDfs => {
-            let cone_left = meta.cone_info.as_ref().map_or(usize::MAX, |(ids, _)| {
-                let cid = ids[vid];
-                if cid == usize::MAX {
-                    usize::MAX
-                } else {
-                    cone_rem[cid]
-                }
-            });
+            let cone_left = meta
+                .node_cones(vid)
+                .iter()
+                .map(|&cid| cone_rem[cid as usize])
+                .min()
+                .unwrap_or(usize::MAX);
             (cone_left as u64, min_rem, sum_rem, vid)
         }
         SpikeRule::PeakBiased { seed } => {
             let touches_peak = peak_set.map_or(0, |p| u64::from(p[l] || p[r]));
-            let jitter = splitmix(seed ^ (vid as u64)) & 7;
+            let jitter = zobrist::splitmix64(seed ^ (vid as u64)) & 7;
             (1 - touches_peak, min_rem + jitter, sum_rem, vid)
         }
     }
@@ -551,7 +584,7 @@ pub fn schedule_tier1a_unchecked(dag: &ValueDag) -> Result<PebbleResult, PebbleE
         }
     }
 
-    if (49..=54).contains(&best_peak) {
+    if usize::from(best_peak) > MAX_REGS && usize::from(best_peak) <= MAX_REGS + 16 {
         let mut peak_mask = vec![false; meta.n];
         for &id in &best_worst_live {
             peak_mask[id.index()] = true;
@@ -574,6 +607,10 @@ pub fn schedule_tier1a_unchecked(dag: &ValueDag) -> Result<PebbleResult, PebbleE
             if peak < best_peak {
                 best_peak = peak;
                 best_worst_live = worst_live;
+                peak_mask.fill(false);
+                for &id in &best_worst_live {
+                    peak_mask[id.index()] = true;
+                }
             }
         }
     }

@@ -75,6 +75,24 @@ fn load_specs(path: &Path, allow_subset: bool) -> Result<HashMap<String, Spec>> 
                 starting_values.len()
             );
         }
+        for &sv in &starting_values {
+            if sv == 0 || sv > row.value_limit {
+                bail!(
+                    "puzzle {}: starting value {sv} out of 1..={}",
+                    row.id,
+                    row.value_limit
+                );
+            }
+        }
+        for &tg in &targets {
+            if tg == 0 || tg > row.value_limit {
+                bail!(
+                    "puzzle {}: target {tg} out of 1..={}",
+                    row.id,
+                    row.value_limit
+                );
+            }
+        }
         if specs
             .insert(
                 row.id.clone(),

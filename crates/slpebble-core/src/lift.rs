@@ -34,8 +34,7 @@ pub fn verify_program(
             limit: MAX_INSTRUCTIONS,
         });
     }
-    let json = program.to_json_string()?;
-    let cell_bytes = json.len();
+    let cell_bytes = program.compact_json_len();
     if cell_bytes > MAX_CELL_BYTES {
         return Err(VerifyError::CellBytesExceeded {
             bytes: cell_bytes,
@@ -104,6 +103,7 @@ pub fn verify_dag(puzzle: &Puzzle, dag: &ValueDag) -> Result<(), VerifyError> {
     puzzle.validate_spec()?;
 
     let mut computed: HashSet<u64> = puzzle.starting_values.iter().copied().collect();
+    let mut seen_root_regs = 0u64;
     for (idx, node) in dag.nodes.iter().enumerate() {
         match node.kind {
             NodeKind::Root { reg } => {
@@ -113,6 +113,14 @@ pub fn verify_dag(puzzle: &Puzzle, dag: &ValueDag) -> Result<(), VerifyError> {
                         reg: reg.raw(),
                     });
                 }
+                let bit = 1u64 << reg.index();
+                if (seen_root_regs & bit) != 0 {
+                    return Err(VerifyError::InvalidDagRoot {
+                        node: idx as u32,
+                        reg: reg.raw(),
+                    });
+                }
+                seen_root_regs |= bit;
             }
             NodeKind::Op { op, left, right } => {
                 if left.index() >= idx {
@@ -165,19 +173,37 @@ pub fn lift_program_to_dag(
     puzzle: &Puzzle,
     program: &LinearProgram,
 ) -> Result<ValueDag, VerifyError> {
-    verify_program(puzzle, program)?;
+    puzzle.validate_spec()?;
+    if program.len() > MAX_INSTRUCTIONS {
+        return Err(VerifyError::TooManyInstructions {
+            len: program.len(),
+            limit: MAX_INSTRUCTIONS,
+        });
+    }
+    let cell_bytes = program.compact_json_len();
+    if cell_bytes > MAX_CELL_BYTES {
+        return Err(VerifyError::CellBytesExceeded {
+            bytes: cell_bytes,
+            limit: MAX_CELL_BYTES,
+        });
+    }
 
     let mut dag = ValueDag::new();
     let mut reg_val: [Option<u64>; MAX_REGS] = [None; MAX_REGS];
     let mut reg_node: [Option<NodeId>; MAX_REGS] = [None; MAX_REGS];
     let mut val_root: hashbrown::HashMap<u64, NodeId> = hashbrown::HashMap::new();
+    let mut remaining: HashSet<u64> = puzzle.targets.iter().copied().collect();
 
     for (idx, &val) in puzzle.starting_values.iter().enumerate() {
         reg_val[idx] = Some(val);
+        remaining.remove(&val);
         let root_id = if let Some(&existing) = val_root.get(&val) {
             existing
         } else {
-            let reg = Reg::new(idx as u8)?;
+            let reg_idx = u8::try_from(idx).map_err(|_| {
+                VerifyError::RegisterOutOfRange(i64::try_from(idx).unwrap_or(i64::MAX))
+            })?;
+            let reg = Reg::new(reg_idx)?;
             let id = dag.push_root(val, reg);
             val_root.insert(val, id);
             id
@@ -214,12 +240,19 @@ pub fn lift_program_to_dag(
                 limit: puzzle.value_limit,
             },
         )?;
-        if !seen_computed.insert(res) {
+        if !seen_computed.insert(res) || val_root.contains_key(&res) {
             has_dup = true;
         }
+        remaining.remove(&res);
         let id = dag.push_op(res, inst.op, na, nb);
         reg_val[inst.dst.index()] = Some(res);
         reg_node[inst.dst.index()] = Some(id);
+    }
+
+    if !remaining.is_empty() {
+        let mut missing: Vec<u64> = remaining.into_iter().collect();
+        missing.sort_unstable();
+        return Err(VerifyError::UncoveredTargets(missing));
     }
 
     dag.recompute_hashes();

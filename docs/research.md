@@ -10,7 +10,7 @@ The reference development and verification environment uses pure-Rust host execu
 | :--- | :--- | :--- |
 | Operating System | Fedora Linux 45 (Workstation Edition), kernel `7.3.9-300.fc45.x86_64` | Standard `x86_64-unknown-linux-gnu` build target. |
 | CPU | 13th Gen Intel Core i7-1355U (10 cores, 12 threads) | Supports `avx2`, `avx_vnni`, `bmi1`, `bmi2`, `adx`, `fma`, `popcnt`, `abm`, `aes`, `pclmulqdq`; 128-bit arithmetic lowers to `mulx`/`adcx`/`adox`. |
-| Memory and Storage | 15 GiB RAM (11 GiB available), 927 GiB NVMe | Suits L3-resident $F_2(P)$ frontier tables per worker while capping concurrent heavy CP-SAT workers. |
+| Memory and Storage | 15 GiB RAM (13 GiB available), 927 GiB NVMe | Suits L3-resident $F_2(P)$ frontier tables per worker while capping concurrent heavy CP-SAT workers. |
 | Rust Toolchain | `rustc 1.100.1` (`20ddd0171`), LLVM `23.1.5`, `cargo 1.100.1`, `clippy`, `rustfmt` | Full Rust 2024 edition support above workspace MSRV `1.89`. |
 | C/C++ Build Tools | `gcc`/`g++ 16.2.1`, GNU `make 4.4.1`, `pkg-config 2.5.1`, `libprotoc 3.19.6` | Compiles bundled C SQLite and zstd via `cc`; `cmake`, `clang`, `ninja`, and `lld` are absent on the host. |
 | GPU and CUDA | Intel Raptor Lake-P Iris Xe iGPU only; no NVIDIA GPU or `nvcc` | CUDA PTX compilation and driver bindings stay gated behind `--features cuda`; CPU reciprocal and Bloom scanners compile natively. |

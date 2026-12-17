@@ -159,3 +159,151 @@ fn wal_bkp_promotion_codec_and_export_round_trip() {
     assert_eq!(store.integrity_check().unwrap(), "ok");
     store.checkpoint_wal().unwrap();
 }
+
+#[test]
+fn elite_conflict_update_pruning_and_schema_migration() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("mig.db");
+
+    // Simulate a legacy user_version = 0 DB with the old 2-column index.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE puzzles (
+                id TEXT PRIMARY KEY,
+                is_practice INTEGER NOT NULL,
+                family TEXT,
+                design_tier TEXT,
+                starting_values_json TEXT NOT NULL,
+                targets_json TEXT NOT NULL,
+                value_limit INTEGER NOT NULL,
+                registers INTEGER NOT NULL,
+                hard_lb INTEGER NOT NULL,
+                ach_floor REAL,
+                fingerprint_json TEXT
+            );
+            CREATE TABLE bkp (
+                puzzle_id TEXT PRIMARY KEY REFERENCES puzzles(id),
+                program_json TEXT NOT NULL,
+                op_count INTEGER NOT NULL,
+                cell_bytes INTEGER NOT NULL,
+                peak_regs INTEGER NOT NULL,
+                bit_sum INTEGER NOT NULL,
+                provenance TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE elite_archive (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                puzzle_id TEXT NOT NULL REFERENCES puzzles(id),
+                edge_hash INTEGER NOT NULL,
+                value_hash INTEGER NOT NULL,
+                op_count INTEGER NOT NULL,
+                peak_regs INTEGER NOT NULL,
+                bit_sum INTEGER NOT NULL,
+                provenance TEXT NOT NULL,
+                dag_rkyv_zstd BLOB NOT NULL,
+                cone_costs_json TEXT,
+                created_at INTEGER NOT NULL,
+                UNIQUE(puzzle_id, edge_hash)
+            );
+            CREATE INDEX idx_elite_puzzle ON elite_archive(puzzle_id, op_count);",
+        )
+        .unwrap();
+    }
+
+    let mut store = Store::open(&db_path).unwrap();
+    let uv: i64 = store
+        .connection()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(uv, 1);
+
+    let idx_sql: String = store
+        .connection()
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_elite_puzzle'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(idx_sql.contains("peak_regs") && idx_sql.contains("bit_sum"));
+
+    let puzzle = Puzzle {
+        id: "scored_0001".to_owned(),
+        starting_values: vec![3],
+        targets: vec![1, 2, 5, 8],
+        value_limit: 9,
+        registers: 48,
+    };
+    store.upsert_puzzle(&puzzle, 4).unwrap();
+    let prog = LinearProgram::from_json_str(r#"[["/",0,0,1],["-",0,1,2],["+",0,2,3],["+",0,3,4]]"#)
+        .unwrap();
+    let mut dag = lift_program_to_dag(&puzzle, &prog).unwrap();
+    dag.canonicalize(&puzzle).unwrap();
+
+    let high_peak = CandidateDag {
+        dag: dag.clone(),
+        program: prog.clone(),
+        peak_regs: 12,
+        provenance: "hi".to_owned(),
+        discovery_cost_sec: 0.0,
+    };
+    assert!(store.promote_bkp(&puzzle, &high_peak).unwrap());
+    assert!(store.insert_elite(&puzzle.id, &high_peak, None).unwrap());
+
+    // Same edge_hash with strictly lower peak_regs must update via ON CONFLICT DO UPDATE.
+    let low_peak = CandidateDag {
+        dag: dag.clone(),
+        program: prog.clone(),
+        peak_regs: 4,
+        provenance: "lo".to_owned(),
+        discovery_cost_sec: 0.0,
+    };
+    assert!(store.insert_elite(&puzzle.id, &low_peak, None).unwrap());
+    assert!(!store.insert_elite(&puzzle.id, &high_peak, None).unwrap());
+    let loaded = store.load_elites(&puzzle.id, 10).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].peak_regs, 4);
+    assert_eq!(loaded[0].provenance, "lo");
+
+    // Insert a second elite exceeding the ratio ceiling and verify prune_elites drops it.
+    let mut bloated_dag = dag;
+    let r0 = slpebble_core::NodeId(0);
+    for _ in 0..10 {
+        bloated_dag.push_op(6, Op::Add, r0, r0);
+    }
+    bloated_dag.recompute_hashes();
+    let bloated = CandidateDag {
+        dag: bloated_dag,
+        program: prog,
+        peak_regs: 5,
+        provenance: "bloated".to_owned(),
+        discovery_cost_sec: 0.0,
+    };
+    assert!(store.insert_elite(&puzzle.id, &bloated, None).unwrap());
+    assert_eq!(
+        store.prune_elites(Some(&puzzle.id), 10, 1.25, 2).unwrap(),
+        1
+    );
+    assert_eq!(store.load_elites(&puzzle.id, 10).unwrap().len(), 1);
+
+    let bridges = vec![
+        HypergraphBridge {
+            op: Op::Add,
+            left_val: 1,
+            right_val: 2,
+            result_val: 3,
+            provenance: "b1".to_owned(),
+        },
+        HypergraphBridge {
+            op: Op::Add,
+            left_val: 2,
+            right_val: 3,
+            result_val: 5,
+            provenance: "b2".to_owned(),
+        },
+    ];
+    assert_eq!(store.insert_bridges(&puzzle.id, &bridges).unwrap(), 2);
+    assert_eq!(store.prune_bridges(1).unwrap(), 1);
+    assert_eq!(store.load_bridges(&puzzle.id).unwrap()[0].result_val, 5);
+}

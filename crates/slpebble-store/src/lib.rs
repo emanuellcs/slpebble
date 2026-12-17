@@ -2,9 +2,11 @@
 
 pub mod codec;
 
-use std::fs::{self, File};
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use slpebble_core::{
@@ -56,7 +58,7 @@ CREATE TABLE IF NOT EXISTS elite_archive (
     UNIQUE(puzzle_id, edge_hash)
 );
 
-CREATE INDEX IF NOT EXISTS idx_elite_puzzle ON elite_archive(puzzle_id, op_count);
+CREATE INDEX IF NOT EXISTS idx_elite_puzzle ON elite_archive(puzzle_id, op_count, peak_regs, bit_sum);
 
 CREATE TABLE IF NOT EXISTS hypergraph_bridges (
     puzzle_id TEXT NOT NULL REFERENCES puzzles(id),
@@ -236,6 +238,22 @@ fn unix_epoch_secs() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+const SCHEMA_VERSION: i64 = 1;
+static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempFileGuard<'a> {
+    path: &'a Path,
+    committed: bool,
+}
+
+impl Drop for TempFileGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
 impl Store {
     /// Opens or creates a WAL-mode SQLite database at `path` and initializes all tables.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
@@ -250,6 +268,17 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        let user_version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if user_version < SCHEMA_VERSION {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 DROP INDEX IF EXISTS idx_elite_puzzle;
+                 CREATE INDEX IF NOT EXISTS idx_elite_puzzle
+                     ON elite_archive(puzzle_id, op_count, peak_regs, bit_sum);
+                 PRAGMA user_version = 1;
+                 COMMIT;",
+            )?;
+        }
         Ok(Self { conn })
     }
 
@@ -328,9 +357,7 @@ impl Store {
         cand: &CandidateDag,
     ) -> Result<bool, StoreError> {
         slpebble_core::verify_program(puzzle, &cand.program)?;
-        let json = cand.program.to_json_string()?;
         let new_ops = i64::try_from(cand.program.len()).unwrap_or(i64::MAX);
-        let new_bytes = i64::try_from(json.len()).unwrap_or(i64::MAX);
         let new_peak = i64::from(cand.peak_regs);
         let new_bits = cand.dag.bit_sum().cast_signed();
         let now = unix_epoch_secs();
@@ -354,6 +381,8 @@ impl Store {
         };
 
         if should_update {
+            let json = cand.program.to_json_string()?;
+            let new_bytes = i64::try_from(json.len()).unwrap_or(i64::MAX);
             tx.execute(
                 "INSERT INTO bkp (
                     puzzle_id, program_json, op_count, cell_bytes,
@@ -383,34 +412,169 @@ impl Store {
         Ok(should_update)
     }
 
-    /// Compresses and inserts a `CandidateDag` snapshot into `elite_archive`, deduplicating by `edge_hash`.
+    /// Compresses and upserts a `CandidateDag` snapshot into `elite_archive`, updating on
+    /// `(puzzle_id, edge_hash)` conflicts whenever `(op_count, peak_regs, bit_sum)` strictly improves.
     pub fn insert_elite(
         &self,
         puzzle_id: &str,
         cand: &CandidateDag,
         cone_costs_json: Option<&str>,
     ) -> Result<bool, StoreError> {
+        let new_ops = i64::try_from(cand.dag.op_count()).unwrap_or(i64::MAX);
+        let new_peak = i64::from(cand.peak_regs);
+        let new_bits = cand.dag.bit_sum().cast_signed();
+        let edge_h = cand.dag.edge_hash.cast_signed();
+
+        let existing: Option<(i64, i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT op_count, peak_regs, bit_sum
+                 FROM elite_archive
+                 WHERE puzzle_id = ?1 AND edge_hash = ?2",
+                params![puzzle_id, edge_h],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some(prev) = existing
+            && (new_ops, new_peak, new_bits) >= prev
+        {
+            return Ok(false);
+        }
+
         let blob = encode_dag(&cand.dag)?;
         let now = unix_epoch_secs();
-        let inserted = self.conn.execute(
-            "INSERT OR IGNORE INTO elite_archive (
+        let changed = self.conn.execute(
+            "INSERT INTO elite_archive (
                 puzzle_id, edge_hash, value_hash, op_count, peak_regs,
                 bit_sum, provenance, dag_rkyv_zstd, cone_costs_json, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(puzzle_id, edge_hash) DO UPDATE SET
+                value_hash = excluded.value_hash,
+                op_count = excluded.op_count,
+                peak_regs = excluded.peak_regs,
+                bit_sum = excluded.bit_sum,
+                provenance = excluded.provenance,
+                dag_rkyv_zstd = excluded.dag_rkyv_zstd,
+                cone_costs_json = excluded.cone_costs_json,
+                created_at = excluded.created_at
+             WHERE (excluded.op_count, excluded.peak_regs, excluded.bit_sum)
+                 < (elite_archive.op_count, elite_archive.peak_regs, elite_archive.bit_sum)",
             params![
                 puzzle_id,
-                cand.dag.edge_hash.cast_signed(),
+                edge_h,
                 cand.dag.value_hash.cast_signed(),
-                i64::try_from(cand.dag.op_count()).unwrap_or(i64::MAX),
-                i64::from(cand.peak_regs),
-                cand.dag.bit_sum().cast_signed(),
+                new_ops,
+                new_peak,
+                new_bits,
                 cand.provenance,
                 blob,
                 cone_costs_json,
                 now,
             ],
         )?;
-        Ok(inserted > 0)
+        Ok(changed > 0)
+    }
+
+    /// Prunes stale or dominated rows from `elite_archive`, keeping up to `max_keep_per_puzzle`
+    /// best-ranked elites within `floor(bkp_ops * max_ops_ratio) + max_ops_pad` (always retaining
+    /// the single best elite when `max_keep_per_puzzle > 0`).
+    pub fn prune_elites(
+        &mut self,
+        puzzle_id: Option<&str>,
+        max_keep_per_puzzle: usize,
+        max_ops_ratio: f64,
+        max_ops_pad: usize,
+    ) -> Result<usize, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let targets: Vec<(String, Option<i64>)> = if let Some(pid) = puzzle_id {
+            let bkp_ops: Option<i64> = tx
+                .query_row(
+                    "SELECT op_count FROM bkp WHERE puzzle_id = ?1",
+                    params![pid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            vec![(pid.to_owned(), bkp_ops)]
+        } else {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT e.puzzle_id, b.op_count
+                 FROM elite_archive e
+                 LEFT JOIN bkp b ON b.puzzle_id = e.puzzle_id
+                 ORDER BY e.puzzle_id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut deleted = 0usize;
+        {
+            let mut list_stmt = tx.prepare(
+                "SELECT id, op_count
+                 FROM elite_archive
+                 WHERE puzzle_id = ?1
+                 ORDER BY op_count ASC, peak_regs ASC, bit_sum ASC, id ASC",
+            )?;
+            let mut del_stmt = tx.prepare("DELETE FROM elite_archive WHERE id = ?1")?;
+
+            let ratio = if max_ops_ratio.is_finite() {
+                max_ops_ratio.max(1.0)
+            } else {
+                1.0
+            };
+            for (pid, bkp_ops) in targets {
+                let max_allowed = bkp_ops.map_or(usize::MAX, |bo| {
+                    let base = usize::try_from(bo).unwrap_or(0) as f64;
+                    #[allow(clippy::cast_sign_loss)]
+                    let scaled = (base * ratio).floor().max(0.0) as usize;
+                    scaled.saturating_add(max_ops_pad)
+                });
+                let entries: Vec<(i64, usize)> = list_stmt
+                    .query_map(params![pid], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            usize::try_from(r.get::<_, i64>(1)?).unwrap_or(usize::MAX),
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                for (rank, &(row_id, ops)) in entries.iter().enumerate() {
+                    let keep_first = rank == 0 && max_keep_per_puzzle > 0;
+                    let drop_row =
+                        !keep_first && (rank >= max_keep_per_puzzle || ops > max_allowed);
+                    if drop_row {
+                        deleted += del_stmt.execute(params![row_id])?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// Caps stored `hypergraph_bridges` per puzzle to `max_per_puzzle` rows (retaining largest results).
+    pub fn prune_bridges(&mut self, max_per_puzzle: usize) -> Result<usize, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = tx.execute(
+            "DELETE FROM hypergraph_bridges
+             WHERE rowid IN (
+                 SELECT rowid FROM (
+                     SELECT rowid,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY puzzle_id
+                                ORDER BY result_val DESC, op ASC, left_val ASC, right_val ASC
+                            ) AS rn
+                     FROM hypergraph_bridges
+                 )
+                 WHERE rn > ?1
+             )",
+            params![i64::try_from(max_per_puzzle).unwrap_or(i64::MAX)],
+        )?;
+        tx.commit()?;
+        Ok(deleted)
     }
 
     /// Loads the stored BKP program and metrics for `puzzle_id`.
@@ -477,7 +641,15 @@ impl Store {
         {
             fs::create_dir_all(parent)?;
         }
-        let tmp_path = PathBuf::from(format!("{}.tmp", out_path.display()));
+        let mut tmp_os = OsString::from(out_path.as_os_str());
+        let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+        let tmp_path = PathBuf::from(tmp_os);
+        let mut tmp_guard = TempFileGuard {
+            path: &tmp_path,
+            committed: false,
+        };
+
         let mut stmt = self.conn.prepare(
             "SELECT b.puzzle_id, b.program_json, b.op_count, b.cell_bytes
              FROM bkp b
@@ -494,7 +666,10 @@ impl Store {
             ))
         })?;
 
-        let file = File::create(&tmp_path)?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         let mut writer = csv::Writer::from_writer(BufWriter::new(file));
         writer.write_record(["id", "program"])?;
 
@@ -518,6 +693,7 @@ impl Store {
             .map_err(std::io::IntoInnerError::into_error)?;
         file.sync_all()?;
         fs::rename(&tmp_path, out_path)?;
+        tmp_guard.committed = true;
 
         Ok(ExportSummary {
             rows: count,

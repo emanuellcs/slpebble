@@ -87,7 +87,7 @@ L_{t-1} \setminus D_t & \text{if } \text{out\_deg}(v_t) = 0 \text{ (sink target;
 
 Under the sink-target boundary condition, a sink target with $D_t = \emptyset$ does not remain in $L_t$, yet still requires $`\lvert L_{t-1} \rvert + 1 \le 48`$ during step $t$ so the instruction writes into a destination register distinct from all live operands.
 
-**Theorem 1 (Interval Graph Coloring):** For any fixed topological order $\pi$, every value occupies a contiguous half-open interval $`[t_{\text{def}}, t_{\text{last\_use}})`$ (with sink targets occupying $[t, t+\epsilon)$), and intervals active at step $t$ do not interfere under read-before-write semantics. Because interval graphs are perfect, the minimum register count equals the maximum clique size $`\max_{1 \le t \le N} R_t(\pi)`$, achieved in $O(N \log R)$ time via greedy left-to-right allocation over a min-heap of free indices $\{0, \dots, 47\}$. Selecting the smallest free index biases long-lived hubs toward single-digit registers (`0..9`), shortening JSON instruction cells.
+**Theorem 1 (Interval Graph Coloring):** For any fixed topological order $\pi$, every value occupies a contiguous half-open interval $`[t_{\text{def}}, t_{\text{last\_use}})`$ (with sink targets occupying $`[t, t+\epsilon)`$), and intervals active at step $t$ do not interfere under read-before-write semantics. Because interval graphs are perfect, the minimum register count equals the maximum clique size $`\max_{1 \le t \le N} R_t(\pi)`$, achieved in $O(N \log R)$ time via greedy left-to-right allocation over a min-heap of free indices $\{0, \dots, 47\}$. Selecting the smallest free index biases long-lived hubs toward single-digit registers (`0..9`), shortening JSON instruction cells.
 
 **Theorem 2 (Zero-Spike Dominance):** From any partial live set $L$, if a ready node $v$ has $D(v, L) \neq \emptyset$, scheduling $v$ immediately cannot increase peak register pressure $`\max_t R_t(\pi)`$. By an exchange argument, advancing $v$ ahead of any spike steps replaces a dying operand $u \in D(v, L)$ without enlarging $\lvert L \rvert$, shrinks remaining consumer counts on $v$'s other operand, and preserves or expands every subsequent dying set $D_s$.
 
@@ -111,7 +111,7 @@ Pebbling runs in four escalated tiers:
 - **Tier 1A:** Dominance-collapsed portfolio of six priority rules (Last-Use Proximity, Generalized Ershov demand, Minimum Active-Cut, Target-Cone DFS, Reverse-DAG Dual, Peak-Biased Restart).
 - **Tier 1B:** Width-64 dominance-collapsed beam search deduplicated by scheduled-node bitsets, pruning partial states whose pressure exceeds `48`.
 - **Tier 2A (`ExactOrderOracle`):** Contracts forced unary/self-op chains and pure $S_0$-rooted private trees into super-nodes carrying exact internal scratch demand, then runs exact dominance-collapsed branch-and-bound in `slpebble-pebble` or exact MILP/CP-SAT position ordering in `slpebble-cpsat` while preserving an acyclic crate dependency graph.
-- **Tier 2B (Rematerialization):** Over the peak interval $[t_1, t_2]$, scores long-lived spanning nodes by reconstruction cost ($1$ for $1 = x/x$ or one-step recomputations, $2$ for two-step), clones the cheapest splitter into a separate instance serving post-$t_2$ consumers (`multi_instance = true`), and re-schedules.
+- **Tier 2B (Rematerialization):** Over the peak interval $[t_1, t_2]$, scores long-lived spanning nodes by reconstruction cost ($1$ for $1 = x/x$ or one-step recomputations, $2$ for two-step), clones the cheapest splitter into a separate instance serving consumers after $t_2$ (`multi_instance = true`), and re-schedules.
 
 ### 1.4 Persistence and Dual Verification (`slpebble-store`, `slpebble-verify`)
 
@@ -128,13 +128,13 @@ SQLite operates in WAL mode (`synchronous = NORMAL`) storing `puzzles`, `bkp`, `
 2. Nearest-neighbor gaps $\lvert t_i - t_j \rvert$ and difference-GCDs $`\gcd(\lvert t_i - t_j \rvert, \lvert t_k - t_l \rvert)`$.
 3. Small-denominator continued-fraction ratios, exact de Weger integer LLL linear relations, and shifted roots $\lfloor t_i^{1/2} \rfloor$, $\lfloor t_i^{1/3} \rfloor$.
 4. Pairwise intersections of one-step backward neighborhoods $B_1(t_i, S_0 \cup F_1)$.
-5. Scale, $\lvert T \rvert$, `headroom_ratio`, and tight-$V$ flag.
+5. Scale, $\lvert T \rvert$, `headroom_ratio`, and tight $V$ flag.
 
 Connected components route target subsets to five constructors emitting verified `CandidateDag` seeds:
 
 - **Solver A (`tiny`):** Canonicalized IDA* with Zobrist hashing and admissible $\max(h_1, h_2, h_3)$ combining required target count $h_1 = \lvert T_{\text{req}} \rvert$, squaring-growth horizon $h_2$ under $M_{k+1} = \min(V, \max(M_k^2, 2M_k))$, and one-step lookahead $h_3$, paired with bounded exact MILP/CP-SAT certification.
 - **Solver B (`multiplicative`):** Bernstein coprime basis with correlation-contracted composite super-atoms, joint basis factory, three Vector Addition-Subtraction Chain (VASC) topologies (signed Bos-Coster/Olivos with $V$-guarded divisive overshoot skipping when $z \cdot b > V$, Pippenger frequent-subvector hub mining, and exponent-space exact Steiner optimization), and $t = M \pm c$ impure wrappers.
-- **Solver C (`shared`):** Four-probe latent hub mining (GCD/diff-GCD, CF ratio voting, integer LLL + simultaneous Diophantine approximation, shifted-root/$B_1$ intersections), directed arithmetic proximity graph, Chu-Liu/Edmonds Minimum Spanning Arborescence with greedy Steiner hub activation, and pool-aware beam decoding.
+- **Solver C (`shared`):** Four-probe latent hub mining (GCD/diff-GCD, CF ratio voting, integer LLL + simultaneous Diophantine approximation, shifted-root and $B_1$ intersections), directed arithmetic proximity graph, Chu-Liu/Edmonds Minimum Spanning Arborescence with greedy Steiner hub activation, and pool-aware beam decoding.
 - **Solver D (`independent`):** Multi-scale dictionary engineering ($K \in \{4, 10, 16, 22, 28\}$) reserving scratch slots, maximizing unique scale-weighted $F_2(P)$ log-bucket expansion plus Primitive D multi-target bridge votes, and entropy-preserving eviction when $\lvert P \rvert \ge 42$.
 - **Solver E (`mixed`):** Three-phase backbone-first co-synthesis resolving structured sub-clusters first, auditing the intermediate scale histogram, topping up independent tails selectively, and emitting interleaved diversification seeds.
 

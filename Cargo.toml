@@ -34,8 +34,6 @@ slpebble-lns = { path = "crates/slpebble-lns" }
 slpebble-store = { path = "crates/slpebble-store" }
 
 hashbrown = "0.17.2"
-foldhash = "0.2.0"
-rapidhash = "4.5.1"
 rayon = "1.12.0"
 crossbeam-channel = "0.5.17"
 smallvec = "1.16.6"

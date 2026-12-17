@@ -71,7 +71,7 @@ pub struct ConstructOutput {
     pub elapsed_sec: f64,
 }
 
-/// Touches workspace crate links for structural dependency hygiene.
+/// Returns the base layer identifier after linking constructor crate dependencies.
 #[must_use]
 pub const fn core_layer() -> u8 {
     let _ = (

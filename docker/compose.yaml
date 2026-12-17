@@ -14,3 +14,17 @@ services:
     volumes:
       - ..:/workspace
       - ${HOME}/.cargo/registry:/usr/local/cargo/registry:ro
+
+  cuda-check:
+    build:
+      context: ..
+      dockerfile: docker/cuda-check.Dockerfile
+    image: slpebble-cuda-check:latest
+    working_dir: /workspace
+    user: "${UID:-1000}:${GID:-1000}"
+    environment:
+      CARGO_TARGET_DIR: /workspace/target-docker-cuda
+      CARGO_HOME: /workspace/target-docker-cuda/cargo-home
+    volumes:
+      - ..:/workspace
+      - ${HOME}/.cargo/registry:/usr/local/cargo/registry:ro

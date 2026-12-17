@@ -33,3 +33,21 @@ docker run --rm -i \
   slpebble-ortools \
   /opt/venv/bin/python /workspace/scripts/solve_exact.py < model.json
 ```
+
+## Build and Verify CUDA PTX Compilation Container
+
+`docker/cuda-check.Dockerfile` verifies `nvcc --ptx` compilation of `kernels/affine_scan.cu`
+and full Rust `--features cuda` typechecking/linting locally without modifying host toolchains.
+Note that actual GPU kernel execution requires a host equipped with an NVIDIA GPU and driver.
+
+```bash
+docker build -f docker/cuda-check.Dockerfile -t slpebble-cuda-check .
+docker run --rm \
+  --user "$(id -u):$(id -g)" \
+  -v "$(pwd):/workspace" \
+  -v "${HOME}/.cargo/registry:/usr/local/cargo/registry:ro" \
+  -e CARGO_TARGET_DIR=/workspace/target-docker-cuda \
+  -e CARGO_HOME=/workspace/target-docker-cuda/cargo-home \
+  slpebble-cuda-check \
+  bash -lc "cargo check -p slpebble-mitm-gpu --features cuda && cargo clippy -p slpebble-mitm-gpu --features cuda --all-targets -- -D warnings"
+```

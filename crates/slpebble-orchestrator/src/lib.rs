@@ -18,6 +18,7 @@ use slpebble_core::{
 };
 use slpebble_cpsat::{BackendChoice, RecombineConfig, recombine_candidates};
 use slpebble_lns::{LnsWorkspace, MemeticConfig, run_memetic};
+use slpebble_mitm_gpu::CpuAffineScanner;
 use slpebble_pebble::{
     DEFAULT_MAX_SPLITS, PebbleResult, canonicalize_pebble_safe, rematerialize_bottleneck,
     schedule_tier1a,
@@ -290,6 +291,7 @@ pub fn benchmark_practice(
         .with_context(|| format!("load practice {}", practice_csv.display()))?;
 
     let cfg = ConstructConfig::default();
+    let scanner = CpuAffineScanner::default();
     let done_cnt = AtomicUsize::new(0);
     let total_cnt = practice.len();
     let outcomes: Vec<(CandidateDag, ConstructOutput)> = practice
@@ -297,7 +299,7 @@ pub fn benchmark_practice(
         .map_init(ConstructWorkspace::default, |ws, pp| {
             let base = build_baseline_candidate(&pp.puzzle)
                 .expect("deterministic binary baseline always constructs valid program");
-            let out = construct_portfolio_with(&pp.puzzle, None, &cfg, ws);
+            let out = construct_portfolio_with(&pp.puzzle, Some(&scanner), &cfg, ws);
             let done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
             if done.is_multiple_of(50) || done == total_cnt {
                 eprintln!("[bench-practice] progress {done}/{total_cnt}");
@@ -383,12 +385,13 @@ pub fn construct_scored_into_store(
         .with_context(|| format!("load puzzles {}", puzzles_csv.display()))?;
 
     let cfg = ConstructConfig::default();
+    let scanner = CpuAffineScanner::default();
     let done_cnt = AtomicUsize::new(0);
     let total_cnt = puzzles.len();
     let outputs: Vec<ConstructOutput> = puzzles
         .par_iter()
         .map_init(ConstructWorkspace::default, |ws, puzzle| {
-            let out = construct_portfolio_with(puzzle, None, &cfg, ws);
+            let out = construct_portfolio_with(puzzle, Some(&scanner), &cfg, ws);
             let done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
             if done.is_multiple_of(200) || done == total_cnt {
                 eprintln!("[construct] progress {done}/{total_cnt}");
@@ -772,6 +775,7 @@ pub fn lns_store_partition(db_path: &Path, cfg: &LnsPartitionConfig) -> Result<L
         .num_threads(cfg.workers.max(1))
         .build()
         .context("build lns rayon pool")?;
+    let scanner = CpuAffineScanner::default();
 
     let results: Vec<LnsTaskOutput> = pool.install(|| {
         tasks
@@ -808,7 +812,7 @@ pub fn lns_store_partition(db_path: &Path, cfg: &LnsPartitionConfig) -> Result<L
                         &out_row.puzzle,
                         &task.candidates,
                         &task.bridges,
-                        None,
+                        Some(&scanner),
                         &mcfg,
                         ws,
                     );

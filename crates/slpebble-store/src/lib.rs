@@ -4,7 +4,7 @@ pub mod codec;
 
 use std::fs::{self, File};
 use std::io::BufWriter;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use slpebble_core::{
@@ -161,6 +161,29 @@ pub struct HypergraphBridge {
     pub result_val: u64,
     /// Origin annotation.
     pub provenance: String,
+}
+
+/// Persistent discounted Gamma-Poisson bandit state for one `(puzzle_id, arm)` pair.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BanditArmRow {
+    /// Puzzle identifier referencing `puzzles(id)`.
+    pub puzzle_id: String,
+    /// Arm identifier (`lns_cone`, `recombine`, `affine_scan`, etc.).
+    pub arm: String,
+    /// Posterior shape parameter (`alpha >= alpha_floor`).
+    pub alpha: f64,
+    /// Posterior rate parameter (`beta >= beta_0`, scale = `1 / beta`).
+    pub beta: f64,
+    /// Prior discounted shape floor.
+    pub alpha_floor: f64,
+    /// Prior discounted rate floor.
+    pub beta_0: f64,
+    /// Novelty reheating weight in `[0.0, 2.0]`.
+    pub freshness: f64,
+    /// Logical puzzle work clock when this arm was last run or reheated.
+    pub last_spent_quanta: f64,
+    /// Schema/operator version for automatic stale-posterior resets.
+    pub operator_version: i64,
 }
 
 const fn op_to_i64(op: Op) -> i64 {
@@ -454,7 +477,7 @@ impl Store {
         {
             fs::create_dir_all(parent)?;
         }
-        let tmp_path = out_path.with_extension("csv.tmp");
+        let tmp_path = PathBuf::from(format!("{}.tmp", out_path.display()));
         let mut stmt = self.conn.prepare(
             "SELECT b.puzzle_id, b.program_json, b.op_count, b.cell_bytes
              FROM bkp b
@@ -487,7 +510,13 @@ impl Store {
             max_cell_bytes = max_cell_bytes.max(bytes);
         }
         writer.flush()?;
-        drop(writer);
+        let buf = writer
+            .into_inner()
+            .map_err(csv::IntoInnerError::into_error)?;
+        let file = buf
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?;
+        file.sync_all()?;
         fs::rename(&tmp_path, out_path)?;
 
         Ok(ExportSummary {
@@ -700,5 +729,258 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    /// Atomically upserts a batch of bandit arm state rows into `bandit_stats`.
+    pub fn upsert_bandit_stats(&mut self, rows: &[BanditArmRow]) -> Result<usize, StoreError> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO bandit_stats (
+                    puzzle_id, arm, alpha, beta, alpha_floor, beta_0,
+                    freshness, last_spent_quanta, operator_version
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(puzzle_id, arm) DO UPDATE SET
+                    alpha = excluded.alpha,
+                    beta = excluded.beta,
+                    alpha_floor = excluded.alpha_floor,
+                    beta_0 = excluded.beta_0,
+                    freshness = excluded.freshness,
+                    last_spent_quanta = excluded.last_spent_quanta,
+                    operator_version = excluded.operator_version",
+            )?;
+            for row in rows {
+                count += stmt.execute(params![
+                    row.puzzle_id,
+                    row.arm,
+                    row.alpha,
+                    row.beta,
+                    row.alpha_floor,
+                    row.beta_0,
+                    row.freshness,
+                    row.last_spent_quanta,
+                    row.operator_version,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Loads persisted `bandit_stats` rows filtered optionally by `is_practice`.
+    pub fn load_bandit_stats(
+        &self,
+        is_practice: Option<bool>,
+    ) -> Result<Vec<BanditArmRow>, StoreError> {
+        let filter = match is_practice {
+            None => "",
+            Some(true) => " WHERE p.is_practice = 1",
+            Some(false) => " WHERE p.is_practice = 0",
+        };
+        let sql = format!(
+            "SELECT b.puzzle_id, b.arm, b.alpha, b.beta, b.alpha_floor, b.beta_0,
+                    b.freshness, b.last_spent_quanta, b.operator_version
+             FROM bandit_stats b
+             JOIN puzzles p ON p.id = b.puzzle_id{filter}
+             ORDER BY b.puzzle_id ASC, b.arm ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok(BanditArmRow {
+                puzzle_id: r.get(0)?,
+                arm: r.get(1)?,
+                alpha: r.get(2)?,
+                beta: r.get(3)?,
+                alpha_floor: r.get(4)?,
+                beta_0: r.get(5)?,
+                freshness: r.get(6)?,
+                last_spent_quanta: r.get(7)?,
+                operator_version: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically updates certified `hard_lb` (monotonically), calibrated `ach_floor`, and
+    /// optional `fingerprint_json` snapshots across puzzles.
+    pub fn update_puzzle_bounds(
+        &mut self,
+        updates: &[(String, usize, f64, Option<String>)],
+    ) -> Result<usize, StoreError> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE puzzles
+                 SET hard_lb = MAX(hard_lb, ?2),
+                     ach_floor = ?3,
+                     fingerprint_json = COALESCE(?4, fingerprint_json)
+                 WHERE id = ?1",
+            )?;
+            for (puzzle_id, hard_lb, ach_floor, fp_json) in updates {
+                count += stmt.execute(params![
+                    puzzle_id,
+                    i64::try_from(*hard_lb).unwrap_or(i64::MAX),
+                    ach_floor,
+                    fp_json,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Loads `(puzzle_id, hard_lb, ach_floor)` tuples ordered by `id`.
+    pub fn load_puzzle_bounds(
+        &self,
+        is_practice: Option<bool>,
+    ) -> Result<Vec<(String, usize, Option<f64>)>, StoreError> {
+        let filter = match is_practice {
+            None => "",
+            Some(true) => " WHERE is_practice = 1",
+            Some(false) => " WHERE is_practice = 0",
+        };
+        let sql = format!(
+            "SELECT id, hard_lb, ach_floor
+             FROM puzzles{filter}
+             ORDER BY id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                usize::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                r.get::<_, Option<f64>>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Returns `(puzzle_id, elite_count)` across puzzles in the requested partition.
+    pub fn count_elites(
+        &self,
+        is_practice: Option<bool>,
+    ) -> Result<Vec<(String, usize)>, StoreError> {
+        let filter = match is_practice {
+            None => "",
+            Some(true) => " WHERE p.is_practice = 1",
+            Some(false) => " WHERE p.is_practice = 0",
+        };
+        let sql = format!(
+            "SELECT p.id, COUNT(e.id)
+             FROM puzzles p
+             LEFT JOIN elite_archive e ON e.puzzle_id = p.id{filter}
+             GROUP BY p.id
+             ORDER BY p.id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                usize::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Returns `(puzzle_id, bridge_count)` across puzzles in the requested partition.
+    pub fn count_bridges(
+        &self,
+        is_practice: Option<bool>,
+    ) -> Result<Vec<(String, usize)>, StoreError> {
+        let filter = match is_practice {
+            None => "",
+            Some(true) => " WHERE p.is_practice = 1",
+            Some(false) => " WHERE p.is_practice = 0",
+        };
+        let sql = format!(
+            "SELECT p.id, COUNT(b.puzzle_id)
+             FROM puzzles p
+             LEFT JOIN hypergraph_bridges b ON b.puzzle_id = p.id{filter}
+             GROUP BY p.id
+             ORDER BY p.id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                usize::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Loads lightweight BKP metadata `(puzzle_id, op_count, peak_regs, provenance)` ordered by `puzzle_id`.
+    pub fn load_bkp_op_counts(
+        &self,
+        is_practice: Option<bool>,
+    ) -> Result<Vec<(String, usize, u8, String)>, StoreError> {
+        let filter = match is_practice {
+            None => "",
+            Some(true) => " WHERE p.is_practice = 1",
+            Some(false) => " WHERE p.is_practice = 0",
+        };
+        let sql = format!(
+            "SELECT b.puzzle_id, b.op_count, b.peak_regs, b.provenance
+             FROM bkp b
+             JOIN puzzles p ON p.id = b.puzzle_id{filter}
+             ORDER BY b.puzzle_id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                usize::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                u8::try_from(r.get::<_, i64>(2)?).unwrap_or(u8::MAX),
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Executes SQLite `PRAGMA integrity_check` and returns `"ok"` on healthy databases.
+    pub fn integrity_check(&self) -> Result<String, StoreError> {
+        let status: String = self
+            .conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        Ok(status)
+    }
+
+    /// Checkpoints and truncates the SQLite WAL file into the main database file.
+    pub fn checkpoint_wal(&self) -> Result<(), StoreError> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
     }
 }

@@ -1,115 +1,109 @@
-# Technical Research and Environment Validation
+# Technical Foundations and Design Rationale
 
-This document records pre-implementation validation of the local host, competition datasets, Rust 2024 toolchain, crate ecosystem, native solver and GPU feasibility, and algorithmic literature underlying `SLPebble`.
+This document summarizes the reference host capabilities, empirical dataset characteristics, key architectural design decisions, Rust 2024 toolchain and crate evaluations, and academic literature underlying `SLPebble`.
 
-## 1. Local Host Capabilities and Environment Policy
+## 1. Reference Host Profile and Environment Policy
 
-All host inspections were executed directly prior to writing solver code.
+The reference development and verification environment uses pure-Rust host execution complemented by reproducible Docker containers for optional native solvers and CUDA PTX verification:
 
 | Subsystem | Observed Specification | Operational Consequence |
 | :--- | :--- | :--- |
-| Operating System | Fedora Linux 45 (Workstation Edition), kernel `7.3.9-300.fc45.x86_64` | Standard GNU/Linux build target. |
-| CPU | 13th Gen Intel Core i7-1355U (10 cores, 12 threads) | Supports `avx2`, `avx_vnni`, `bmi1`, `bmi2`, `adx`, `fma`, `popcnt`, `abm`, `aes`, `pclmulqdq`. Local benchmarks benefit from `mulx`/`adcx`/`adox` `u128` instruction selection. |
-| Memory and Storage | 15 GiB RAM (11 GiB available), 927 GiB free NVMe | Comfortable for 12 to 16 MB L3-resident $F_2(P)$ tables per worker; MILP/CP-SAT worker concurrency must remain bounded. |
-| Rust Toolchain | `rustc 1.100.1` (`20ddd0171 2026-11-25`), LLVM `23.1.5`, `cargo 1.100.1`, `clippy`, `rustfmt`, `rust-docs` | Full Rust 2024 edition support; satisfies MSRV for all workspace crates. |
-| C/C++ Build Tools | `gcc`/`g++ 16.2.1`, GNU `make 4.4.1`, `pkg-config 2.5.1`, `libprotoc 3.19.6` | Supports `cc`-based builds (`rusqlite` bundled SQLite, `zstd-sys`). `clang`, `cmake`, `ninja`, `lld`, and `mold` are absent on the host. |
-| GPU and CUDA | Intel Raptor Lake-P Iris Xe integrated GPU only; no `nvidia-smi`, no `nvcc` | CUDA PTX compilation and `cudarc` driver bindings are isolated behind `--features cuda`; CPU-side reciprocal, Bloom, and reference affine scanners always compile and test natively. |
-| System Libraries | `libzstd` (`pkg-config`), `libsqlite3.so.0` (runtime only), `libz3.so.5.3`, `libglpk.so.40` | `libortools` is absent on the host; native OR-Tools CP-SAT is isolated behind `--features ortools`. |
-| Containers | Docker `29.10.2` (daemon active, `docker` group), Docker Compose `v5.8.1`, Podman `6.2.1` | Provides clean isolation for OR-Tools + Python 3.12 (Milestone 4 onward) and CUDA PTX compile checks (Milestone 6). |
-| Python | Python `3.15.2` with `venv` (`pip 26.1.2`) | Host scripts run inside a `.gitignore`d project `.venv/` using stdlib only; no global host installs or alternate host Python installs are performed. |
+| Operating System | Fedora Linux 45 (Workstation Edition), kernel `7.3.9-300.fc45.x86_64` | Standard `x86_64-unknown-linux-gnu` build target. |
+| CPU | 13th Gen Intel Core i7-1355U (10 cores, 12 threads) | Supports `avx2`, `avx_vnni`, `bmi1`, `bmi2`, `adx`, `fma`, `popcnt`, `abm`, `aes`, `pclmulqdq`; 128-bit arithmetic lowers to `mulx`/`adcx`/`adox`. |
+| Memory and Storage | 15 GiB RAM (11 GiB available), 927 GiB NVMe | Suits L3-resident $F_2(P)$ frontier tables per worker while capping concurrent heavy CP-SAT workers. |
+| Rust Toolchain | `rustc 1.100.1` (`20ddd0171`), LLVM `23.1.5`, `cargo 1.100.1`, `clippy`, `rustfmt` | Full Rust 2024 edition support above workspace MSRV `1.89`. |
+| C/C++ Build Tools | `gcc`/`g++ 16.2.1`, GNU `make 4.4.1`, `pkg-config 2.5.1`, `libprotoc 3.19.6` | Compiles bundled C SQLite and zstd via `cc`; `cmake`, `clang`, `ninja`, and `lld` are absent on the host. |
+| GPU and CUDA | Intel Raptor Lake-P Iris Xe iGPU only; no NVIDIA GPU or `nvcc` | CUDA PTX compilation and driver bindings stay gated behind `--features cuda`; CPU reciprocal and Bloom scanners compile natively. |
+| System Libraries | `libzstd`, `libsqlite3.so.0`, `libz3.so.5.3`, `libglpk.so.40` | `libortools` is absent on the host; native OR-Tools CP-SAT stays gated behind `--features ortools`. |
+| Containers | Docker `29.10.2`, Docker Compose `v5.8.1`, Podman `6.2.1` | Isolates Ubuntu 24.04 OR-Tools C++ / Python 3.12 (`docker/ortools.Dockerfile`) and CUDA PTX compilation (`docker/cuda-check.Dockerfile`). |
+| Python | Python `3.15.2` with `venv` | Host submission verification uses only the Python standard library inside `.venv/` with zero global package installs. |
 
-## 2. Dataset Audit and Tight-Headroom Finding
+## 2. Dataset Structural Properties
 
-Empirical inspection of the three competition CSVs in `/home/emanuellcs/Projects/GitHub/competition-data` (matching `competition-data.zip`) establishes hard structural bounds:
+Inspection of the three competition CSV inputs (placed outside version control in `../competition-data/`) establishes the structural constraints governing solver heuristics and data structures:
 
-| Dataset | Rows | $\|S_0\|$ (min/med/max) | $\|T\|$ (min/med/max) | $\sum \|T \setminus S_0\|$ | $V / \max T$ (min/p10/p50/max) | Structural Notes |
+| Dataset | Rows | $\lvert S_0 \rvert$ (min/med/max) | $\lvert T \rvert$ (min/med/max) | $\sum \lvert T \setminus S_0 \rvert$ | $V / \max T$ (min/p10/p50/max) | Structural Observations |
 | :--- | ---: | :--- | :--- | ---: | :--- | :--- |
-| `practice_puzzles.csv` | 200 | 1 / 3 / 8 | 1 / 30 / 32 | 5,288 | 1.0000 / 1.0147 / 2.0055 / 5.0000 | 6 targets already in $S_0$; 0 duplicate $S_0$; 0 duplicate/unsorted $T$; $\max S_0 = 1{,}973$; $V \le 998{,}748{,}313{,}126{,}407{,}437$. |
-| `puzzles.csv` | 1,000 | 1 / 3 / 8 | 1 / 30 / 32 | 26,898 | 1.0000 / 1.0250 / 2.2367 / 5.0000 | 4 targets already in $S_0$; 0 duplicate $S_0$; 0 duplicate/unsorted $T$; 16 rows with $\|T\| \le 4$; $\max S_0 = 1{,}998$; $V \le 999{,}983{,}866{,}824{,}517{,}514$. |
-| `sample_submission.csv` | 1,000 | n/a | n/a | n/a | n/a | Covers `scored_0001..scored_1000` only; score `1,490,379` (min 3, med 1,596, max 2,873); max cell `34,477` bytes. |
+| `practice_puzzles.csv` | 200 | 1 / 3 / 8 | 1 / 30 / 32 | 5,288 | 1.0000 / 1.0147 / 2.0055 / 5.0000 | 6 targets already in $S_0$; 0 duplicate $S_0$; 0 duplicate or unsorted $T$; $\max S_0 = 1{,}973$; $V \le 998{,}748{,}313{,}126{,}407{,}437$. |
+| `puzzles.csv` | 1,000 | 1 / 3 / 8 | 1 / 30 / 32 | 26,898 | 1.0000 / 1.0250 / 2.2367 / 5.0000 | 4 targets already in $S_0$; 0 duplicate $S_0$; 0 duplicate or unsorted $T$; 16 rows with $\lvert T \rvert \le 4$; $\max S_0 = 1{,}998$; $V \le 999{,}983{,}866{,}824{,}517{,}514$. |
+| `sample_submission.csv` | 1,000 | n/a | n/a | n/a | n/a | Covers `scored_0001..scored_1000` only; baseline `1,490,379` (min 3, med 1,596, max 2,873); max cell `34,477` B. |
 
-Practice set breakdown across `(family, design_tier)`:
-- `tiny`: 16 puzzles (16 `easy`, $|T| \in [1, 4]$, 2 to 5 bits, $\sum |T \setminus S_0| = 36$).
-- `multiplicative`: 40 puzzles (2 `medium`, 38 `hard`, $|T| \in [11, 32]$, 15 to 56 bits, $\sum |T \setminus S_0| = 1{,}161$).
-- `shared`: 51 puzzles (5 `medium`, 46 `hard`, $|T| \in [7, 32]$, 20 to 60 bits, $\sum |T \setminus S_0| = 1{,}428$).
-- `independent`: 45 puzzles (3 `medium`, 42 `hard`, $|T| \in [8, 32]$, 20 to 60 bits, $\sum |T \setminus S_0| = 1{,}307$).
-- `mixed`: 48 puzzles (4 `medium`, 44 `hard`, $|T| \in [8, 32]$, 22 to 60 bits, $\sum |T \setminus S_0| = 1{,}356$).
+Practice-set composition across `(family, design_tier)`:
 
-Two architectural findings follow directly from this audit:
-1. Because $|T| \le 32$ and `registers == 48` on every puzzle, covered-target bitsets fit natively in `u64` (reserving `bitvec` for dynamic node bitsets and synthetic stress tests).
-2. Approximately 10% of puzzles in both sets have $V / \max T \le 1.025$, reaching $V = \max T$ (`1.000000`). Search budgets on tight-headroom targets must aggressively skip backward multiplications ($t \cdot p > V$), divisive overshoots, and ceiling affine terms ($t + w_{\text{ceil}} > V$).
+- `tiny`: 16 puzzles (`16 easy`, $\lvert T \rvert \in [1, 4]$, 2 to 5 bits, $`\sum \lvert T \setminus S_0 \rvert = 36`$).
+- `multiplicative`: 40 puzzles (`2 medium`, `38 hard`, $\lvert T \rvert \in [11, 32]$, 15 to 56 bits, $`\sum \lvert T \setminus S_0 \rvert = 1{,}161`$).
+- `shared`: 51 puzzles (`5 medium`, `46 hard`, $\lvert T \rvert \in [7, 32]$, 20 to 60 bits, $`\sum \lvert T \setminus S_0 \rvert = 1{,}428`$).
+- `independent`: 45 puzzles (`3 medium`, `42 hard`, $\lvert T \rvert \in [8, 32]$, 20 to 60 bits, $`\sum \lvert T \setminus S_0 \rvert = 1{,}307`$).
+- `mixed`: 48 puzzles (`4 medium`, `44 hard`, $\lvert T \rvert \in [8, 32]$, 22 to 60 bits, $`\sum \lvert T \setminus S_0 \rvert = 1{,}356`$).
 
-## 3. Specification Reconciliation
+Two structural consequences shape the implementation:
 
-Comparison of the competition rules, prior design notes (`slpebble-plan-docs`), and workspace environment identified eleven points requiring explicit resolution:
+1. Because $\lvert T \rvert \le 32$ and $R = 48$ holds across every puzzle, target-coverage masks fit directly in native `u64` words while `bitvec` handles dynamic DAG node bitsets.
+2. Roughly $10\%$ of both datasets satisfy $V / \max T \le 1.025$, reaching $V = \max T$ (`1.000000`). Search and algebraic constructors guard against $t \cdot p > V$, divisive overshoots, and illegal ceiling affine steps ($u - r > V - t$) so tight-headroom targets waste zero search budget.
 
-| # | Area | Finding | Resolution Adopted |
+## 3. Key Design Decisions and Trade-Offs
+
+| # | Area | Engineering Context | Design Choice Adopted |
 | :--- | :--- | :--- | :--- |
-| 1 | Crate and binary naming | Prior notes use `elf-*` identifiers (`elf-core`, `elf-verify`). | Standardize all crates and binaries under `slpebble-*` (`slpebble-core` through `slpebble-orchestrator`, CLI `slpebble`, standalone `slpebble-verify`). |
-| 2 | Public repository and data security | `emanuellcs/slpebble` is public; Rule B(4)(b) prohibits redistributing competition data; Rule B(5)(a) mandates Apache-2.0 or CC BY 4.0 for winning code. | Keep repo public under Apache-2.0; `.gitignore` all CSVs, submissions, SQLite databases, and `.venv/`; test only with `example_0001` and synthetic fixtures. |
-| 3 | Practice baseline | `sample_submission.csv` covers `scored_0001..scored_1000` only, not `practice_puzzles.csv`. | Compare practice runs against `lower_bound`, calibrated floor $\hat{L}^{\text{ach}}$, a deterministic binary-decomposition baseline, and prior milestones. |
-| 4 | Rule wording differences | Rudolph Prize start is Nov 18, 2026 (Overview) vs. Nov 17, 2026 (Rules B); Evaluation says no public/private split vs. boilerplate Rules C(7)(a). | Evaluation section governs scoring (no split; sum across all $1{,}000$ scored puzzles). |
-| 5 | Crate DAG acyclicity | Notes place Tier 2A CP-SAT in `slpebble-pebble` while `slpebble-cpsat` depends on `slpebble-pebble`. | Keep dependencies strictly acyclic: `slpebble-pebble` exposes a compressed-DAG struct and `ExactOrderOracle` trait implemented by `slpebble-cpsat`. |
-| 6 | Native OR-Tools and `cmake` absence | Host lacks `libortools` and `cmake`, blocking both `cpsat-rs` and `highs-sys` locally. | Default to pure-Rust `microlp` + `pumpkin-solver`, add `docker/ortools.Dockerfile` (Ubuntu 24.04 + Python 3.12 `ortools`/`scipy` + OR-Tools v9.15 C++) in Milestone 4, and feature-gate `cpsat-rs` behind `--features ortools`. |
-| 7 | CUDA absence on host | Host has no NVIDIA GPU or `nvcc`. | Feature-gate CUDA PTX and `cudarc` behind `--features cuda`, and verify PTX compilation + `--features cuda` lints via `docker/cuda-check.Dockerfile` in Milestone 6. |
-| 8 | License compatibility | `malachite` 0.15.0 is `LGPL-3.0-only`, incompatible with Apache-2.0 distribution. | Replace `malachite` with `num-bigint` 0.5.1 (`MIT OR Apache-2.0`) for exact LLL fallback above `i128`. |
-| 9 | Pebbling guard on CSE | Re-running unguarded GVN/CSE on a Tier 2B rematerialized DAG merges split constants and reintroduces a $> 48$-register spill. | Guard both GVN/CSE merges and root-dominance replacements via `canonicalize_with_guard` whenever operating on multi-instance DAGs. |
-| 10 | Transcribed math typos | Prior transcript omitted negation slashes in Theorem 2 ($D_t \neq \emptyset$), Diamond 4C ($\neq \emptyset$), Ershov ($E(u) \neq E(w)$), and freshness ($m' \neq m$). | Implement mathematically sound inequalities and audit via property tests. |
-| 11 | Distinct consumer counts and Gamma parameterization | Self-ops (`x * x`) consume one register twice in one step; `rand_distr::Gamma::new(shape, scale)` expects scale $1/\beta$, not rate $\beta$. | Track `rem_uses[u]` as distinct unscheduled consumer nodes; construct `Gamma::new(alpha, 1.0 / beta)` and validate against theoretical means. |
+| 1 | Public repository and data isolation | Repository is public under Apache-2.0 while competition rules bar redistributing datasets. | Track only solver/docs/scripts; strictly `.gitignore` CSVs, submissions, SQLite DBs, `.venv/`, and container targets; test with synthetic fixtures. |
+| 2 | Practice baseline measurement | `sample_submission.csv` covers only scored instances, leaving `practice_puzzles.csv` without external baselines. | Compare practice ablations against Tier A `hard_lb`, Tier B calibrated floors, and a deterministic binary-decomposition constructor. |
+| 3 | Acyclic crate graph | Exact Tier 2A pebbling ordering uses `slpebble-cpsat`, while `slpebble-cpsat` uses `slpebble-pebble`. | `slpebble-pebble` defines `CompressedDag` and the `ExactOrderOracle` trait; `slpebble-cpsat` implements it without dependency cycles. |
+| 4 | Pure-Rust default solver + Docker OR-Tools | Host systems may lack `cmake` and `libortools`, blocking native `cpsat-rs` compilation. | Default to pure-Rust `microlp` and `pumpkin-solver`; gate `cpsat-rs` behind `--features ortools`; package OR-Tools C++ / Python 3.12 in `docker/ortools.Dockerfile`. |
+| 5 | Feature-gated CUDA scanning | Hosts without NVIDIA hardware lack `nvidia-smi` and `nvcc`. | Gate `cudarc` and `nvcc` PTX compilation behind `--features cuda`, keep CPU `AffineScanner` native, and verify PTX builds via `docker/cuda-check.Dockerfile`. |
+| 6 | Permissive arbitrary-precision LLL | `malachite` is licensed under `LGPL-3.0-only`, creating licensing friction under Apache-2.0. | Use `i128` fast paths with `num-bigint` (`MIT OR Apache-2.0`) fallback for exact integer de Weger LLL. |
+| 7 | Pebbling-guarded CSE on multi-instance DAGs | Unguarded GVN/CSE on a Tier 2B rematerialized DAG merges split constants and reintroduces a spill above 48 registers. | Gate GVN/CSE merges and root-dominance replacements through `canonicalize_with_guard` whenever `multi_instance == true`. |
+| 8 | Distinct-consumer tracking for self-operations | Instructions such as `["*", r, r, dst]` read operand `r` twice in a single read-before-write step. | Count `rem_uses[r]` as distinct unscheduled consumer nodes so `r` dies cleanly if the self-operation is its final user. |
+| 9 | Gamma parameterization and tight-$V$ pruning | `rand_distr::Gamma::new(shape, scale)` expects scale $1 / \beta$ rather than rate $\beta$, and tight puzzles hit $V = \max T$. | Sample with `Gamma::new(alpha, 1.0 / beta)` and enforce early pruning whenever backward multiplications or ceiling affine steps exceed $V$. |
 
-## 4. Rust 2024, Compiler, and Ecosystem Validation
+## 4. Rust 2024, Compiler, and Crate Ecosystem
 
-### Rust 2024, LLVM 23, `u128` ABI, and Optimization Flags
+### Edition, `u128` Code Generation, LTO/PGO, and Safety Boundary
 
-1. **Edition and `u128` Code Generation:** Since Rust 1.77 / Rust 2024 (LLVM 18 through LLVM 23.1.5 installed on host), `u128`/`i128` on `x86_64` aligns to 16 bytes matching the System V C ABI (`__int128`), eliminating unaligned split loads and cross-cache-line straddling [1]. On Raptor Lake (`bmi2` + `adx`), 128-bit widening multiplications (`(a as u128) * (b as u128)`) lower cleanly to single-instruction `mulx` pairs.
-2. **LTO and PGO Trade-Offs:** Workspace `[profile.release]` uses `lto = "thin"` for fast incremental link times and cross-crate inlining across `slpebble-core`, `slpebble-num`, and `slpebble-mitm-cpu`. `[profile.dist]` enables `lto = "fat"`, `codegen-units = 1`, and `panic = "abort"` for competition runs. Profile-Guided Optimization (PGO) via `-C profile-generate` on `practice_puzzles.csv` followed by `llvm-profdata merge` and `-C profile-use` provides a documented post-M7 tuning path for hot loops without complicating CI builds [2].
-3. **`unsafe` Soundness Boundary:** Workspace `[workspace.lints.rust]` enforces `unsafe_code = "deny"`. Pure-Rust crates contain zero `unsafe` blocks; only CUDA device pointer/module boundaries inside `--features cuda` permit scoped `#[allow(unsafe_code)]` accompanied by explicit `SAFETY:` invariants.
+1. **Edition and `u128` ABI:** Since Rust 2024 (`rustc >= 1.77`, LLVM 23.1.5 on the reference host), `u128` and `i128` follow 16-byte System V alignment on `x86_64`, eliminating unaligned split loads across cache lines [1]. Widening multiplications `(a as u128) * (b as u128)` inside `checked_apply` and `Mont64` lower directly to single-cycle `mulx` pairs on `bmi2`/`adx` CPUs.
+2. **LTO and PGO Trade-Offs:** `[profile.release]` configures `lto = "thin"` for fast incremental builds and cross-crate inlining across `slpebble-core`, `slpebble-num`, and `slpebble-mitm-cpu`, while `[profile.dist]` enables `lto = "fat"`, `codegen-units = 1`, and `panic = "abort"`. Optional Profile-Guided Optimization (`-C profile-generate` on `practice_puzzles.csv`, merged with `llvm-profdata`, followed by `-C profile-use`) supports campaign-tuned binaries without slowing CI [2].
+3. **`unsafe` Soundness Boundary:** Workspace lints enforce `unsafe_code = "deny"`. All core, pebbling, number-theory, MITM, constructive, LNS, storage, orchestration, and standalone verification code contains zero `unsafe` blocks. Only low-level CUDA driver module/kernel launch calls under `--features cuda` in `crates/slpebble-mitm-gpu/src/cuda.rs` carry tightly scoped `#[allow(unsafe_code)]` annotations with explicit `SAFETY:` invariants.
 
-### Verified Crate Matrix (`crates.io`, queried 2026-12-16)
+### Workspace Dependency Matrix
 
-All dependencies were verified against crates.io for stable versions, permissive licenses, and MSRV compatibility with `rustc 1.100.1` (`rust-version = "1.89"` baseline where supported):
-
-| Crate | Version | License | MSRV | Architectural Role and Selection Rationale |
+| Crate | Version | License | MSRV | Role in SLPebble |
 | :--- | :--- | :--- | :--- | :--- |
-| `hashbrown` | `0.17.2` | MIT OR Apache-2.0 | 1.85.0 | SwissTable flat maps for DAG GVN and L3-cached $F_2(P)$ frontiers. |
-| `foldhash` | `0.2.0` | Zlib | 1.60 | Default low-overhead non-cryptographic hasher inside `hashbrown`. |
-| `rapidhash` | `4.5.1` | MIT OR Apache-2.0 | 1.71.0 | Deterministic integer mixer for $F_2(P)$ lookup tables and Zobrist seeds. |
-| `rayon` | `1.12.0` | MIT OR Apache-2.0 | 1.80 | Data-parallel batching and bounded worker pools. |
-| `crossbeam-channel` | `0.5.17` | MIT OR Apache-2.0 | 1.60 | Bounded MPMC queues separating GPU, Heavy-CPU, Fast-CPU, and SQLite writer. |
-| `smallvec` | `1.16.6` | MIT OR Apache-2.0 | none | Inline storage for factorizations, adjacency lists, and small divisor slices. |
-| `bitvec` | `1.1.1` | MIT | 1.56 | Dynamic scheduled-node bitsets during Tier 1B/2A pebbling search. |
-| `serde` / `serde_json` / `csv` | `1.0.230` / `1.0.157` / `1.4.0` | MIT OR Apache-2.0 / Unlicense OR MIT | 1.71 / 1.71 / 1.73 | RFC-4180 CSV I/O and JSON program parsing/serialization. |
-| `clap` | `4.6.10` | MIT OR Apache-2.0 | 1.85 | `derive`-based CLI for `slpebble` and `slpebble-verify`. |
-| `rusqlite` | `0.44.0` | MIT (SQLite: Public Domain) | 1.89.0 | `bundled` feature compiles SQLite via `gcc` with WAL support and zero host header deps. |
-| `rkyv` / `zstd` | `0.8.18` / `0.14.5` | MIT / BSD-3-Clause | 1.81 / 1.64 | Zero-copy snapshot serialization and zstd compression for the Elite Archive. |
-| `egg` | `0.11.0` | MIT | none | Bounded equality saturation with custom `Analysis` lattice enforcing legality [3]. |
+| `hashbrown` | `0.17.2` | MIT OR Apache-2.0 | 1.85.0 | Flat SwissTable maps for DAG GVN and L3-resident $F_2(P)$ frontiers (paired with `SplitMixU64Hasher` for integer keys). |
+| `rayon` | `1.12.0` | MIT OR Apache-2.0 | 1.80 | Data-parallel batching across puzzles and fingerprints. |
+| `crossbeam-channel` | `0.5.17` | MIT OR Apache-2.0 | 1.60 | Bounded MPMC queues isolating Fast-CPU, Heavy-CPU, GPU, and single WAL writer threads. |
+| `smallvec` | `1.16.6` | MIT OR Apache-2.0 | none | Stack-inline storage for prime factorizations, divisors, and short MITM paths. |
+| `bitvec` | `1.1.1` | MIT | 1.56 | Dynamic scheduled-node bitsets in Tier 1B and Tier 2A pebbling search. |
+| `serde` / `serde_json` / `csv` | `1.0.230` / `1.0.157` / `1.4.0` | MIT OR Apache-2.0 / Unlicense OR MIT | 1.71 / 1.71 / 1.73 | RFC-4180 CSV ingestion/emission and compact JSON program cell parsing. |
+| `clap` | `4.6.10` | MIT OR Apache-2.0 | 1.85 | Typed CLI argument parsing for `slpebble` and `slpebble-verify`. |
+| `rusqlite` | `0.44.0` | MIT (SQLite: Public Domain) | 1.89.0 | Bundled SQLite with WAL mode and zero system header dependencies. |
+| `rkyv` / `zstd` | `0.8.18` / `0.14.5` | MIT / BSD-3-Clause | 1.81 / 1.64 | Zero-copy snapshot serialization and zstd level-3 compression in `elite_archive`. |
+| `egg` | `0.11.0` | MIT | none | Bounded equality saturation with custom `Option<u64>` legality lattice [3]. |
 | `num-bigint` / `num-traits` / `num-integer` | `0.5.1` / `0.2.19` / `0.1.47` | MIT OR Apache-2.0 | 1.60 / 1.60 / 1.31 | Permissively licensed arbitrary-precision fallback for exact de Weger integer LLL. |
-| `microlp` / `pumpkin-solver` | `0.9.0` / `0.5.0` | Apache-2.0 / MIT OR Apache-2.0 | 1.86 / none | Pure-Rust MILP and Lazy Clause Generation (LCG) CP-SAT defaults with zero native build deps [4]. |
-| `cpsat-rs` | `0.2.0` | Apache-2.0 | 1.88 | Feature-gated (`--features ortools`) FFI bindings to Google OR-Tools v9.15 CP-SAT via `ORTOOLS_PREFIX` [5]. |
-| `cudarc` | `0.19.10` | MIT OR Apache-2.0 | none | Feature-gated (`--features cuda`) safe CUDA driver wrapper supporting CUDA 12.8/13.x PTX modules [6]. |
-| `rand` / `rand_distr` / `rand_xoshiro` | `0.10.5` / `0.6.0` / `0.8.2` | MIT OR Apache-2.0 | 1.85 | Deterministic RNGs and Gamma sampling for Thompson bandit selection. |
-| `tracing` / `tracing-subscriber` | `0.1.45` / `0.3.24` | MIT | 1.71.0 | Structured operational diagnostics across dispatcher workers. |
-| `thiserror` / `anyhow` | `2.0.21` / `1.0.105` | MIT OR Apache-2.0 | 1.77 / 1.68 | Typed domain errors in library crates and contextual CLI error chains. |
+| `microlp` / `pumpkin-solver` | `0.9.0` / `0.5.0` | Apache-2.0 / MIT OR Apache-2.0 | 1.86 / none | Zero-native-dependency pure-Rust MILP and LCG CP-SAT backends [4]. |
+| `cpsat-rs` | `0.2.0` | Apache-2.0 | 1.88 | Optional `--features ortools` FFI bindings to Google OR-Tools v9.15 CP-SAT via `ORTOOLS_PREFIX` [5]. |
+| `cudarc` | `0.19.10` | MIT OR Apache-2.0 | none | Optional `--features cuda` driver bindings with `nvrtc` and `dynamic-loading` loading `nvcc`-compiled PTX [6]. |
+| `rand` / `rand_distr` / `rand_xoshiro` | `0.10.5` / `0.6.0` / `0.8.2` | MIT OR Apache-2.0 | 1.85 | Deterministic RNG streams and Gamma sampling for non-stationary Thompson bandits. |
+| `tracing` / `tracing-subscriber` | `0.1.45` / `0.3.24` | MIT | 1.71.0 | Structured operational diagnostics with `EnvFilter` log filtering. |
+| `thiserror` / `anyhow` | `2.0.21` / `1.0.105` | MIT OR Apache-2.0 | 1.77 / 1.68 | Strongly typed domain errors in libraries and contextual error reporting in binaries. |
 | `proptest` / `criterion` | `1.12.0` / `0.8.2` | MIT OR Apache-2.0 | 1.88 / 1.86 | Property-based differential testing and statistical micro-benchmarking. |
 
-### Native Solver and CUDA Integration Analysis
+### Native Solver and CUDA Backend Isolation
 
-1. **OR-Tools Interop:** Both `cpsat-rs` (`0.2.0`, Apache-2.0) and `cp_sat` (`0.4.1`, Apache-2.0) require native Google OR-Tools C++ libraries (`ORTOOLS_PREFIX=/opt/ortools`) and `protoc` during build. Because `google/or-tools` release `v9.15` ships `or-tools_amd64_ubuntu-24.04_cpp_v9.15.6755.tar.gz`, Milestone 4 builds a clean `ubuntu:24.04` Docker image containing OR-Tools C++, Python 3.12 (`ortools`, `scipy`), and Rust `1.100.1`, while pure-Rust `microlp` and `pumpkin-solver` keep host builds completely self-contained. Isolating solvers behind an `ExactSolverBackend` trait also enables subprocess execution of `scripts/solve_exact.py` inside the OR-Tools container when native FFI linking is undesired.
-2. **CUDA Interop:** `cudarc` (`0.19.10`) supports CUDA 11.4 through 13.4 with `dynamic-loading` and `nvrtc` or precompiled PTX via `nvcc` in `build.rs`. Precompiling `kernels/affine_scan.cu` to PTX via `nvcc` inside `docker/cuda-check.Dockerfile` (`nvidia/cuda:12.8.1-devel-ubuntu24.04`) gives direct control over `__umul64hi`, L2 cache hints, and warp-level primitives while keeping 98% of the workspace pure Rust.
+1. **OR-Tools Interop:** Both `cpsat-rs` and Google's C++ CP-SAT library require native OR-Tools headers/shared libraries (`ORTOOLS_PREFIX=/opt/ortools`) and `protoc` at compile time. Packaging `or-tools_amd64_ubuntu-24.04_cpp_v9.15.6755.tar.gz`, Python 3.12 (`ortools`, `scipy`), and Rust `1.100.1` inside `docker/ortools.Dockerfile` preserves clean pure-Rust host defaults while providing full OR-Tools execution either natively via `--features ortools` or over JSON stdio (`scripts/solve_exact.py` via `SubprocessBackend`).
+2. **CUDA Interop:** Under `--features cuda`, `crates/slpebble-mitm-gpu/build.rs` compiles `kernels/affine_scan.cu` to PTX using `nvcc --ptx -O3 -arch=compute_75` and embeds its location via `SLPEBBLE_AFFINE_PTX`, loaded at runtime through `cudarc` `dynamic-loading` and `nvrtc` PTX APIs. This isolates GPU device management behind `AffineScanner` while leaving all host algorithms pure Rust.
 
 ## 5. Algorithmic Foundations and Literature Synthesis
 
-1. **Bounded-Register SLP Synthesis and Black Pebbling:** Sethi and Ullman (1970) established optimal register-minimal ordering for expression trees [7], building on Ershov's numbering (1958) [8], while Cook and Sethi (1976) and Nordstrom (2013) surveyed PSPACE-completeness of general DAG black pebbling [9, 10]. Under Elf Calculator read-before-write semantics, every topological order induces an interval interference graph whose chromatic number equals maximum clique size by perfection of interval graphs [11]. Zero-spike dominance collapses all ready transitions with at least one dying operand without raising peak pressure. When true pebbling pressure exceeds 48, Briggs, Cooper, and Torczon (1992) rematerialization splits cheap long-lived constants (`1 = x/x`, `2 = 1+1`) across the bottleneck interval rather than spilling [12].
-2. **Vector Addition-Subtraction Chains and Coprime Bases:** Yao (1976), Pippenger (1980), Olivos (1981), and Bos and Coster (1989) formalize multi-target addition and addition-subtraction chains where multiplication maps to vector addition, squaring to doubling, and exact division to dominated vector subtraction [13, 14, 15, 16]. Schonhage (1975) establishes entropy lower bounds on chain lengths [17]. To avoid splitting co-occurring prime factors prematurely, Bach, Driscoll, and Shallit (1993) and Bernstein (2005) compute the coarsest pairwise-coprime basis over $T \cup S_0$ via GCD factor refinement [18, 19].
-3. **64-Bit Primality, Factorization, and Lattice Reduction:** Sinclair (2011) proved that seven Miller-Rabin bases $\{2, 325, 9375, 28178, 450775, 9780504, 1795265022\}$ deterministically decide primality for all $n < 2^{64}$ [20]. Pairing 64-bit Montgomery modular multiplication (Montgomery, 1985) [21] with Brent's cycle-finding Pollard-Rho variant using batched GCDs (Brent, 1980) [22] factors arbitrary $10^{18}$ integers in tens of microseconds. To uncover hidden linear dependencies and shared latent bases, Lenstra, Lenstra, and Lovasz (1982) LLL reduction [23] applied via Lagarias (1985) simultaneous Diophantine approximation [24] and de Weger (1987) exact integer arithmetic (`i128` fast path plus `BigInt` overflow fallback) [25] avoids floating-point Gram-Schmidt drift.
-4. **Division by Invariant Divisors, Blocked Bloom Filters, and Affine MITM:** Granlund and Montgomery (1994) and Warren (2012) eliminate slow 64-bit integer division instructions using precomputed magic multipliers and shifts [26, 27], while Lemire, Kaser, and Kurz (2019) optimize direct remainder extraction [28]. Restricting numerators to $t \le 10^{18} < 2^{60}$ enables a branchless 60-bit `(magic: u64, shift: u8)` multiplier schedule with zero correction branches. Putze, Sanders, and Singler (2007) blocked Bloom filters restrict $k$ hash probes to a single 32-byte or 64-byte GPU L2 cache sector, limiting DRAM traffic on misses [29].
-5. **Exact Steiner-DAG Optimization, LNS, E-Graphs, and Non-Stationary Bandits:** Tarjan (1972) SCC decomposition restricts cycle-prevention constraints to cyclic subgraphs [30], while Chu and Liu (1965) and Edmonds (1967) yield exact Minimum Spanning Arborescences for latent-hub routing [31, 32]. Large Neighborhood Search (Shaw, 1998; Pisinger and Ropke, 2010) [33, 34], Relaxation Induced Neighborhood Search (Danna, Rothberg, and Le Pape, 2005) [35], and equality saturation in `egg` (Willsey et al., 2021) [3] supply orthogonal structural exploration around exact CP-SAT hypergraph recombination. Finally, non-stationary compute scheduling across heterogeneous worker queues builds on discounted Gamma-Poisson Thompson Sampling (Russo et al., 2018; Raj and Kalyani, 2017; Trovo et al., 2020) [36, 37, 38] with lineage-novelty freshness resets and delayed provenance credit splitting.
+1. **Bounded-Register SLP Synthesis and Black Pebbling:** Sethi and Ullman (1970) established optimal register-minimal ordering for expression trees [7], building on Ershov's numbering (1958) [8], while Cook and Sethi (1976) and Nordstrom (2013) surveyed PSPACE-completeness of general DAG black pebbling [9, 10]. Under read-before-write semantics, any fixed topological order defines an interval interference graph whose chromatic number equals its maximum clique size by perfection of interval graphs [11]. Zero-spike dominance collapses all ready transitions with at least one dying operand without raising peak pressure. When unavoidable register pressure exceeds 48, Briggs, Cooper, and Torczon (1992) rematerialization clones cheap long-lived constants across the bottleneck interval rather than spilling [12].
+2. **Vector Addition-Subtraction Chains and Coprime Bases:** Yao (1976), Pippenger (1980), Olivos (1981), and Bos and Coster (1989) formalize multi-target addition and addition-subtraction chains where multiplication corresponds to vector addition, squaring to doubling, and exact division to dominated subtraction [13, 14, 15, 16]. Schonhage (1975) provides entropy bounds on chain lengths [17]. To avoid splitting co-occurring prime factors prematurely, Bach, Driscoll, and Shallit (1993) and Bernstein (2005) extract the coarsest pairwise-coprime basis over $T \cup S_0$ via GCD factor refinement [18, 19].
+3. **64-Bit Primality, Factorization, and Lattice Reduction:** Sinclair (2011) proved that seven Miller-Rabin bases $\{2, 325, 9375, 28178, 450775, 9780504, 1795265022\}$ deterministically decide primality for all $n < 2^{64}$ [20]. Combining 64-bit Montgomery modular arithmetic (Montgomery, 1985) [21] with Brent's Pollard-Rho variant and batched GCDs (Brent, 1980) [22] factors arbitrary integers up to $10^{18}$ in microseconds. To uncover linear dependencies and hidden shared bases, Lenstra, Lenstra, and Lovasz (1982) LLL reduction [23] applied via Lagarias (1985) simultaneous Diophantine approximation [24] and de Weger (1987) exact integer arithmetic [25] avoids floating-point Gram-Schmidt instability.
+4. **Division by Invariant Divisors, Blocked Bloom Filters, and Affine MITM:** Granlund and Montgomery (1994) and Warren (2012) eliminate slow integer division via precomputed magic multipliers and shifts [26, 27], while Lemire, Kaser, and Kurz (2019) refine direct remainder extraction [28]. Constraining numerators to $t \le 10^{18} < 2^{60}$ permits branchless 60-bit `(magic, shift)` multiplication with zero correction branches. Putze, Sanders, and Singler (2007) blocked Bloom filters pack all probes inside one 32-byte L2 cache sector, reducing DRAM misses during high-throughput scans [29].
+5. **Exact Steiner-DAG Optimization, LNS, E-Graphs, and Non-Stationary Bandits:** Tarjan (1972) SCC decomposition restricts cycle-prevention constraints to cyclic subgraphs [30], while Chu and Liu (1965) and Edmonds (1967) provide optimal Minimum Spanning Arborescences for latent-hub routing [31, 32]. Large Neighborhood Search (Shaw, 1998; Pisinger and Ropke, 2010) [33, 34], Relaxation Induced Neighborhood Search (Danna, Rothberg, and Le Pape, 2005) [35], and equality saturation in `egg` (Willsey et al., 2021) [3] supply structural exploration complementary to exact CP-SAT hypergraph recombination. Non-stationary compute scheduling builds on discounted Gamma-Poisson Thompson Sampling (Russo et al., 2018; Raj and Kalyani, 2017; Trovo et al., 2020) [36, 37, 38] augmented with novelty reheating and delayed provenance credit splitting.
 
-## 6. Comparable Implementations and Pitfalls Avoided
+## 6. Comparison with Prior Open-Source Tools
 
-- **`num-prime` and `addchain`:** Demonstrate clean table-driven small-prime wheels and Bos-Coster vector reduction, but target general integers rather than tight bounded-ceiling ($V \le 10^{18}$) multi-target DAG reuse with divisive overshoots; `slpebble-num` and `slpebble-construct` therefore implement specialized `V`-guarded variants.
-- **`egg` (`v0.11.0`):** Standard `egg` rewrites assume unconstrained symbolic equality; wrapping every e-class in an `Option<u64>` `Analysis` lattice prevents illegal subtraction (`a <= b`), non-exact division, and `> value_limit` intermediate overshoots.
-- **`pumpkin-solver` and `cpsat-rs`:** Isolating exact solving behind `ExactSolverBackend` prevents FFI lock-in while allowing clean swaps among pure-Rust LCG/MILP solvers, Python HiGHS/OR-Tools subprocesses, and native OR-Tools C++.
+- **General primality and addition-chain libraries (`num-prime`, `addchain`):** Focus on unconstrained single-target exponent chains rather than bounded-ceiling ($V \le 10^{18}$) multi-target DAG reuse with divisive overshoots; `slpebble-num` and `slpebble-construct` therefore implement `V`-guarded variants tuned to 60-bit targets and 48 registers.
+- **Unconstrained symbolic e-graphs (`egg`):** Standard arithmetic rewrite rules assume unbounded integers and rational division; wrapping every e-class in an `Option<u64>` lattice inside `LegalValAnalysis` rejects illegal subtractions ($a \le b$), non-exact divisions, and intermediate overflows above $V$.
+- **Single-solver MIP/CP wrappers (`pumpkin-solver`, `cpsat-rs`):** Abstracting optimization models behind `ExactSolverBackend` keeps host builds dependency-free while enabling seamless switching between pure-Rust solvers, Python container subprocesses, and native OR-Tools C++ parallel search.
 
 ## References
 

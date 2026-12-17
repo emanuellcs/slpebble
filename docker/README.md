@@ -1,19 +1,18 @@
 # SLPebble Containerized Toolchains
 
-Missing system libraries and alternate Python runtimes (`Python 3.12 + OR-Tools + SciPy`,
-`OR-Tools C++ v9.15.6755`, and CUDA PTX toolchains) are packaged exclusively in Docker so host
-packages and global Python remain unmodified.
+Native solver libraries, alternate Python runtimes (`Python 3.12` with `ortools` and `scipy`), and CUDA PTX toolchains are isolated inside reproducible Docker containers so host system packages and `.venv/` remain untouched.
 
-## Build and Verify OR-Tools Container
+Containerized `cargo` commands mount an isolated target and `CARGO_HOME` directory (`target-docker-ortools/` or `target-docker-cuda/`, both excluded by `.gitignore`) and run with host UID/GID ownership (`--user "$(id -u):$(id -g)"`) to avoid root-owned build artifacts inside the workspace.
+
+## 1. OR-Tools C++ and Python 3.12 (`docker/ortools.Dockerfile`)
+
+Packages Ubuntu 24.04, OR-Tools C++ `v9.15.6755`, Python 3.12 (pinned in [requirements-ortools.txt](requirements-ortools.txt), separate from host verification), and Rust `1.100.1`.
+
+### Build and Test
 
 ```bash
 docker build -f docker/ortools.Dockerfile -t slpebble-ortools .
-```
 
-Run tests and strict lint checks inside the container using your host UID/GID and an isolated
-`target-docker-ortools/` directory so root-owned build artifacts never pollute `target/`:
-
-```bash
 docker run --rm \
   --user "$(id -u):$(id -g)" \
   -v "$(pwd):/workspace" \
@@ -24,7 +23,7 @@ docker run --rm \
   bash -lc "cargo test -p slpebble-cpsat --features ortools --release && cargo clippy -p slpebble-cpsat --features ortools --all-targets -- -D warnings"
 ```
 
-Verify the standalone Python 3.12 OR-Tools JSON solver bridge inside the container:
+### Verify the Python OR-Tools JSON Bridge
 
 ```bash
 docker run --rm -i \
@@ -34,14 +33,48 @@ docker run --rm -i \
   /opt/venv/bin/python /workspace/scripts/solve_exact.py < model.json
 ```
 
-## Build and Verify CUDA PTX Compilation Container
+### Build and Run `slpebble` with OR-Tools Inside Docker
 
-`docker/cuda-check.Dockerfile` verifies `nvcc --ptx` compilation of `kernels/affine_scan.cu`
-and full Rust `--features cuda` typechecking/linting locally without modifying host toolchains.
-Note that actual GPU kernel execution requires a host equipped with an NVIDIA GPU and driver.
+```bash
+docker run --rm \
+  --user "$(id -u):$(id -g)" \
+  -v "$(pwd):/workspace" \
+  -v "${HOME}/.cargo/registry:/usr/local/cargo/registry:ro" \
+  -e CARGO_TARGET_DIR=/workspace/target-docker-ortools \
+  -e CARGO_HOME=/workspace/target-docker-ortools/cargo-home \
+  slpebble-ortools \
+  cargo build --release -p slpebble-orchestrator --features ortools -p slpebble-verify
+
+docker run --rm \
+  --user "$(id -u):$(id -g)" \
+  -v "$(pwd):/workspace" \
+  -v "$(pwd)/../competition-data:/competition-data:ro" \
+  -e RUST_LOG=info,egg=warn \
+  slpebble-ortools \
+  /workspace/target-docker-ortools/release/slpebble run \
+    --db /workspace/submissions/slpebble.db \
+    --seconds 600 \
+    --fast-workers 6 \
+    --heavy-workers 2 \
+    --solver-workers 2 \
+    --gpu-workers 1 \
+    --backend ortools \
+    --max-elites 10 \
+    --export-every-saved 5 \
+    --puzzles /competition-data/puzzles.csv \
+    --export /workspace/submissions/submission.csv \
+    --verify-bin /workspace/target-docker-ortools/release/slpebble-verify
+```
+
+## 2. CUDA PTX Compile Verification (`docker/cuda-check.Dockerfile`)
+
+Packages `nvidia/cuda:12.8.1-devel-ubuntu24.04` (`nvcc` 12.8) and Rust `1.100.1` to verify `nvcc --ptx` compilation of `crates/slpebble-mitm-gpu/kernels/affine_scan.cu` and `--features cuda` compilation across `slpebble-mitm-gpu` and `slpebble-orchestrator`.
+
+Note that this container validates CUDA PTX compilation and Rust FFI bindings without requiring a local GPU device; live runtime execution (`--cuda`) requires a CUDA-capable NVIDIA host with driver support.
 
 ```bash
 docker build -f docker/cuda-check.Dockerfile -t slpebble-cuda-check .
+
 docker run --rm \
   --user "$(id -u):$(id -g)" \
   -v "$(pwd):/workspace" \
@@ -49,5 +82,9 @@ docker run --rm \
   -e CARGO_TARGET_DIR=/workspace/target-docker-cuda \
   -e CARGO_HOME=/workspace/target-docker-cuda/cargo-home \
   slpebble-cuda-check \
-  bash -lc "cargo check -p slpebble-mitm-gpu --features cuda && cargo clippy -p slpebble-mitm-gpu --features cuda --all-targets -- -D warnings"
+  bash -lc "cargo check -p slpebble-mitm-gpu --features cuda && cargo clippy -p slpebble-mitm-gpu --features cuda --all-targets -- -D warnings && cargo check -p slpebble-orchestrator --features cuda"
 ```
+
+## 3. Docker Compose Reference
+
+Both services (`ortools` and `cuda-check`) are also defined in [compose.yaml](compose.yaml) for repeatable builds and interactive shells (`docker compose -f docker/compose.yaml build`).

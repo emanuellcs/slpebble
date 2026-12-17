@@ -1,34 +1,53 @@
 # SLPebble
 
-`SLPebble` is a Rust workspace solver for **Santa 2026 - The Elf Calculator**, formulating minimum-length bounded-register arithmetic straight-line program (SLP) synthesis over $\{+, -, \times, \div\}$ as Value-DAG discovery paired with read-before-write black pebbling and exact Steiner-DAG recombination.
+`SLPebble` is a Rust solver for **Santa 2026 - The Elf Calculator**, synthesizing minimal-length bounded-register arithmetic straight-line programs over $\{+, -, \times, \div\}$ by decoupling canonical Static Single Assignment (SSA) Value-DAG discovery from read-before-write 48-register management.
 
-## Problem Specification
+Key components of the solver architecture include:
 
-For each of $1{,}000$ independent puzzles (`scored_0001` through `scored_1000`), an input specifies starting positive integers $S_0$, sorted target integers $T$, an intermediate ceiling $V \le 10^{18}$, and $R = 48$ registers indexed $0 \dots 47$. Initial values occupy registers $0 \dots |S_0|-1$, and all other registers begin undefined. Each instruction `["op", i, j, d]` reads defined registers $i$ and $j$ before writing destination $d$ (allowing $d \in \{i, j\}$ and $i = j$) subject to:
+- **Decoupled SSA Value-DAG and Pebbling:** Fixed-point dead-code elimination, Zobrist hashing, pebbling-guarded common subexpression elimination, read-before-write black pebbling with zero-spike dominance reduction, linear-time interval graph coloring, and bottleneck rematerialization.
+- **Algebraic Fingerprinting and Constructive Portfolio:** A five-signal Target Affinity Graph routing sub-clusters across exact IDA* and CP-SAT optimal certification, coprime-basis Vector Addition-Subtraction Chains (VASC), latent-hub Minimum Spanning Arborescences, multi-scale dictionary synthesis, and heterogeneous co-synthesis.
+- **Factorization-Augmented CPU and CUDA Meet-in-the-Middle:** Depth 1 to 4 bidirectional MITM, 7-base deterministic Miller-Rabin and batched Brent Pollard-Rho factorization up to $10^{18}$, shared intermediate bridge harvesting, and a branchless 60-bit Granlund-Montgomery affine scanner with L2-resident blocked Bloom filtering (`--features cuda`).
+- **Memetic LNS and Exact Steiner-DAG Recombination:** Five large neighborhood search operators executed over non-descendant context, value-guarded `egg` equality saturation, a diversity-preserving Elite Archive, and an exact Union Hypergraph Steiner-DAG solver with Tarjan SCC decomposition, lazy external-support cycle cuts, RINS, and lazy pebbling no-good cuts.
+- **Non-Stationary Adaptive Orchestration:** Tier A certified hard lower bounds, within-family 10th-percentile quantile calibration, a three-queue discounted Gamma-Poisson Thompson sampling dispatcher with novelty reheating and delayed provenance credit splitting, WAL-mode SQLite persistence, and zero-trust dual verification.
 
-$$
+## Headline Results
+
+| Benchmark | Reference Baseline | SLPebble Score | Net Saved | Reduction | Notes |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| Competition set (`1,000` scored puzzles) | `1,490,379` | `459,923` | `1,030,456` | `69.14%` | Min `2`, med `274`, max `1,985`, max cell `27,544` B, peak `48` regs |
+| Practice ablation (`200` labeled puzzles) | `253,063` | `103,118` | `149,945` | `59.25%` | `16 / 16` `tiny` instances certified globally optimal |
+
+Across the 1,000 competition puzzles, certified Tier A hard lower bounds sum to `27,892`, and the within-family 10th-percentile calibrated achievable floor is `321,962.1`. Full stage-by-stage ablations, micro-benchmarks, calibration diagnostics, and campaign telemetry appear in [docs/results.md](docs/results.md).
+
+## Problem Formulation
+
+For each of $1{,}000$ independent puzzles (`scored_0001` through `scored_1000`), a puzzle specifies positive integer starting values $S_0$, sorted distinct positive targets $T$, an intermediate ceiling $V \le 10^{18}$, and $R = 48$ registers indexed $0 \dots 47$. Initial values occupy registers $0 \dots \lvert S_0 \rvert - 1$, and all remaining registers begin undefined.
+
+Each instruction `["op", i, j, d]` reads defined source registers $i$ and $j$ before writing destination $d$ (allowing $d \in \{i, j\}$ and repeated operands $i = j$) and must satisfy:
+
+```math
 1 \le \text{res} \le V, \qquad a - b > 0 \text{ for subtraction}, \qquad b \mid a \text{ for division}.
-$$
+```
 
-Every target $t \in T$ must appear in some register at least once (at initialization or after an instruction). A submission is a two-column UTF-8 CSV (`id,program`) using RFC-4180 quoting with at most $4{,}096$ instructions and $131{,}072$ UTF-8 bytes per JSON cell, scored by total length $\sum_{p=1}^{1000} |\text{program}_p|$ with zero partial credit if any instruction is illegal.
+No transient value outside $[1, V]$ is permitted at any step. Every target $t \in T$ must appear in at least one register at initialization or after some instruction; subsequent overwrites do not remove coverage. A valid submission is a two-column UTF-8 CSV (`id,program`) using RFC-4180 escaping with at most $4{,}096$ instructions and at most $131{,}072$ UTF-8 bytes per serialized JSON cell, scored by total length $\sum_{p=1}^{1000} \lvert \text{program}_p \rvert$ with zero partial credit if any single instruction is invalid.
 
 ## Workspace Architecture
 
-`SLPebble` separates five architectural layers across 10 core crates plus an independent, zero-shared-code verifier (`slpebble-verify`):
+The workspace organizes five architectural layers across ten library and binary crates alongside a strictly isolated verification binary (`slpebble-verify`) sharing no solver code:
 
 ```mermaid
 flowchart TD
-    core["slpebble-core (L0: SSA Value-DAG, u128 ops, replay verifier)"]
-    pebble["slpebble-pebble (L0: RBW pebbling, rematerialization, coloring)"]
-    num["slpebble-num (L1/L2: MR-7, Pollard-Rho, coprime basis, LLL)"]
-    mitm_cpu["slpebble-mitm-cpu (L2: F1/F2 frontiers, MITM A/B/D)"]
-    mitm_gpu["slpebble-mitm-gpu (L2: Reciprocal60, Bloom, --features cuda)"]
-    cpsat["slpebble-cpsat (L3/L0/L1: Union hypergraph, --features ortools)"]
-    construct["slpebble-construct (L1: Fingerprinter, Solvers A-E)"]
-    lns["slpebble-lns (L3: 5 LNS ops, egg e-graph, SA, Elite Archive)"]
-    store["slpebble-store (L0/L4: SQLite WAL, rkyv+zstd, CSV export)"]
-    orch["slpebble-orchestrator (L4: slpebble CLI, Thompson bandit)"]
-    verify["slpebble-verify (Standalone: csv + serde_json only)"]
+    core["slpebble-core<br/>Layer 0: SSA Value-DAG, u128 ops, replay verifier"]
+    pebble["slpebble-pebble<br/>Layer 0: RBW pebbling, rematerialization, coloring"]
+    num["slpebble-num<br/>Layer 1/2: MR-7, Pollard-Rho, coprime basis, LLL"]
+    mitm_cpu["slpebble-mitm-cpu<br/>Layer 2: F1/F2 frontiers, MITM Primitives A/B/D"]
+    mitm_gpu["slpebble-mitm-gpu<br/>Layer 2: Reciprocal60, Bloom, feature-gated CUDA"]
+    cpsat["slpebble-cpsat<br/>Layer 3: Union hypergraph, feature-gated OR-Tools"]
+    construct["slpebble-construct<br/>Layer 1: Fingerprinter, Solvers A through E"]
+    lns["slpebble-lns<br/>Layer 3: 5 LNS ops, egg e-graph, SA, Elite Archive"]
+    store["slpebble-store<br/>Layer 0/4: SQLite WAL, rkyv and zstd, CSV export"]
+    orch["slpebble-orchestrator<br/>Layer 4: slpebble CLI, Thompson bandit, bounds"]
+    verify["slpebble-verify<br/>Standalone: anyhow, clap, csv, serde, serde_json"]
 
     pebble --> core
     num --> core
@@ -36,9 +55,11 @@ flowchart TD
     mitm_cpu --> num
     mitm_gpu --> core
     mitm_gpu --> mitm_cpu
+    store --> core
     cpsat --> core
     cpsat --> pebble
     cpsat --> num
+    cpsat --> store
     construct --> core
     construct --> pebble
     construct --> num
@@ -49,7 +70,7 @@ flowchart TD
     lns --> pebble
     lns --> mitm_cpu
     lns --> cpsat
-    store --> core
+    lns --> store
     orch --> core
     orch --> pebble
     orch --> num
@@ -61,51 +82,55 @@ flowchart TD
     orch --> store
 ```
 
-## Build, Environment, and Verification
+## Quick Start
 
-### Rust Toolchain (Default Host Build)
+### Host Rust Build
 
-Requires Rust 2024 edition (`rustc >= 1.89`, tested on `1.100.1`). Default builds run in pure Rust plus bundled SQLite/zstd without requiring `cmake`, `libortools`, or CUDA:
+`SLPebble` uses Rust 2024 edition (`rustc >= 1.89`, verified with `1.100.1`). Default host builds are pure Rust (plus bundled C SQLite and zstd) and require no external `cmake`, `libortools`, or CUDA installations:
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo build --release --workspace
 ```
 
-### Python Virtual Environment Policy
+### Local Python Verification Environment
 
-Host Python scripts run strictly from a repository-local virtual environment (`.venv/`, excluded by `.gitignore`) using the Python standard library only (`requirements.txt`):
+Host Python verification ([scripts/verify_submission.py](scripts/verify_submission.py)) depends solely on the Python standard library and runs inside a repository-local virtual environment (`.venv/`, excluded by `.gitignore`) with no external packages or requirements file:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip --version
+.venv/bin/python --version
 ```
 
-### Containerized Toolchains (Docker)
+### Containerized Native Toolchains
 
-To keep the host environment reproducible and free of global packages, missing native solvers, alternate Python versions (`3.12`), and CUDA compilation checks run in Docker containers:
+Optional native OR-Tools CP-SAT integration (`--features ortools`) and CUDA PTX compilation checks (`--features cuda`) are packaged in reproducible Docker containers so host system packages remain untouched:
 
-- **OR-Tools CP-SAT and Python 3.12 (`--features ortools`, added in Milestone 4):** `docker/ortools.Dockerfile` packages Ubuntu 24.04, Python 3.12, `ortools`, `scipy`, OR-Tools v9.15 C++ binaries, and the Rust toolchain.
-- **CUDA PTX Compile Verification (`--features cuda`, added in Milestone 6):** `docker/cuda-check.Dockerfile` validates `nvcc` PTX code generation and `cargo check -p slpebble-mitm-gpu --features cuda` against `nvidia/cuda:12.8.1-devel-ubuntu24.04`; GPU kernel execution targets CUDA-capable NVIDIA hosts.
+- **OR-Tools CP-SAT and Python 3.12:** [docker/ortools.Dockerfile](docker/ortools.Dockerfile) provides Ubuntu 24.04, OR-Tools v9.15.6755 C++, Python 3.12 (`ortools`, `scipy`), and Rust `1.100.1`.
+- **CUDA PTX Compile Verification:** [docker/cuda-check.Dockerfile](docker/cuda-check.Dockerfile) validates `nvcc --ptx` code generation (`kernels/affine_scan.cu`) and `--features cuda` compilation against `nvidia/cuda:12.8.1-devel-ubuntu24.04`. Live CUDA kernel execution requires a host with an NVIDIA GPU and driver.
 
-### CLI Subcommands and Workflow
+See [docker/README.md](docker/README.md) for container build, test, and execution commands.
 
-All solver stages operate idempotently against a single SQLite WAL archive (`submissions/slpebble.db`) where Best-Known-Program (`bkp`) promotion enforces monotonic length improvement and strict verification:
+### CLI Workflow Reference
 
-- `lift-baseline --puzzles <puzzles.csv> --practice <practice_puzzles.csv> --sample <sample_submission.csv> --db <db> [--export <submission.csv>]`: Lifts initial baselines into SSA Value-DAGs, runs guarded canonicalization and Tier 1A pebbling, and initializes SQLite tables.
-- `bench-practice --practice <practice_puzzles.csv> [--db <db>]`: Evaluates deterministic binary baselines and Layer 1 Solvers A through E across all 200 labeled practice puzzles.
-- `construct --puzzles <puzzles.csv> --db <db> [--export <submission.csv>]`: Runs Layer 1 constructors across all 1,000 scored puzzles and seeds diverse elites.
-- `lns --db <db> [--practice] [--time-limit 0.6] [--recombine-time 0.4] [--backend <microlp|pumpkin|subprocess|ortools>] [--workers 8]`: Executes 3-wave memetic LNS bursts (`JointConeCut`, `HubPerturb`, `WindowOrderBeam`, value-guarded `egg` rewrites, `PruneAndSqueeze`) plus archive harvesting.
-- `recombine --db <db> [--practice] [--backend <...>] [--time-limit 1.5] [--max-elites 6]`: Runs standalone Union Hypergraph Steiner-DAG exact recombination over `elite_archive` and mined bridges.
-- `calibrate --db <db> [--model-out <calibration.json>] [--workers 8]`: Computes Tier A certified hard lower bounds (`hard_lb`) and fits Tier B within-family 10th-percentile quantile floors (`ach_floor`) over practice BKPs without pooling marginal family proportions.
-- `run --db <db> [--hours <f64> | --seconds <f64>] [queue/verifier options]`: Launches the continuous 3-queue Thompson Sampling orchestrator (`FastCpu`, `HeavyCpu`, `Gpu`) with novelty reheating, 50/50 delayed provenance credit assignment, single-writer WAL persistence, periodic JSON telemetry, and verified rolling CSV exports.
-- `export --db <db> --output <submission.csv> [--practice]` and `stats --db <db>`: Export current BKPs atomically or inspect partition metrics.
+All subcommands operate idempotently against a WAL-mode SQLite archive (such as `submissions/slpebble.db`), enforcing replay verification and monotonic Best-Known-Program (`bkp`) promotion:
 
-### Zero-Trust Dual Submission Verification
+- `lift-baseline --puzzles <puzzles.csv> [--practice <practice_puzzles.csv>] --sample <sample_submission.csv> --db <db> [--export <submission.csv>]`: Lifts seed submissions into canonical Value-DAGs, runs Tier 1A pebbling, and initializes SQLite storage.
+- `bench-practice --practice <practice_puzzles.csv> [--db <db>]`: Evaluates deterministic binary decomposition baselines and Layer 1 Solvers A through E across all 200 labeled practice puzzles.
+- `construct --puzzles <puzzles.csv> --db <db> [--export <submission.csv>]`: Executes Layer 1 constructors across scored puzzles and seeds diverse elites.
+- `lns --db <db> [--practice] [--time-limit 0.6] [--recombine-time 0.4] [--backend <microlp|pumpkin|subprocess|ortools>] [--workers 8] [--seed 2026] [--export <submission.csv>]`: Runs three-wave memetic LNS bursts (`JointConeCut`, `HubPerturb`, `WindowOrderBeam`, value-guarded `egg` rewrites, `PruneAndSqueeze`) and archive harvesting.
+- `recombine --db <db> [--practice] [--backend <...>] [--time-limit 1.5] [--workers 4] [--solver-workers 2] [--max-elites 6] [--export <submission.csv>]`: Solves exact Union Hypergraph Steiner-DAG recombination over stored elites and mined bridges.
+- `calibrate --db <db> [--model-out <calibration.json>] [--workers 8]`: Computes Tier A certified hard lower bounds and fits Tier B within-family 10th-percentile quantile floors (`tau = 0.10`) over practice BKPs without cross-family pooling.
+- `run --db <db> [--hours <f64> | --seconds <f64>] [worker/backend/verifier flags]`: Runs the three-queue Thompson Sampling campaign (`FastCpu`, `HeavyCpu`, `Gpu`) with single-writer WAL persistence, periodic JSON telemetry, and verified rolling exports.
+- `export --db <db> --output <submission.csv> [--practice]`: Exports the current BKP partition atomically (`sync_all` + rename) to an RFC-4180 CSV file.
+- `stats --db <db>`: Prints aggregate counts, instruction totals, certified lower bounds, cell byte maxima, and peak register usage.
 
-Every generated `submission.csv` must pass both independent verifiers before acceptance:
+### Zero-Trust Dual Verification
+
+Every generated `submission.csv` is gated independently by both the standalone Rust verifier and the pure-Python arbitrary-precision verifier (which accepts `<puzzles>` and `<submission>` as positional arguments):
 
 ```bash
 ./target/release/slpebble-verify \
@@ -117,13 +142,13 @@ Every generated `submission.csv` must pass both independent verifiers before acc
   submissions/submission.csv
 ```
 
-### Multi-Day Cloud and GPU Campaign Execution
+### Extended Multi-Core and GPU Campaigns
 
-For extended campaigns on multi-core servers or NVIDIA GPU hosts:
+For extended runs on multi-core servers or NVIDIA GPU hosts:
 
-1. Build with both native OR-Tools CP-SAT and CUDA support on the GPU host (`cargo build --release -p slpebble-orchestrator -p slpebble-verify --features ortools,cuda`) or inside Docker with `--gpus all`.
-2. Ensure Tier A/B bounds are initialized once (`slpebble calibrate --db submissions/slpebble.db --model-out submissions/calibration.json`).
-3. Launch a bounded or multi-hour run sizing `--fast-workers`, `--heavy-workers * --solver-workers`, and `--gpu-workers` to physical cores and RAM, enabling `--cuda` on GPU hosts:
+1. Build `slpebble` with native OR-Tools and CUDA support (`cargo build --release -p slpebble-orchestrator -p slpebble-verify --features ortools,cuda`), or use the OR-Tools container with `--gpus all` where supported.
+2. Compute bounds and quantile weights once (`./target/release/slpebble calibrate --db submissions/slpebble.db --model-out submissions/calibration.json --workers 8`).
+3. Launch `slpebble run` with `RUST_LOG=info,egg=warn` (suppressing noisy e-graph per-iteration logs), sizing `--fast-workers`, `--heavy-workers * --solver-workers`, and `--gpu-workers` to physical cores and memory:
 
 ```bash
 RUST_LOG=info,egg=warn ./target/release/slpebble run \
@@ -146,19 +171,35 @@ RUST_LOG=info,egg=warn ./target/release/slpebble run \
   --verify-script scripts/verify_submission.py
 ```
 
-Creating `submissions/STOP` triggers clean queue drain, final dual-verified export, `PRAGMA wal_checkpoint(TRUNCATE)`, and exit; interrupted runs resume seamlessly from persisted `bkp`, `elite_archive`, `hypergraph_bridges`, and `bandit_stats` rows in SQLite.
+Creating `submissions/STOP` triggers graceful in-flight queue drain, final dual-verified CSV export, WAL truncation checkpointing, and exit. Any interrupted run resumes directly from persisted `bkp`, `elite_archive`, `hypergraph_bridges`, and `bandit_stats` tables.
 
-### Competition Data Security
+### Competition Data Policy
 
-Because this repository is public, all competition CSVs (`puzzles.csv`, `practice_puzzles.csv`, `sample_submission.csv`), generated submissions, and SQLite databases are strictly `.gitignore`d and must reside outside version control (for example, in `../competition-data/` or `submissions/`).
+Competition datasets (`puzzles.csv`, `practice_puzzles.csv`, `sample_submission.csv`), generated submissions, SQLite databases, `.venv/`, and container build outputs are excluded by `.gitignore` and kept strictly outside version control (for example, `../competition-data/` and `submissions/`).
 
 ## Documentation
 
-- [docs/research.md](docs/research.md): Host profiling, crate validation, algorithmic literature review, and specification reconciliation.
-- [docs/architecture.md](docs/architecture.md): Mathematical formulations, Layer 0 through Layer 4 design contracts, concurrency model, and invariance boundaries.
-- [docs/roadmap.md](docs/roadmap.md): Phased 8-milestone execution plan (`M0` through `M7`), exit gates, and risk mitigations.
-- [docs/results.md](docs/results.md): Verified M0 through M7 score progression, family-stratified practice ablations, micro-benchmarks, crash-recovery checks, and 600s full-fleet soak results.
+- [docs/architecture.md](docs/architecture.md): Five-layer system specification, mathematical formulations, concurrency model, and safety invariants.
+- [docs/research.md](docs/research.md): Host environment profile, dataset structural analysis, design trade-offs, crate evaluation, and academic bibliography.
+- [docs/results.md](docs/results.md): Competition score progression, family-stratified practice ablations, micro-benchmarks, calibration metrics, crash-recovery checks, and campaign telemetry.
+- [docker/README.md](docker/README.md): Containerized OR-Tools and CUDA build verification workflows.
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+Copyright 2026 Emanuel Lázaro. Licensed under the [Apache License, Version 2.0](LICENSE).
+
+## Citation
+
+Machine-readable citation metadata is provided in [CITATION.cff](CITATION.cff) (and available via GitHub's "Cite this repository" sidebar widget). If you use `SLPebble` in academic or benchmark work, please cite it as:
+
+```bibtex
+@software{silva_slpebble_2026,
+  author       = {Silva, Emanuel L{\'a}zaro Cust{\'o}dio},
+  title        = {{SLPebble}},
+  version      = {0.1.0},
+  year         = {2026},
+  month        = dec,
+  license      = {Apache-2.0},
+  url          = {https://github.com/emanuellcs/slpebble}
+}
+```

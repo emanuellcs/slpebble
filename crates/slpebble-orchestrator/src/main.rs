@@ -6,8 +6,8 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use slpebble_cpsat::{BackendChoice, ortools_enabled};
 use slpebble_orchestrator::{
-    RecombinePartitionConfig, benchmark_practice, construct_scored_into_store, core_layer,
-    lift_baseline_into_store, recombine_store_partition,
+    LnsPartitionConfig, RecombinePartitionConfig, benchmark_practice, construct_scored_into_store,
+    core_layer, lift_baseline_into_store, lns_store_partition, recombine_store_partition,
 };
 use slpebble_store::Store;
 
@@ -97,6 +97,42 @@ enum Commands {
         #[arg(long)]
         export: Option<PathBuf>,
     },
+    /// Run 3-wave memetic LNS bursts (`slpebble-lns`) over stored archive candidates.
+    Lns {
+        /// SQLite WAL database path.
+        #[arg(long)]
+        db: PathBuf,
+        /// Run over the practice partition (`is_practice = 1`) instead of scored puzzles.
+        #[arg(long, default_value_t = false)]
+        practice: bool,
+        /// Per-puzzle LNS time budget in seconds.
+        #[arg(long, default_value_t = 0.6)]
+        time_limit: f64,
+        /// Optional Wave 2 recombination budget in seconds (`0.0` runs pure LNS).
+        #[arg(long, default_value_t = 0.4)]
+        recombine_time: f64,
+        /// Wave 2 solver backend (`microlp`, `pumpkin`, `subprocess`, `ortools`).
+        #[arg(long, value_enum)]
+        backend: Option<CliBackend>,
+        /// Command tokens for `--backend subprocess` (whitespace separated).
+        #[arg(long, default_value = "/opt/venv/bin/python scripts/solve_exact.py")]
+        subprocess_cmd: String,
+        /// Parallel puzzle worker count.
+        #[arg(long, default_value_t = 8)]
+        workers: usize,
+        /// Internal solver threads per Wave 2 recombination.
+        #[arg(long, default_value_t = 2)]
+        solver_workers: usize,
+        /// Maximum elites loaded/retained per puzzle.
+        #[arg(long, default_value_t = 8)]
+        max_elites: usize,
+        /// Deterministic PRNG seed.
+        #[arg(long, default_value_t = 2026)]
+        seed: u64,
+        /// Optional path to export `submission.csv` after scored LNS.
+        #[arg(long)]
+        export: Option<PathBuf>,
+    },
     /// Export the current Best-Known-Program archive to an RFC-4180 submission CSV.
     Export {
         /// SQLite WAL database path.
@@ -115,6 +151,27 @@ enum Commands {
         #[arg(long)]
         db: PathBuf,
     },
+}
+
+fn resolve_backend(backend: Option<CliBackend>, subprocess_cmd: &str) -> BackendChoice {
+    match backend {
+        Some(CliBackend::Microlp) => BackendChoice::Microlp,
+        Some(CliBackend::Pumpkin) => BackendChoice::Pumpkin,
+        Some(CliBackend::Subprocess) => BackendChoice::Subprocess(
+            subprocess_cmd
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+        ),
+        Some(CliBackend::Ortools) => BackendChoice::OrTools,
+        None => {
+            if ortools_enabled() {
+                BackendChoice::OrTools
+            } else {
+                BackendChoice::Microlp
+            }
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -222,24 +279,7 @@ fn main() -> Result<()> {
             max_elites,
             export,
         } => {
-            let chosen = match backend {
-                Some(CliBackend::Microlp) => BackendChoice::Microlp,
-                Some(CliBackend::Pumpkin) => BackendChoice::Pumpkin,
-                Some(CliBackend::Subprocess) => BackendChoice::Subprocess(
-                    subprocess_cmd
-                        .split_whitespace()
-                        .map(str::to_owned)
-                        .collect(),
-                ),
-                Some(CliBackend::Ortools) => BackendChoice::OrTools,
-                None => {
-                    if ortools_enabled() {
-                        BackendChoice::OrTools
-                    } else {
-                        BackendChoice::Microlp
-                    }
-                }
-            };
+            let chosen = resolve_backend(backend, &subprocess_cmd);
             let cfg = RecombinePartitionConfig {
                 practice,
                 backend: chosen,
@@ -303,6 +343,92 @@ fn main() -> Result<()> {
                         tier,
                         cell.count,
                         cell.multi_cand_count,
+                        cell.wins,
+                        pct,
+                        cell.hard_lb_sum,
+                        cell.before_ops_sum,
+                        cell.after_ops_sum,
+                        cell.before_ops_sum.saturating_sub(cell.after_ops_sum),
+                        cell.max_peak_regs
+                    );
+                }
+            }
+            if let Some(out_path) = export {
+                let store = Store::open(&db)?;
+                let exp = store.export_submission_csv(&out_path, practice)?;
+                println!(
+                    "EXPORTED rows={} total_ops={} max_cell_bytes={} path={}",
+                    exp.rows,
+                    exp.total_ops,
+                    exp.max_cell_bytes,
+                    out_path.display()
+                );
+            }
+        }
+        Commands::Lns {
+            db,
+            practice,
+            time_limit,
+            recombine_time,
+            backend,
+            subprocess_cmd,
+            workers,
+            solver_workers,
+            max_elites,
+            seed,
+            export,
+        } => {
+            let chosen = resolve_backend(backend, &subprocess_cmd);
+            let cfg = LnsPartitionConfig {
+                practice,
+                lns_time_secs: time_limit,
+                recombine_time_secs: recombine_time,
+                backend: chosen,
+                workers,
+                solver_workers,
+                max_elites,
+                seed,
+            };
+            let summary = lns_store_partition(&db, &cfg)?;
+            println!(
+                "LNS_SUMMARY puzzles={} non_tiny={} wins={} cone_wins={} hub_wins={} window_wins={} egraph_wins={} prune_wins={} recombine_wins={} bridges_added={} elites_added={} moves={}/{} before={} after={} saved={} hard_lb={} max_peak={} elapsed_sec={:.2}",
+                summary.puzzles,
+                summary.non_tiny_puzzles,
+                summary.wins,
+                summary.op_wins[0],
+                summary.op_wins[1],
+                summary.op_wins[2],
+                summary.op_wins[3],
+                summary.op_wins[4],
+                summary.recombine_wins,
+                summary.bridges_inserted,
+                summary.elites_inserted,
+                summary.moves_accepted,
+                summary.moves_attempted,
+                summary.before_total_ops,
+                summary.after_total_ops,
+                summary
+                    .before_total_ops
+                    .saturating_sub(summary.after_total_ops),
+                summary.total_hard_lb,
+                summary.max_peak_regs,
+                summary.elapsed_sec
+            );
+            if practice {
+                println!(
+                    "family,tier,count,wins,win_pct,hard_lb,before_ops,after_ops,saved,max_peak"
+                );
+                for ((fam, tier), cell) in &summary.by_family_tier {
+                    let pct = if cell.count > 0 {
+                        100.0 * (cell.wins as f64) / (cell.count as f64)
+                    } else {
+                        0.0
+                    };
+                    println!(
+                        "{},{},{},{},{:.2},{},{},{},{},{}",
+                        fam,
+                        tier,
+                        cell.count,
                         cell.wins,
                         pct,
                         cell.hard_lb_sum,

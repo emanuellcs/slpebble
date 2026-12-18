@@ -263,6 +263,7 @@ fn execute_fast_job(
         let ccfg = ConstructConfig {
             tiny_max_nodes: 300_000,
             enable_cross_family_portfolio: true,
+            seed: job.seed,
         };
         let out = construct_portfolio_with(&job.puzzle, Some(scanner), &ccfg, construct_ws);
         let best_cand = out.candidates.first().cloned();

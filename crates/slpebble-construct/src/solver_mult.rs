@@ -11,13 +11,15 @@ use slpebble_num::{coprime_basis, factor_into};
 use crate::builder::DagBuilder;
 use crate::fingerprint::PuzzleProfile;
 
-const SMOOTH_ATOM_LIMIT: u64 = 100_000_000;
+const SMOOTH_ATOM_LIMIT: u64 = 100_000;
 
-/// Synthesizes multiplicative target clusters into `builder` using coprime basis factorization
-/// and V-guarded Vector Addition-Subtraction Chains (Pippenger frequent pairs + Olivos dominance).
-pub fn solve_multiplicative_into(
+type FactorCache<'a> = HashMap<u64, &'a [(u64, u8)], U64BuildHasher>;
+
+/// Runs Solver B into `builder`, reusing cached factorizations from `profile` when supplied.
+pub fn solve_multiplicative_into_profile(
     targets: &[u64],
     builder: &mut DagBuilder<'_>,
+    profile: Option<&PuzzleProfile>,
     use_pippenger: bool,
     try_impure_shifts: bool,
     scratch: &mut FrontierScratch,
@@ -34,6 +36,15 @@ pub fn solve_multiplicative_into(
         return;
     }
 
+    let diag_factors: Option<FactorCache<'_>> = profile.map(|p| {
+        let mut map =
+            HashMap::with_capacity_and_hasher(p.target_diags.len(), U64BuildHasher::default());
+        for d in &p.target_diags {
+            map.insert(d.val, d.factors.as_slice());
+        }
+        map
+    });
+
     // Separate huge non-smooth targets whose nearby +-delta shift factors cleanly.
     let mut shift_resolutions: Vec<(u64, u64, Op, u64)> = Vec::new();
     let mut factor_targets: Vec<u64> = Vec::with_capacity(pending.len());
@@ -42,11 +53,15 @@ pub fn solve_multiplicative_into(
 
     for &t in &pending {
         if try_impure_shifts {
-            factor_into(t, &mut fac_buf, &mut fac_scratch);
-            let max_p = fac_buf.last().map_or(1, |&(p, _)| p);
+            let max_p = if let Some(cached) = diag_factors.as_ref().and_then(|m| m.get(&t)) {
+                cached.last().map_or(1, |&(p, _)| p)
+            } else {
+                factor_into(t, &mut fac_buf, &mut fac_scratch);
+                fac_buf.last().map_or(1, |&(p, _)| p)
+            };
             if max_p > SMOOTH_ATOM_LIMIT
                 && let Some((shifted, op_back, delta)) =
-                    find_cleaner_shift(t, builder.puzzle, &mut fac_buf, &mut fac_scratch)
+                    find_cleaner_shift(t, max_p, builder.puzzle, &mut fac_buf, &mut fac_scratch)
             {
                 factor_targets.push(shifted);
                 shift_resolutions.push((t, shifted, op_back, delta));
@@ -60,26 +75,40 @@ pub fn solve_multiplicative_into(
     factor_targets.dedup();
 
     // Compute Bernstein pairwise-coprime basis over active targets U current pool.
-    let mut combined = Vec::with_capacity(factor_targets.len() + builder.pool.len());
+    let pool_snapshot = builder.pool.clone();
+    let mut combined = Vec::with_capacity(factor_targets.len() + pool_snapshot.len());
     combined.extend_from_slice(&factor_targets);
-    combined.extend_from_slice(&builder.pool);
+    combined.extend_from_slice(&pool_snapshot);
     let decomp = coprime_basis(&combined);
 
-    // Filter out huge coprime atoms that cannot share exponents; solve those via finish fallback.
     let basis_len = decomp.basis.len();
+    let mut atom_freq = vec![0usize; basis_len];
+    for row in decomp.exponents.iter().take(factor_targets.len()) {
+        for (b_idx, &exp) in row.iter().enumerate() {
+            if exp > 0 {
+                atom_freq[b_idx] += 1;
+            }
+        }
+    }
+
+    // Keep atoms <= SMOOTH_ATOM_LIMIT, already built in pool, or shared by >= 2 targets.
+    let mut keep_atom = vec![false; basis_len];
+    for (b_idx, &atom) in decomp.basis.iter().enumerate() {
+        if atom <= SMOOTH_ATOM_LIMIT || builder.contains(atom) || atom_freq[b_idx] >= 2 {
+            keep_atom[b_idx] = true;
+        }
+    }
+
     let mut small_atoms: Vec<(usize, u64)> = Vec::new();
     let mut target_exp_list: Vec<(u64, Vec<u32>)> = Vec::new();
 
     for (idx, &t) in factor_targets.iter().enumerate() {
         let exps = &decomp.exponents[idx];
-        let mut has_huge_atom = false;
-        for (b_idx, &exp) in exps.iter().enumerate() {
-            if exp > 0 && decomp.basis[b_idx] > SMOOTH_ATOM_LIMIT {
-                has_huge_atom = true;
-                break;
-            }
-        }
-        if !has_huge_atom {
+        let supported = exps
+            .iter()
+            .enumerate()
+            .all(|(b_idx, &exp)| exp == 0 || keep_atom[b_idx]);
+        if supported {
             target_exp_list.push((t, exps.clone()));
             for (b_idx, &exp) in exps.iter().enumerate() {
                 if exp > 0 {
@@ -91,8 +120,34 @@ pub fn solve_multiplicative_into(
     small_atoms.sort_unstable_by_key(|&(_, val)| val);
     small_atoms.dedup_by_key(|pair| pair.0);
 
-    // Build all required small coprime basis atoms jointly (low-to-high so smaller atoms seed bigger ones).
-    let fast_cfg = MitmConfig::fast_repair();
+    // Collect pre-existing S_0 / pool composites representable in the kept coprime basis.
+    let mut existing_composites: Vec<(u64, Vec<u32>)> = Vec::new();
+    for (p_offset, &pval) in pool_snapshot.iter().enumerate() {
+        if pval <= 1 {
+            continue;
+        }
+        let exps = &decomp.exponents[factor_targets.len() + p_offset];
+        let l1: u32 = exps.iter().sum();
+        if l1 >= 2
+            && exps
+                .iter()
+                .enumerate()
+                .all(|(b_idx, &e)| e == 0 || keep_atom[b_idx])
+        {
+            existing_composites.push((pval, exps.clone()));
+        }
+    }
+    existing_composites.sort_by(|a, b| {
+        b.1.iter()
+            .sum::<u32>()
+            .cmp(&a.1.iter().sum::<u32>())
+            .then_with(|| b.0.cmp(&a.0))
+    });
+
+    // Build all required coprime basis atoms jointly (low-to-high so smaller atoms seed bigger ones).
+    let mut fast_cfg = MitmConfig::fast_repair();
+    fast_cfg.max_b1_factorizations = 8;
+    let mut frontier_ready = false;
     for &(_, atom) in &small_atoms {
         if builder.contains(atom) {
             continue;
@@ -100,24 +155,40 @@ pub fn solve_multiplicative_into(
         if let Some(step) = builder.find_one_step_to(atom)
             && builder.apply_step(step)
         {
+            frontier_ready = false;
             continue;
         }
-        if builder.pool.len() <= 40 {
-            build_frontiers(&builder.pool, builder.puzzle.value_limit, scratch);
-            if let Some(path) = search_target(scratch, atom, &fast_cfg, tscratch)
-                && builder.apply_path(&path)
-            {
-                continue;
-            }
+        if !frontier_ready {
+            let mitm_pool = builder.compact_pool(36);
+            build_frontiers(&mitm_pool, builder.puzzle.value_limit, scratch);
+            frontier_ready = true;
         }
-        let _ = builder.synthesize_value_safe(atom, 0);
+        if let Some(path) = search_target(scratch, atom, &fast_cfg, tscratch)
+            && builder.apply_path(&path)
+        {
+            frontier_ready = false;
+            continue;
+        }
+        if builder.synthesize_value_safe(atom, 0) {
+            frontier_ready = false;
+        }
     }
 
     if !target_exp_list.is_empty() && basis_len > 0 {
         if use_pippenger {
-            build_vasc_pippenger(&decomp.basis, &target_exp_list, builder);
+            build_vasc_pippenger(
+                &decomp.basis,
+                &target_exp_list,
+                &existing_composites,
+                builder,
+            );
         } else {
-            build_vasc_dominance(&decomp.basis, &target_exp_list, builder);
+            build_vasc_dominance(
+                &decomp.basis,
+                &target_exp_list,
+                &existing_composites,
+                builder,
+            );
         }
     }
 
@@ -131,17 +202,37 @@ pub fn solve_multiplicative_into(
         }
     }
 
-    let _ = builder.finish_targets(&pending, 40, scratch, tscratch);
+    let _ = builder.finish_targets(&pending, 38, scratch, tscratch);
+}
+
+/// Synthesizes multiplicative target clusters into `builder` using coprime basis factorization
+/// and V-guarded Vector Addition-Subtraction Chains (Pippenger frequent pairs + Olivos dominance).
+pub fn solve_multiplicative_into(
+    targets: &[u64],
+    builder: &mut DagBuilder<'_>,
+    use_pippenger: bool,
+    try_impure_shifts: bool,
+    scratch: &mut FrontierScratch,
+    tscratch: &mut TargetScratch,
+) {
+    solve_multiplicative_into_profile(
+        targets,
+        builder,
+        None,
+        use_pippenger,
+        try_impure_shifts,
+        scratch,
+        tscratch,
+    );
 }
 
 fn find_cleaner_shift(
     target: u64,
+    base_max_p: u64,
     puzzle: &Puzzle,
     fac_buf: &mut Vec<(u64, u8)>,
     fac_scratch: &mut Vec<u64>,
 ) -> Option<(u64, Op, u64)> {
-    factor_into(target, fac_buf, fac_scratch);
-    let base_max_p = fac_buf.last().map_or(1, |&(p, _)| p);
     let mut best: Option<(u64, u64, Op, u64)> = None;
 
     let mut deltas: Vec<u64> = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16];
@@ -154,7 +245,6 @@ fn find_cleaner_shift(
     deltas.dedup();
 
     for delta in deltas {
-        // target = shifted + delta => shifted = target - delta (< target <= value_limit).
         if target > delta {
             let cand = target - delta;
             factor_into(cand, fac_buf, fac_scratch);
@@ -166,7 +256,6 @@ fn find_cleaner_shift(
                 best = Some((max_p, cand, Op::Add, delta));
             }
         }
-        // target = shifted - delta => shifted = target + delta (strictly <= value_limit!).
         if delta <= puzzle.slack(target) {
             let cand = target + delta;
             factor_into(cand, fac_buf, fac_scratch);
@@ -183,15 +272,58 @@ fn find_cleaner_shift(
     best.map(|(_, shifted, op_back, delta)| (shifted, op_back, delta))
 }
 
-/// Pippenger frequent-pair vector consolidation over exponent space, strictly bounded by `value_limit`.
+fn try_close_row_with_division(
+    target: u64,
+    goal_basis: &[u32],
+    vals: &[u64],
+    col_basis_exps: &[Vec<u32>],
+    builder: &mut DagBuilder<'_>,
+) -> bool {
+    let r = goal_basis.len();
+    for (u_idx, &u_val) in vals.iter().enumerate() {
+        if u_val <= target || !u_val.is_multiple_of(target) || !builder.contains(u_val) {
+            continue;
+        }
+        let u_exp = &col_basis_exps[u_idx];
+        if (0..r).any(|k| u_exp[k] < goal_basis[k]) {
+            continue;
+        }
+        for (v_idx, &v_val) in vals.iter().enumerate() {
+            if v_idx == u_idx || v_val == 0 || !builder.contains(v_val) {
+                continue;
+            }
+            if u_val / v_val == target
+                && (0..r).all(|k| u_exp[k] - goal_basis[k] == col_basis_exps[v_idx][k])
+                && builder.try_apply(Op::Div, u_val, v_val) == Some(target)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Pippenger frequent-pair vector consolidation over exponent space with pre-existing composite
+/// reuse, exact-division shortcuts, and strict `value_limit` guards.
 fn build_vasc_pippenger(
     basis: &[u64],
     target_exps: &[(u64, Vec<u32>)],
+    existing_composites: &[(u64, Vec<u32>)],
     builder: &mut DagBuilder<'_>,
 ) {
     let r = basis.len();
-    // Maintain virtual basis values extending `basis` as super-atoms are minted.
     let mut vals: Vec<u64> = basis.to_vec();
+    let mut col_basis_exps: Vec<Vec<u32>> = (0..r)
+        .map(|i| {
+            let mut v = vec![0u32; r];
+            v[i] = 1;
+            v
+        })
+        .collect();
+
+    let goal_map: HashMap<u64, Vec<u32>, U64BuildHasher> =
+        target_exps.iter().map(|(t, e)| (*t, e.clone())).collect();
+
     let mut remaining: Vec<(u64, Vec<u32>)> = target_exps
         .iter()
         .filter(|(t, _)| !builder.contains(*t))
@@ -202,14 +334,47 @@ fn build_vasc_pippenger(
         })
         .collect();
 
+    // Pre-seed pre-existing S_0/pool composites into `vals` and absorb into remaining rows.
+    for (comp_val, comp_exp) in existing_composites {
+        if remaining.is_empty() || !builder.contains(*comp_val) || vals.contains(comp_val) {
+            continue;
+        }
+        let col_idx = vals.len();
+        let mut any_used = false;
+        for (_, row) in &mut remaining {
+            let times = (0..r)
+                .filter(|&k| comp_exp[k] > 0)
+                .map(|k| row[k] / comp_exp[k])
+                .min()
+                .unwrap_or(0);
+            if times > 0 {
+                for k in 0..r {
+                    row[k] -= comp_exp[k] * times;
+                }
+                row.resize(col_idx + 1, 0);
+                row[col_idx] += times;
+                any_used = true;
+            }
+        }
+        if any_used {
+            vals.push(*comp_val);
+            col_basis_exps.push(comp_exp.clone());
+            for (_, row) in &mut remaining {
+                if row.len() < vals.len() {
+                    row.resize(vals.len(), 0);
+                }
+            }
+        }
+    }
+
     let mut limit_guard = 0usize;
     while !remaining.is_empty() && limit_guard < 512 {
         limit_guard += 1;
 
-        // First collapse any row with L1 sum == 1 (already built) or L1 sum == 2 (single mul).
         let mut progress = false;
         let mut idx = 0usize;
         while idx < remaining.len() {
+            let target_t = remaining[idx].0;
             let sum: u32 = remaining[idx].1.iter().sum();
             if sum == 0 {
                 remaining.swap_remove(idx);
@@ -220,7 +385,7 @@ fn build_vasc_pippenger(
                 && let Some(pos) = remaining[idx].1.iter().position(|&c| c == 1)
             {
                 let v = vals[pos];
-                if builder.contains(v) && v == remaining[idx].0 {
+                if builder.contains(v) && v == target_t {
                     remaining.swap_remove(idx);
                     progress = true;
                     continue;
@@ -240,9 +405,14 @@ fn build_vasc_pippenger(
                 if cnt == 2 {
                     let va = vals[pair[0]];
                     let vb = vals[pair[1]];
-                    if builder.try_apply(Op::Mul, va, vb) == Some(remaining[idx].0) {
+                    if builder.try_apply(Op::Mul, va, vb) == Some(target_t) {
                         let built = remaining.swap_remove(idx).0;
+                        let mut b_vec = vec![0u32; r];
+                        for k in 0..r {
+                            b_vec[k] = col_basis_exps[pair[0]][k] + col_basis_exps[pair[1]][k];
+                        }
                         vals.push(built);
+                        col_basis_exps.push(b_vec);
                         for row in &mut remaining {
                             row.1.push(0);
                         }
@@ -251,13 +421,30 @@ fn build_vasc_pippenger(
                     }
                 }
             }
+            if let Some(goal_basis) = goal_map.get(&target_t)
+                && try_close_row_with_division(
+                    target_t,
+                    goal_basis,
+                    &vals,
+                    &col_basis_exps,
+                    builder,
+                )
+            {
+                let built = remaining.swap_remove(idx).0;
+                vals.push(built);
+                col_basis_exps.push(goal_basis.clone());
+                for row in &mut remaining {
+                    row.1.push(0);
+                }
+                progress = true;
+                continue;
+            }
             idx += 1;
         }
         if remaining.is_empty() {
             break;
         }
 
-        // Count pairwise support across active targets (including doubling j == i).
         let cur_dim = vals.len();
         let mut pair_scores: HashMap<u64, usize, U64BuildHasher> =
             HashMap::with_capacity_and_hasher(cur_dim * 4, U64BuildHasher::default());
@@ -296,8 +483,9 @@ fn build_vasc_pippenger(
                 let ca = (key >> 32) as usize;
                 let cb = (key & 0xFFFF_FFFF) as usize;
                 let prod = vals[ca].checked_mul(vals[cb])?;
-                if prod <= builder.puzzle.value_limit && !builder.contains(prod) {
-                    Some((score, ca == cb, prod, ca, cb))
+                if prod <= builder.puzzle.value_limit && !vals.contains(&prod) {
+                    let free_existing = builder.contains(prod);
+                    Some((free_existing, score, ca == cb, prod, ca, cb))
                 } else {
                     None
                 }
@@ -306,21 +494,26 @@ fn build_vasc_pippenger(
                 lhs.0
                     .cmp(&rhs.0)
                     .then_with(|| lhs.1.cmp(&rhs.1))
-                    .then_with(|| rhs.2.cmp(&lhs.2))
+                    .then_with(|| lhs.2.cmp(&rhs.2))
+                    .then_with(|| rhs.3.cmp(&lhs.3))
             });
 
-        let Some((_, _, prod, ca, cb)) = best_pair else {
+        let Some((free_existing, _, _, prod, ca, cb)) = best_pair else {
             if !progress {
                 break;
             }
             continue;
         };
 
-        if builder.try_apply(Op::Mul, vals[ca], vals[cb]) != Some(prod) {
+        if !free_existing && builder.try_apply(Op::Mul, vals[ca], vals[cb]) != Some(prod) {
             break;
         }
-        let new_col = vals.len();
+        let mut new_vec = vec![0u32; r];
+        for k in 0..r {
+            new_vec[k] = col_basis_exps[ca][k] + col_basis_exps[cb][k];
+        }
         vals.push(prod);
+        col_basis_exps.push(new_vec);
 
         for (_, row) in &mut remaining {
             let take = if ca == cb {
@@ -340,30 +533,40 @@ fn build_vasc_pippenger(
                 row.push(0);
             }
         }
-        let _ = new_col;
     }
 
-    // Complete any single-target exponent rows cleanly using binary exponentiation.
     for (target, row) in remaining {
         if builder.contains(target) {
+            continue;
+        }
+        if let Some(goal_basis) = goal_map.get(&target)
+            && try_close_row_with_division(target, goal_basis, &vals, &col_basis_exps, builder)
+        {
             continue;
         }
         build_monomial_from_available(&vals, &row, builder);
     }
 }
 
-/// Dominance-ordered addition chain building targets ascending and multiplying by maximal sub-vectors.
+/// Dominance-ordered addition-subtraction chain with pre-existing composite seeding and `Op::Div`.
 fn build_vasc_dominance(
     basis: &[u64],
     target_exps: &[(u64, Vec<u32>)],
+    existing_composites: &[(u64, Vec<u32>)],
     builder: &mut DagBuilder<'_>,
 ) {
-    let mut available: Vec<(Vec<u32>, u64)> = Vec::with_capacity(basis.len() + target_exps.len());
+    let mut available: Vec<(Vec<u32>, u64)> =
+        Vec::with_capacity(basis.len() + existing_composites.len() + target_exps.len());
     for (idx, &b) in basis.iter().enumerate() {
         if builder.contains(b) {
             let mut unit = vec![0u32; basis.len()];
             unit[idx] = 1;
             available.push((unit, b));
+        }
+    }
+    for (comp_val, comp_exp) in existing_composites {
+        if builder.contains(*comp_val) && !available.iter().any(|(_, v)| v == comp_val) {
+            available.push((comp_exp.clone(), *comp_val));
         }
     }
 
@@ -372,7 +575,9 @@ fn build_vasc_dominance(
 
     for (target, exp_vec) in ordered {
         if builder.contains(target) {
-            available.push((exp_vec, target));
+            if !available.iter().any(|(_, v)| *v == target) {
+                available.push((exp_vec, target));
+            }
             continue;
         }
         if let Some(built) = build_dominant_rec(&exp_vec, &mut available, builder) {
@@ -392,6 +597,26 @@ fn build_dominant_rec(
     let l1: u32 = goal_exp.iter().sum();
     if l1 == 0 {
         return None;
+    }
+
+    // Check exact 1-step Op::Div between existing available vectors: u_exp - v_exp == goal_exp.
+    for (u_exp, u_val) in available.iter() {
+        if u_exp.iter().zip(goal_exp.iter()).any(|(&u, &g)| u < g) {
+            continue;
+        }
+        let rem_div: Vec<u32> = u_exp
+            .iter()
+            .zip(goal_exp.iter())
+            .map(|(&u, &g)| u - g)
+            .collect();
+        if let Some((_, v_val)) = available
+            .iter()
+            .find(|(e, _)| e.as_slice() == rem_div.as_slice())
+            && let Some(quot) = builder.try_apply(Op::Div, *u_val, *v_val)
+        {
+            available.push((goal_exp.to_vec(), quot));
+            return Some(quot);
+        }
     }
 
     // Prefer squaring exact half-vector when all exponents are even (log-depth exponentiation).
@@ -482,7 +707,6 @@ pub fn solve_multiplicative_portfolio_with(
     tscratch: &mut TargetScratch,
 ) -> Vec<CandidateDag> {
     let mut candidates = Vec::new();
-    let _ = profile;
 
     for &(pippenger, shifts, tag) in &[
         (true, true, "solver_b_vasc_pippenger"),
@@ -490,9 +714,10 @@ pub fn solve_multiplicative_portfolio_with(
         (true, false, "solver_b_vasc_pure"),
     ] {
         let mut builder = DagBuilder::new(puzzle);
-        solve_multiplicative_into(
+        solve_multiplicative_into_profile(
             &puzzle.targets,
             &mut builder,
+            Some(profile),
             pippenger,
             shifts,
             scratch,
@@ -532,7 +757,8 @@ fn solve_multiplicative_vasc_exact(
     for (idx, _) in req.iter().enumerate() {
         let row = &decomp.exponents[idx];
         for (bi, &e) in row.iter().enumerate() {
-            if e > 0 && decomp.basis[bi] > SMOOTH_ATOM_LIMIT {
+            if e > 0 && decomp.basis[bi] > SMOOTH_ATOM_LIMIT && !builder.contains(decomp.basis[bi])
+            {
                 return None;
             }
         }
@@ -552,7 +778,9 @@ fn solve_multiplicative_vasc_exact(
         &cfg,
     )?;
 
-    let fast_cfg = MitmConfig::fast_repair();
+    let mut fast_cfg = MitmConfig::fast_repair();
+    fast_cfg.max_b1_factorizations = 8;
+    let mut frontier_ready = false;
     for (bi, &atom) in decomp.basis.iter().enumerate() {
         let used = exps.iter().any(|r| r[bi] > 0);
         if !used || builder.contains(atom) {
@@ -561,17 +789,23 @@ fn solve_multiplicative_vasc_exact(
         if let Some(step) = builder.find_one_step_to(atom)
             && builder.apply_step(step)
         {
+            frontier_ready = false;
             continue;
         }
-        if builder.pool.len() <= 40 {
-            build_frontiers(&builder.pool, puzzle.value_limit, scratch);
-            if let Some(path) = search_target(scratch, atom, &fast_cfg, tscratch)
-                && builder.apply_path(&path)
-            {
-                continue;
-            }
+        if !frontier_ready {
+            let mitm_pool = builder.compact_pool(36);
+            build_frontiers(&mitm_pool, puzzle.value_limit, scratch);
+            frontier_ready = true;
         }
-        let _ = builder.synthesize_value_safe(atom, 0);
+        if let Some(path) = search_target(scratch, atom, &fast_cfg, tscratch)
+            && builder.apply_path(&path)
+        {
+            frontier_ready = false;
+            continue;
+        }
+        if builder.synthesize_value_safe(atom, 0) {
+            frontier_ready = false;
+        }
     }
 
     let eval_vec = |exp: &[u32]| -> Option<u64> {
@@ -598,7 +832,7 @@ fn solve_multiplicative_vasc_exact(
         }
     }
 
-    let _ = builder.finish_targets(&req, 40, scratch, tscratch);
+    let _ = builder.finish_targets(&req, 38, scratch, tscratch);
     builder.finalize("solver_b_vasc_exact")
 }
 

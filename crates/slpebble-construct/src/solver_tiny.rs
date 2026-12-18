@@ -1,10 +1,12 @@
 //! Solver A (`tiny`): IDA* exact optimality certifier with Zobrist hashing and admissible bounds.
 
 use hashbrown::HashMap;
-use slpebble_core::{CandidateDag, Op, Puzzle, checked_apply};
+use slpebble_core::{
+    CandidateDag, MAX_CELL_BYTES, MAX_INSTRUCTIONS, Op, Puzzle, checked_apply, verify_program,
+};
 use slpebble_cpsat::{BackendChoice, SolveConfig, solve_tiny_exact};
 use slpebble_mitm_cpu::{PathStep, U64BuildHasher};
-use slpebble_pebble::{PebbleResult, schedule_tier1a};
+use slpebble_pebble::canonicalize_pebble_safe;
 use smallvec::SmallVec;
 
 use crate::builder::DagBuilder;
@@ -260,17 +262,24 @@ pub fn solve_tiny_ida(puzzle: &Puzzle, max_nodes: usize) -> Option<TinySolveResu
             ) {
                 Ok(true) => {
                     let mut builder = DagBuilder::new(puzzle);
+                    let mut ok = true;
                     for &step in &solution {
                         if !builder.apply_step(step) {
-                            return None;
+                            ok = false;
+                            break;
                         }
                     }
-                    let cand = builder.finalize("solver_a_tiny_ida")?;
-                    return Some(TinySolveResult {
-                        candidate: cand,
-                        certified_optimal: true,
-                        nodes_expanded,
-                    });
+                    if !ok {
+                        break;
+                    }
+                    if let Some(cand) = builder.finalize("solver_a_tiny_ida") {
+                        return Some(TinySolveResult {
+                            candidate: cand,
+                            certified_optimal: true,
+                            nodes_expanded,
+                        });
+                    }
+                    break;
                 }
                 Ok(false) => {}
                 Err(()) => break,
@@ -284,10 +293,12 @@ pub fn solve_tiny_ida(puzzle: &Puzzle, max_nodes: usize) -> Option<TinySolveResu
         seed: 42,
     };
     let (mut dag, optimal) = solve_tiny_exact(puzzle, 16, &BackendChoice::Microlp, &cfg)?;
-    dag.canonicalize(puzzle).ok()?;
-    let PebbleResult::Feasible { program, peak_regs } = schedule_tier1a(puzzle, &dag).ok()? else {
+    let pebble_res = canonicalize_pebble_safe(puzzle, &mut dag).ok()?;
+    let (program, peak_regs) = pebble_res.into_program()?;
+    if program.len() > MAX_INSTRUCTIONS || program.compact_json_len() > MAX_CELL_BYTES {
         return None;
-    };
+    }
+    verify_program(puzzle, &program).ok()?;
     Some(TinySolveResult {
         candidate: CandidateDag {
             dag,

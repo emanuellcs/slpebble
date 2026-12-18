@@ -15,20 +15,24 @@ use slpebble_core::{CandidateDag, Puzzle};
 use slpebble_mitm_cpu::{AffineScanner, FrontierScratch, TargetScratch};
 
 pub use baseline::build_baseline_candidate;
-pub use builder::{DagBuilder, compact_entropy_pool};
+pub use builder::{DagBuilder, compact_entropy_pool, compact_entropy_pool_weighted};
 pub use fingerprint::{
     AffinityEdge, AffinityKind, ClusterKind, PuzzleClass, PuzzleProfile, TargetCluster, TargetDiag,
     analyze_puzzle,
 };
 pub use solver_indep::{
-    solve_independent_into, solve_independent_portfolio, solve_independent_portfolio_with,
-    solve_radix_portfolio_with,
+    solve_independent_into, solve_independent_into_ordered, solve_independent_portfolio,
+    solve_independent_portfolio_with, solve_radix_portfolio_with, solve_radix_subset_with,
 };
 pub use solver_mixed::{solve_mixed_portfolio, solve_mixed_portfolio_with};
 pub use solver_mult::{
-    solve_multiplicative_into, solve_multiplicative_portfolio, solve_multiplicative_portfolio_with,
+    solve_multiplicative_into, solve_multiplicative_into_profile, solve_multiplicative_portfolio,
+    solve_multiplicative_portfolio_with,
 };
-pub use solver_shared::{solve_shared_into, solve_shared_portfolio, solve_shared_portfolio_with};
+pub use solver_shared::{
+    DirectedMsaEdge, chu_liu_edmonds_msa, solve_shared_into, solve_shared_portfolio,
+    solve_shared_portfolio_with,
+};
 pub use solver_tiny::{TinySolveResult, solve_tiny_ida};
 
 /// Reusable thread-local workspace avoiding repeated ~16 MB `FrontierScratch` allocations across puzzles.
@@ -47,6 +51,8 @@ pub struct ConstructConfig {
     pub tiny_max_nodes: usize,
     /// When `true`, also invoke secondary cross-family solvers alongside the fingerprinter primary.
     pub enable_cross_family_portfolio: bool,
+    /// Deterministic seed propagated across randomized/multi-lineage constructor passes.
+    pub seed: u64,
 }
 
 impl Default for ConstructConfig {
@@ -54,6 +60,7 @@ impl Default for ConstructConfig {
         Self {
             tiny_max_nodes: 400_000,
             enable_cross_family_portfolio: true,
+            seed: 0,
         }
     }
 }
@@ -122,8 +129,8 @@ pub fn construct_portfolio_with(
                     all_cands.extend(solve_shared_portfolio_with(
                         puzzle, &profile, scratch, tscratch,
                     ));
+                    all_cands.extend(solve_radix_portfolio_with(puzzle, scratch, tscratch));
                 }
-                all_cands.extend(solve_radix_portfolio_with(puzzle, scratch, tscratch));
             }
             PuzzleClass::Shared => {
                 all_cands.extend(solve_shared_portfolio_with(
@@ -136,8 +143,8 @@ pub fn construct_portfolio_with(
                     all_cands.extend(solve_independent_portfolio_with(
                         puzzle, &profile, scanner, scratch, tscratch,
                     ));
+                    all_cands.extend(solve_radix_portfolio_with(puzzle, scratch, tscratch));
                 }
-                all_cands.extend(solve_radix_portfolio_with(puzzle, scratch, tscratch));
             }
             PuzzleClass::Independent => {
                 all_cands.extend(solve_independent_portfolio_with(

@@ -1,10 +1,13 @@
 //! Solver D (`independent`): multi-scale dictionary engineering, shared-radix Horner, and `AffineScanner`.
 
-use slpebble_core::{CandidateDag, Op, Puzzle};
+use hashbrown::HashSet;
+use slpebble_core::{CandidateDag, Op, Puzzle, checked_apply};
 use slpebble_mitm_cpu::{
-    AffineScanner, FrontierScratch, MitmConfig, TargetScratch, ValLoc, b1_single, build_frontiers,
-    search_batch, search_target,
+    AffineFilter, AffineScanner, F2Entry, FrontierScratch, MitmConfig, PathStep, SynthesizedPath,
+    TargetScratch, U64BuildHasher, ValLoc, b1_single, build_frontiers, search_batch, search_target,
 };
+use slpebble_mitm_gpu::select_hot_f3_entries;
+use smallvec::SmallVec;
 
 use crate::builder::{DagBuilder, compact_entropy_pool};
 use crate::fingerprint::PuzzleProfile;
@@ -30,16 +33,88 @@ struct DictStepState<'a> {
     remaining: &'a mut Vec<u64>,
     active_pool: &'a mut Vec<u64>,
     cached_bridges: Vec<slpebble_mitm_cpu::BridgeVote>,
+    steps_since_bridge: Option<usize>,
     dict_steps_added: usize,
     scale_weights: [f64; 64],
     tight_v: bool,
     max_t: u64,
 }
 
+fn push_f2_steps(scratch: &FrontierScratch, entry: &F2Entry, steps: &mut SmallVec<[PathStep; 8]>) {
+    let parent = &scratch.f1[entry.parent_f1_idx as usize];
+    steps.push(PathStep {
+        op: parent.op,
+        left: parent.left_val,
+        right: parent.right_val,
+        out: parent.val,
+    });
+    let (left, right) = if entry.self_op {
+        (parent.val, parent.val)
+    } else if entry.parent_is_left {
+        (parent.val, entry.other_val)
+    } else {
+        (entry.other_val, parent.val)
+    };
+    steps.push(PathStep {
+        op: entry.op,
+        left,
+        right,
+        out: entry.val,
+    });
+}
+
+fn append_scratch_val_steps(
+    builder: &DagBuilder<'_>,
+    scratch: &FrontierScratch,
+    val: u64,
+    steps: &mut SmallVec<[PathStep; 8]>,
+) -> bool {
+    if builder.contains(val) || steps.iter().any(|s| s.out == val) {
+        return true;
+    }
+    match scratch.lookup(val) {
+        Some(ValLoc::F1(idx)) => {
+            let e = &scratch.f1[idx as usize];
+            if !append_scratch_val_steps(builder, scratch, e.left_val, steps)
+                || !append_scratch_val_steps(builder, scratch, e.right_val, steps)
+            {
+                return false;
+            }
+            if !builder.contains(e.val) && !steps.iter().any(|s| s.out == e.val) {
+                steps.push(PathStep {
+                    op: e.op,
+                    left: e.left_val,
+                    right: e.right_val,
+                    out: e.val,
+                });
+            }
+            true
+        }
+        Some(ValLoc::F2(idx)) => {
+            let entry = &scratch.f2[idx as usize];
+            let mut tmp = SmallVec::<[PathStep; 8]>::new();
+            push_f2_steps(scratch, entry, &mut tmp);
+            for s in tmp {
+                if !builder.contains(s.left) && !steps.iter().any(|p| p.out == s.left) {
+                    return false;
+                }
+                if !builder.contains(s.right) && !steps.iter().any(|p| p.out == s.right) {
+                    return false;
+                }
+                if !builder.contains(s.out) && !steps.iter().any(|p| p.out == s.out) {
+                    steps.push(s);
+                }
+            }
+            true
+        }
+        Some(ValLoc::Pool(_)) | None => false,
+    }
+}
+
 fn advance_dictionary_step(
     builder: &mut DagBuilder<'_>,
     state: &mut DictStepState<'_>,
-    max_budget: usize,
+    step_limit: usize,
     scanner: Option<&dyn AffineScanner>,
     scratch: &mut FrontierScratch,
 ) -> bool {
@@ -48,22 +123,23 @@ fn advance_dictionary_step(
         *state.active_pool = compact_entropy_pool(state.active_pool, value_limit, 34);
     }
 
-    if state.dict_steps_added == 0 || state.dict_steps_added.is_multiple_of(4) {
+    let need_bridge_refresh = state.steps_since_bridge.is_none_or(|since| since >= 4);
+    if need_bridge_refresh {
         let mut bridge_cfg = MitmConfig::fast_repair();
         bridge_cfg.enable_bridges = true;
         bridge_cfg.max_bridges = 8;
         bridge_cfg.keep_alt_paths = 2;
         bridge_cfg.max_b1_factorizations = 8;
 
-        let sample_end = state.remaining.len().min(12);
         let batch_res = search_batch(
             state.active_pool,
-            &state.remaining[..sample_end],
+            state.remaining,
             value_limit,
             &bridge_cfg,
             scratch,
         );
         state.cached_bridges = batch_res.bridges;
+        state.steps_since_bridge = Some(0);
 
         let mut solved_any = false;
         for path in batch_res.paths.into_iter().flatten() {
@@ -88,24 +164,124 @@ fn advance_dictionary_step(
     }
 
     let mut scanner_bonus_vals: Vec<u64> = Vec::with_capacity(16);
-    if let Some(sc) = scanner {
+    if (need_bridge_refresh || state.dict_steps_added == 0)
+        && let Some(sc) = scanner
+    {
         let f2_vals: Vec<u64> = scratch.f2.iter().take(65_536).map(|e| e.val).collect();
-        let mut u_cands = slpebble_mitm_gpu::select_hot_f3(
+        let u_entries = select_hot_f3_entries(
             state.active_pool,
             &scratch.f1,
             &scratch.f2,
             value_limit,
             128,
         );
+        let mut u_vals: Vec<u64> = u_entries.iter().map(|e| e.val).collect();
         for &u in state.active_pool.iter() {
             if (2..=value_limit.min(slpebble_mitm_gpu::MAX_DIVISOR_60)).contains(&u)
-                && !u_cands.contains(&u)
+                && !u_vals.contains(&u)
             {
-                u_cands.push(u);
+                u_vals.push(u);
             }
         }
-        let hits = sc.scan_affine(&u_cands, &f2_vals, state.remaining, value_limit, 8);
-        for hit in hits {
+
+        let filter = AffineFilter {
+            max_w_bits: Some(20),
+            w_allowed: None,
+        };
+        let mut hits =
+            sc.scan_affine_filtered(&u_vals, &f2_vals, state.remaining, value_limit, 16, &filter);
+        hits.sort_by_key(|h| {
+            (
+                !h.exact_div,
+                h.w_val != 0 && !builder.contains(h.w_val) && scratch.lookup(h.w_val).is_none(),
+                h.w_val,
+            )
+        });
+
+        for hit in &hits {
+            let Some(&target) = state.remaining.get(hit.target_idx as usize) else {
+                continue;
+            };
+            if builder.contains(target) {
+                continue;
+            }
+            if hit.exact_div || builder.contains(hit.w_val) || scratch.lookup(hit.w_val).is_some() {
+                let mut steps: SmallVec<[PathStep; 8]> = SmallVec::new();
+                let mut u_ok = true;
+                if !builder.contains(hit.u_val) {
+                    if let Some(entry) = u_entries.iter().find(|e| e.val == hit.u_val) {
+                        for &s in &entry.steps {
+                            if !builder.contains(s.left) && !steps.iter().any(|p| p.out == s.left) {
+                                u_ok = false;
+                                break;
+                            }
+                            if !builder.contains(s.right) && !steps.iter().any(|p| p.out == s.right)
+                            {
+                                u_ok = false;
+                                break;
+                            }
+                            if !builder.contains(s.out) && !steps.iter().any(|p| p.out == s.out) {
+                                steps.push(s);
+                            }
+                        }
+                    } else {
+                        u_ok = append_scratch_val_steps(builder, scratch, hit.u_val, &mut steps);
+                    }
+                }
+
+                if u_ok
+                    && append_scratch_val_steps(builder, scratch, hit.v_val, &mut steps)
+                    && let Some(prod) = checked_apply(Op::Mul, hit.u_val, hit.v_val, value_limit)
+                {
+                    if !builder.contains(prod) && !steps.iter().any(|p| p.out == prod) {
+                        steps.push(PathStep {
+                            op: Op::Mul,
+                            left: hit.u_val,
+                            right: hit.v_val,
+                            out: prod,
+                        });
+                    }
+                    let tail_ok = if hit.exact_div {
+                        prod == target
+                    } else if append_scratch_val_steps(builder, scratch, hit.w_val, &mut steps) {
+                        let tail_op = if hit.add_w { Op::Add } else { Op::Sub };
+                        if checked_apply(tail_op, prod, hit.w_val, value_limit) == Some(target) {
+                            steps.push(PathStep {
+                                op: tail_op,
+                                left: prod,
+                                right: hit.w_val,
+                                out: target,
+                            });
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+
+                    if tail_ok && !steps.is_empty() {
+                        let path = SynthesizedPath { target, steps };
+                        if builder.apply_path(&path) {
+                            state.dict_steps_added += 1;
+                            if let Some(ref mut since) = state.steps_since_bridge {
+                                *since += 1;
+                            }
+                            if !state.active_pool.contains(&target) {
+                                state.active_pool.push(target);
+                            }
+                            if state.active_pool.len() < 38 && !state.active_pool.contains(&prod) {
+                                state.active_pool.push(prod);
+                            }
+                            state.active_pool.sort_unstable();
+                            state.active_pool.dedup();
+                            state.remaining.retain(|&t| !builder.contains(t));
+                            return true;
+                        }
+                    }
+                }
+            }
+
             scanner_bonus_vals.push(hit.v_val);
             if let Some(ValLoc::F2(idx)) = scratch.lookup(hit.v_val) {
                 let parent_v = scratch.f1[scratch.f2[idx as usize].parent_f1_idx as usize].val;
@@ -143,7 +319,7 @@ fn advance_dictionary_step(
             score += 1_000.0;
         }
 
-        for &t in state.remaining.iter().take(16) {
+        for &t in &*state.remaining {
             for (u_val, _, _) in b1_single(t, val, value_limit) {
                 if scratch.is_in_pool(u_val) {
                     score += 60.0;
@@ -165,46 +341,41 @@ fn advance_dictionary_step(
     let top_bridge = state.cached_bridges.iter().find(|b| {
         !builder.contains(b.value)
             && (!state.tight_v || b.value <= state.max_t)
-            && state.dict_steps_added + usize::from(b.step_cost) <= max_budget
+            && state.dict_steps_added + usize::from(b.step_cost) <= step_limit
     });
 
-    let applied = if let Some(br) = top_bridge
+    let mut applied = false;
+    if let Some(br) = top_bridge
         && f64::from(br.net_savings) * 2.5 >= best_f1_score
     {
-        let steps = br.steps.clone();
-        let bval = br.value;
-        let cost = usize::from(br.step_cost);
-        let mut ok = true;
-        for &step in &steps {
-            if !builder.apply_step(step) {
-                ok = false;
-                break;
+        let br_path = SynthesizedPath {
+            target: br.value,
+            steps: SmallVec::from_slice(&br.steps),
+        };
+        if builder.apply_path(&br_path) {
+            state.dict_steps_added += usize::from(br.step_cost);
+            if !state.active_pool.contains(&br.value) {
+                state.active_pool.push(br.value);
             }
+            applied = true;
         }
-        if ok {
-            state.dict_steps_added += cost;
-            if !state.active_pool.contains(&bval) {
-                state.active_pool.push(bval);
-            }
-            true
-        } else {
-            false
+    }
+
+    if !applied
+        && let Some(f1_e) = best_f1_entry
+        && builder.try_apply(f1_e.op, f1_e.left_val, f1_e.right_val) == Some(f1_e.val)
+    {
+        state.dict_steps_added += 1;
+        if !state.active_pool.contains(&f1_e.val) {
+            state.active_pool.push(f1_e.val);
         }
-    } else if let Some(f1_e) = best_f1_entry {
-        if builder.try_apply(f1_e.op, f1_e.left_val, f1_e.right_val) == Some(f1_e.val) {
-            state.dict_steps_added += 1;
-            if !state.active_pool.contains(&f1_e.val) {
-                state.active_pool.push(f1_e.val);
-            }
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
+        applied = true;
+    }
 
     if applied {
+        if let Some(ref mut since) = state.steps_since_bridge {
+            *since += 1;
+        }
         state.active_pool.sort_unstable();
         state.active_pool.dedup();
         state.remaining.retain(|&t| !builder.contains(t));
@@ -229,15 +400,15 @@ fn finish_independent_residuals(
 
     let mut wave_cfg = MitmConfig::fast_repair();
     wave_cfg.max_depth = 5;
-    wave_cfg.max_b1_factorizations = 24;
+    wave_cfg.max_b1_factorizations = 8;
     wave_cfg.enable_bridges = false;
 
-    for _ in 0..6 {
+    for _ in 0..3 {
         remaining.retain(|&t| !builder.contains(t));
         if remaining.is_empty() {
             break;
         }
-        let active_pool = compact_entropy_pool(&builder.pool, value_limit, 36);
+        let active_pool = builder.compact_pool(36);
         let res = search_batch(&active_pool, &remaining, value_limit, &wave_cfg, scratch);
         let mut sorted_hits: Vec<_> = res.paths.into_iter().flatten().collect();
         sorted_hits.sort_by_key(|p| (p.cost(), p.target));
@@ -255,35 +426,42 @@ fn finish_independent_residuals(
     let _ = builder.finish_targets(targets, 38, scratch, tscratch);
 }
 
-/// Runs Solver D multi-scale dictionary expansion with budget `dict_budget` (`K`) into `builder`.
+/// Runs Solver D multi-scale dictionary expansion with budget `dict_budget` (`K`) into `builder`,
+/// optionally preserving caller-supplied target ordering.
 #[allow(clippy::too_many_arguments)]
-pub fn solve_independent_into(
+pub fn solve_independent_into_ordered(
     targets: &[u64],
     builder: &mut DagBuilder<'_>,
     dict_budget: usize,
     scanner: Option<&dyn AffineScanner>,
     profile: &PuzzleProfile,
+    preserve_order: bool,
     scratch: &mut FrontierScratch,
     tscratch: &mut TargetScratch,
 ) {
     let value_limit = builder.puzzle.value_limit;
-    let mut remaining: Vec<u64> = targets
-        .iter()
-        .copied()
-        .filter(|&t| !builder.contains(t) && t >= 1 && t <= value_limit)
-        .collect();
-    remaining.sort_unstable();
-    remaining.dedup();
+    let mut remaining: Vec<u64> = Vec::with_capacity(targets.len());
+    let mut seen_t: HashSet<u64, U64BuildHasher> =
+        HashSet::with_capacity_and_hasher(targets.len(), U64BuildHasher::default());
+    for &t in targets {
+        if !builder.contains(t) && t >= 1 && t <= value_limit && seen_t.insert(t) {
+            remaining.push(t);
+        }
+    }
+    if !preserve_order {
+        remaining.sort_unstable();
+    }
     if remaining.is_empty() {
         return;
     }
 
     let scale_weights = compute_scale_weights(&remaining);
-    let mut active_pool = compact_entropy_pool(&builder.pool, value_limit, 36);
+    let mut active_pool = builder.compact_pool(36);
     let mut state = DictStepState {
         remaining: &mut remaining,
         active_pool: &mut active_pool,
         cached_bridges: Vec::new(),
+        steps_since_bridge: None,
         dict_steps_added: 0,
         scale_weights,
         tight_v: profile.is_tight,
@@ -302,6 +480,29 @@ pub fn solve_independent_into(
     finish_independent_residuals(targets, builder, scratch, tscratch);
 }
 
+/// Runs Solver D multi-scale dictionary expansion with budget `dict_budget` (`K`) into `builder`.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_independent_into(
+    targets: &[u64],
+    builder: &mut DagBuilder<'_>,
+    dict_budget: usize,
+    scanner: Option<&dyn AffineScanner>,
+    profile: &PuzzleProfile,
+    scratch: &mut FrontierScratch,
+    tscratch: &mut TargetScratch,
+) {
+    solve_independent_into_ordered(
+        targets,
+        builder,
+        dict_budget,
+        scanner,
+        profile,
+        false,
+        scratch,
+        tscratch,
+    );
+}
+
 /// Runs a single incremental Solver D pass up to `max_k`, finishing clones at each checkpoint `K`.
 #[must_use]
 pub fn solve_independent_portfolio_with(
@@ -316,7 +517,6 @@ pub fn solve_independent_portfolio_with(
     } else {
         &[4, 10, 16, 22, 28]
     };
-    let max_budget = *checkpoints.last().unwrap_or(&4);
 
     let mut builder = DagBuilder::new(puzzle);
     let value_limit = puzzle.value_limit;
@@ -330,11 +530,12 @@ pub fn solve_independent_portfolio_with(
     }
 
     let scale_weights = compute_scale_weights(&remaining);
-    let mut active_pool = compact_entropy_pool(&builder.pool, value_limit, 36);
+    let mut active_pool = builder.compact_pool(36);
     let mut state = DictStepState {
         remaining: &mut remaining,
         active_pool: &mut active_pool,
         cached_bridges: Vec::new(),
+        steps_since_bridge: None,
         dict_steps_added: 0,
         scale_weights,
         tight_v: profile.is_tight,
@@ -348,7 +549,7 @@ pub fn solve_independent_portfolio_with(
     while next_ckpt_idx < checkpoints.len() && empty_rounds < 3 {
         let ckpt = checkpoints[next_ckpt_idx];
         while state.dict_steps_added < ckpt && !state.remaining.is_empty() && empty_rounds < 3 {
-            if advance_dictionary_step(&mut builder, &mut state, max_budget, scanner, scratch) {
+            if advance_dictionary_step(&mut builder, &mut state, ckpt, scanner, scratch) {
                 empty_rounds = 0;
             } else {
                 empty_rounds += 1;
@@ -408,6 +609,7 @@ fn synthesize_radix_limb(
         enable_bridges: false,
         max_bridges: 0,
         keep_alt_paths: 1,
+        enable_extra_topologies: false,
     };
     if let Some(path) = search_target(scratch, limb, &limb_cfg, tscratch)
         && builder.apply_path(&path)
@@ -444,20 +646,27 @@ fn synthesize_radix_limb(
             }
         }
     }
-    builder.synthesize_value_safe(limb, 0)
+    builder.synthesize_binary_horner(limb)
 }
 
-/// Fast shared-radix Horner portfolio across `radix in [256, 4096, 65536]`.
-///
-/// Zero transient overshoot: every intermediate prefix `acc * radix + limb <= target <= value_limit`.
+/// Synthesizes `targets` via radix-`{256, 4096, 65536}` decomposition into a cloned or fresh
+/// builder, finishing all puzzle targets and returning verified candidate DAGs.
 #[must_use]
-pub fn solve_radix_portfolio_with(
+pub fn solve_radix_subset_with(
+    targets: &[u64],
     puzzle: &Puzzle,
+    base_builder: Option<&DagBuilder<'_>>,
     scratch: &mut FrontierScratch,
     tscratch: &mut TargetScratch,
 ) -> Vec<CandidateDag> {
     let mut candidates = Vec::new();
-    let required = puzzle.required_targets();
+    let mut required: Vec<u64> = targets
+        .iter()
+        .copied()
+        .filter(|&t| t >= 1 && t <= puzzle.value_limit)
+        .collect();
+    required.sort_unstable();
+    required.dedup();
     if required.is_empty() {
         return candidates;
     }
@@ -486,7 +695,10 @@ pub fn solve_radix_portfolio_with(
         if radix > puzzle.value_limit {
             continue;
         }
-        let mut builder = DagBuilder::new(puzzle);
+        let mut builder = match base_builder {
+            Some(base) => base.clone(),
+            None => DagBuilder::new(puzzle),
+        };
         if !builder.ensure_unit() {
             continue;
         }
@@ -496,7 +708,7 @@ pub fn solve_radix_portfolio_with(
                 if builder.contains(l) && builder.contains(r) {
                     let _ = builder.try_apply(op, l, r);
                 } else {
-                    let _ = builder.synthesize_value_safe(expect, 0);
+                    let _ = builder.synthesize_binary_horner(expect);
                 }
             }
         }
@@ -504,21 +716,21 @@ pub fn solve_radix_portfolio_with(
             if builder.contains(64) {
                 let _ = builder.try_apply(Op::Mul, 64, 64);
             } else {
-                let _ = builder.synthesize_value_safe(4_096, 0);
+                let _ = builder.synthesize_binary_horner(4_096);
             }
         }
         if radix == 65_536 && !builder.contains(65_536) {
             if builder.contains(256) {
                 let _ = builder.try_apply(Op::Mul, 256, 256);
             } else {
-                let _ = builder.synthesize_value_safe(65_536, 0);
+                let _ = builder.synthesize_binary_horner(65_536);
             }
         }
         if !builder.contains(radix) {
             continue;
         }
 
-        let dict_pool = compact_entropy_pool(&builder.pool, puzzle.value_limit, 32);
+        let dict_pool = builder.compact_pool(32);
         build_frontiers(&dict_pool, puzzle.value_limit, scratch);
 
         let mut ok = true;
@@ -571,10 +783,26 @@ pub fn solve_radix_portfolio_with(
             }
         }
 
-        if ok && let Some(cand) = builder.finalize(&format!("solver_d_radix_b{bits}")) {
+        if ok
+            && builder.finish_remaining_targets(38, scratch, tscratch)
+            && let Some(cand) = builder.finalize(&format!("solver_d_radix_b{bits}"))
+        {
             candidates.push(cand);
         }
     }
 
     candidates
+}
+
+/// Fast shared-radix Horner portfolio across `radix in [256, 4096, 65536]`.
+///
+/// Zero transient overshoot: every intermediate prefix `acc * radix + limb <= target <= value_limit`.
+#[must_use]
+pub fn solve_radix_portfolio_with(
+    puzzle: &Puzzle,
+    scratch: &mut FrontierScratch,
+    tscratch: &mut TargetScratch,
+) -> Vec<CandidateDag> {
+    let required = puzzle.required_targets();
+    solve_radix_subset_with(&required, puzzle, None, scratch, tscratch)
 }

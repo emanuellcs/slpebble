@@ -1,6 +1,5 @@
 //! Tier 2A compressed-DAG exact branch-and-bound / oracle scheduling and Tier 2B bottleneck rematerialization.
 
-use bitvec::prelude::BitVec;
 use hashbrown::HashMap;
 use slpebble_core::{
     MAX_REGS, Node, NodeId, NodeKind, Op, Puzzle, ValueDag, checked_apply, verify_dag,
@@ -198,7 +197,7 @@ struct BnbCtx<'a> {
     upper_bound: usize,
     best_order: Option<Vec<NodeId>>,
     best_peak: usize,
-    seen: HashMap<BitVec, usize>,
+    seen: HashMap<Vec<usize>, usize>,
 }
 
 impl BnbCtx<'_> {
@@ -232,13 +231,14 @@ impl BnbCtx<'_> {
             return;
         }
 
-        if let Some(prev_peak) = self.seen.get_mut(&state.scheduled) {
+        let sched_words = state.scheduled.as_raw_slice();
+        if let Some(prev_peak) = self.seen.get_mut(sched_words) {
             if *prev_peak <= state.peak {
                 return;
             }
             *prev_peak = state.peak;
         } else if self.seen.len() < 200_000 {
-            self.seen.insert(state.scheduled.clone(), state.peak);
+            self.seen.insert(sched_words.to_vec(), state.peak);
         }
 
         let positions = state.sorted_spike_positions(self.dag, self.meta);
@@ -340,7 +340,18 @@ pub(crate) fn schedule_tier2a_unchecked(
     dag: &ValueDag,
     oracle: Option<&dyn ExactOrderOracle>,
 ) -> Result<PebbleResult, PebbleError> {
-    let (order_opt, _, proven_bnb) = find_exact_min_peak_bnb(dag, MAX_REGS as u8, true, 150_000);
+    let bnb_nodes = if dag.op_count() > 256 {
+        0
+    } else if dag.op_count() > 128 {
+        4_000
+    } else {
+        150_000
+    };
+    let (order_opt, _, proven_bnb) = if bnb_nodes > 0 {
+        find_exact_min_peak_bnb(dag, MAX_REGS as u8, true, bnb_nodes)
+    } else {
+        (None, (MAX_REGS + 1) as u8, false)
+    };
     if let Some(order) = order_opt {
         let (program, peak) = color_schedule(dag, &order)?;
         return Ok(PebbleResult::Feasible {
@@ -774,12 +785,18 @@ pub fn rematerialize_bottleneck(
     verify_dag(puzzle, dag)?;
     let orig_ops = dag.op_count();
 
-    let first = schedule_tiers_1a_to_2a(puzzle, dag, oracle)?;
+    let use_fast_tier1 = dag.op_count() > 96 && oracle.is_none();
+    let first = if use_fast_tier1 {
+        schedule_tier1a_or_1b_unchecked(dag, DEFAULT_BEAM_WIDTH)?
+    } else {
+        schedule_tiers_1a_to_2a(puzzle, dag, oracle)?
+    };
     if first.is_feasible() {
         return Ok((dag.clone(), first));
     }
 
     let mut work_dag = dag.clone();
+    let mut split_applied = false;
 
     for _ in 0..max_splits {
         let Some((order, beam_peak, worst_step, _)) =
@@ -812,7 +829,12 @@ pub fn rematerialize_bottleneck(
             break;
         }
         work_dag = next_dag;
-        let res = schedule_tiers_1a_to_2a(puzzle, &work_dag, oracle)?;
+        split_applied = true;
+        let res = if use_fast_tier1 {
+            schedule_tier1a_unchecked(&work_dag)?
+        } else {
+            schedule_tiers_1a_to_2a(puzzle, &work_dag, oracle)?
+        };
         if let PebbleResult::Feasible { program, peak_regs } = res {
             let extra = work_dag.op_count().saturating_sub(orig_ops);
             let out = if extra == 0 {
@@ -826,6 +848,24 @@ pub fn rematerialize_bottleneck(
             };
             return Ok((work_dag, out));
         }
+    }
+
+    if use_fast_tier1
+        && split_applied
+        && let PebbleResult::Feasible { program, peak_regs } =
+            schedule_tier1a_or_1b_unchecked(&work_dag, DEFAULT_BEAM_WIDTH)?
+    {
+        let extra = work_dag.op_count().saturating_sub(orig_ops);
+        let out = if extra == 0 {
+            PebbleResult::Feasible { program, peak_regs }
+        } else {
+            PebbleResult::Rematerialized {
+                program,
+                peak_regs,
+                extra_ops: u8::try_from(extra).unwrap_or(u8::MAX),
+            }
+        };
+        return Ok((work_dag, out));
     }
 
     Ok((dag.clone(), first))

@@ -195,6 +195,71 @@ fn exact_lll_lovasz_and_relation_recovery() {
         assert_eq!(i128::from(a) * i128::from(matched.base) + r, i128::from(t));
         assert!(r.abs() <= 100, "unexpected remainder {r}");
     }
+
+    // Outlier at index 0 plus q == 1 inlier must still recover the planted base B.
+    let targets_with_outlier = [
+        987_654_321_987_654u64,
+        b + 7,
+        3 * b - 9,
+        5 * b + 13,
+        7 * b - 5,
+    ];
+    let matched_out = find_simultaneous_diophantine_base(&targets_with_outlier, 32)
+        .expect("outlier at idx 0 should not kill shared base B");
+    assert!(
+        matched_out.base.abs_diff(b) <= 20,
+        "recovered base {} too far from {b}",
+        matched_out.base
+    );
+    for ((&t, &a), &r) in targets_with_outlier
+        .iter()
+        .zip(matched_out.multipliers.iter())
+        .zip(matched_out.remainders.iter())
+    {
+        assert_eq!(
+            i128::from(a) * i128::from(matched_out.base) + r,
+            i128::from(t)
+        );
+    }
+
+    // Linear relation signs are canonicalized so negated duplicates are never emitted.
+    let rels_canon = find_linear_relations(&[t1, t2, t3, 2 * t1 + 3 * t2 + 9], 10);
+    for r in &rels_canon {
+        let first_nz = r.coeffs.iter().copied().find(|&c| c != 0).unwrap_or(0);
+        assert!(first_nz > 0, "expected positive leading sign in {r:?}");
+    }
+
+    // Random unrelated 60-bit values must not falsely trigger a shared hidden base.
+    let unrelated = [
+        111_222_333_444_555_667u64,
+        293_847_561_029_384_759,
+        412_983_741_928_374_911,
+        598_761_234_987_612_343,
+        741_852_963_159_753_461,
+        887_654_321_987_654_323,
+    ];
+    assert!(
+        find_simultaneous_diophantine_base(&unrelated, 64).is_none(),
+        "false positive shared base on unrelated 60-bit targets"
+    );
+}
+
+#[test]
+fn divisors_squarefree_primorial_capped_and_balanced() {
+    // 14-prime square-free primorial <= 10^18: 2^14 = 16,384 raw divisors.
+    let primes = [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43];
+    let n: u64 = primes.iter().product();
+    let factors: Vec<(u64, u8)> = primes.iter().map(|&p| (p, 1)).collect();
+    let mut divs = Vec::new();
+    enumerate_divisors_into(n, &factors, 2, n, 0, &mut divs);
+    assert_eq!(divs.len(), 0);
+
+    enumerate_divisors_into(n, &factors, 2, n, 64, &mut divs);
+    assert_ne!(divs.len(), 0);
+    assert!(divs.len() <= 64);
+    for &d in &divs {
+        assert_eq!(n % d, 0);
+    }
 }
 
 #[test]

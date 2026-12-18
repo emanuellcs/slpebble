@@ -14,7 +14,7 @@ pub fn enumerate_divisors_into(
     out: &mut Vec<u64>,
 ) {
     out.clear();
-    if n == 0 || min_d > max_d || max_d == 0 {
+    if n == 0 || min_d > max_d || max_d == 0 || max_count == 0 {
         return;
     }
 
@@ -28,12 +28,24 @@ pub fn enumerate_divisors_into(
         }
     }
 
+    let root = isqrt_u64(n);
+    let cap_buf = max_count.saturating_mul(4).max(256);
+
     out.push(1);
     for &(p, exp) in factors {
+        if p <= 1 {
+            continue;
+        }
         let cur_len = out.len();
         let mut p_pow = 1u64;
         for _ in 1..=exp {
-            p_pow = p_pow.saturating_mul(p);
+            let Some(next_p) = p_pow.checked_mul(p) else {
+                break;
+            };
+            p_pow = next_p;
+            if p_pow > max_d {
+                break;
+            }
             for i in 0..cur_len {
                 if let Some(prod) = out[i].checked_mul(p_pow)
                     && prod <= max_d
@@ -41,18 +53,28 @@ pub fn enumerate_divisors_into(
                     out.push(prod);
                 }
             }
-            if capped && out.len() >= max_count.saturating_mul(4) {
-                break;
+        }
+        // Trim per prime factor to prevent exponential blowup on square-free inputs while
+        // preserving both balanced near-sqrt(n) divisors and small building blocks.
+        if capped && out.len() > cap_buf {
+            let small_keep = (cap_buf / 4).clamp(1, 64);
+            out.sort_unstable();
+            out.dedup();
+            if out.len() > cap_buf {
+                let (small, rest) = out.split_at_mut(small_keep);
+                let _ = small;
+                rest.sort_unstable_by_key(|&d| d.abs_diff(root));
+                out.truncate(cap_buf);
             }
         }
     }
 
     out.retain(|&d| d >= min_d && d <= max_d);
-    if capped && out.len() > max_count {
-        let root = isqrt_u64(n);
-        out.sort_unstable_by_key(|&d| d.abs_diff(root));
-        out.truncate(max_count);
-    }
     out.sort_unstable();
     out.dedup();
+    if out.len() > max_count {
+        out.sort_unstable_by_key(|&d| d.abs_diff(root));
+        out.truncate(max_count);
+        out.sort_unstable();
+    }
 }

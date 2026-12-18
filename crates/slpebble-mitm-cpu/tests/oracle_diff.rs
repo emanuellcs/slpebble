@@ -319,6 +319,163 @@ fn primitive_d_planted_bridge_and_parallel_determinism() {
     assert!(planted.net_savings > 0);
 }
 
+#[test]
+fn max_depth_enforced_and_extra_topologies_verified() {
+    let pool = [3u64, 5, 11, 101, 1_009];
+    let limit = 1_000_000_000_000_000_000u64;
+    let mut scratch = FrontierScratch::with_capacity(65_536);
+    let mut tscratch = TargetScratch::default();
+    build_frontiers(&pool, limit, &mut scratch);
+    scratch.ensure_f2_sorted();
+
+    // Depth-3 target ((101 * 1009 + 11) * 5) must be rejected when max_depth == 2.
+    let d3_target = (101 * 1009 + 11) * 5;
+    let shallow_cfg = MitmConfig {
+        max_depth: 2,
+        enable_factorization: true,
+        ..MitmConfig::fast_repair()
+    };
+    assert!(search_target(&scratch, d3_target, &shallow_cfg, &mut tscratch).is_none());
+
+    // Sorted-F2 nearest-product topology: t = X * p + rem where p and rem are distinct unshared F2s.
+    let f2_p = (1_009 + 3) * 5; // 2 ops
+    let f2_r = (11 + 5) * 3; // 2 ops
+    let np_target = 101 * f2_p + f2_r;
+    let deep = MitmConfig::deep_cpu();
+    let p_np = search_target(&scratch, np_target, &deep, &mut tscratch)
+        .expect("sorted-F2 nearest-product found");
+    verify_synthesized_path(&pool, limit, np_target, &p_np);
+    assert!(p_np.cost() <= 6);
+
+    // Extra topologies in deep_cpu must solve F2 +- F2 (5 ops) and near-cube (<= 7 ops).
+    let f2_a = (101 * 1009) + 11; // F2 (2 ops)
+    let f2_b = (1009 + 3) * 5; // F2 (2 ops)
+    let target_f2_sum = f2_a + f2_b;
+    let p_sum =
+        search_target(&scratch, target_f2_sum, &deep, &mut tscratch).expect("F2 + F2 found");
+    verify_synthesized_path(&pool, limit, target_f2_sum, &p_sum);
+    assert!(p_sum.cost() <= 5);
+
+    // Near-cube: c = 101*101 = 10201 (F1, 1 op), c^3 + 11.
+    let c = 101u64 * 101;
+    let near_cube = c * c * c + 11;
+    let p_cube = search_target(&scratch, near_cube, &deep, &mut tscratch).expect("near-cube found");
+    verify_synthesized_path(&pool, limit, near_cube, &p_cube);
+    assert!(p_cube.cost() <= 7);
+
+    // Balanced b1_buf: lots of small exact divisors (powers of 2) plus a composite t + p target.
+    let div_pool = [
+        2u64, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 128, 10_007, 10_009,
+    ];
+    let mut div_scratch = FrontierScratch::with_capacity(65_536);
+    build_frontiers(&div_pool, limit, &mut div_scratch);
+    let comp_shift = 10_007u64 * 10_009 - 2; // cand = target + 2 = 10_007 * 10_009
+    let cap_cfg = MitmConfig {
+        max_depth: 5,
+        exact_depth4: false,
+        max_b1_factorizations: 10,
+        ..MitmConfig::fast_repair()
+    };
+    let p_shift = search_target(&div_scratch, comp_shift, &cap_cfg, &mut tscratch)
+        .expect("balanced b1_buf reaches t + p");
+    verify_synthesized_path(&div_pool, limit, comp_shift, &p_shift);
+
+    // SplitMixU64Hasher mixes tuples rather than overwriting previous state.
+    {
+        use core::hash::BuildHasher;
+        let bh = slpebble_mitm_cpu::U64BuildHasher::default();
+        assert_ne!(bh.hash_one((11u64, 42u64)), bh.hash_one((22u64, 42u64)));
+    }
+
+    // Convergent topology: target = (p * x + err) / q with x in pool, p,q,err in F0..F2.
+    // Using p = 1009, x = 101, q = 3, err = 5 => (1009*101 + 5) = 101_914 (not div by 3; +2 = 101_916 = 3 * 33_972).
+    let conv_pool = [3u64, 5, 11, 101, 1_009];
+    let mut conv_scratch = FrontierScratch::with_capacity(65_536);
+    build_frontiers(&conv_pool, limit, &mut conv_scratch);
+    conv_scratch.ensure_f2_sorted();
+    // 11 * 1009 = 11099; + 101 = 11200 (not F2: (1009*11)+5 = 11104); try (101*1009 + 3) = 101_912? Div by 3 no:
+    // Let x = 1009, p = 101*3 = 303 (F1), q = 5 (F0), err = 3 (F0): p*x + err = 303*1009 + 3 = 305_730 -> /5 = 61_146.
+    // Wait: 61_146 / 1009 = 60.60059 -> convergent 303/5 has err = |5*61146 - 303*1009| = 3!
+    let conv_target = (303u64 * 1_009 + 3) / 5;
+    let p_conv = search_target(&conv_scratch, conv_target, &deep, &mut tscratch)
+        .expect("convergent topology path found");
+    verify_synthesized_path(&conv_pool, limit, conv_target, &p_conv);
+    assert!(p_conv.cost() <= 6);
+
+    // Sieved t +- c topology with completely 31-smooth cand (cofac == 1) after subtracting 1.
+    // shifted = 2^6 * 3^3 * 5^2 * 7 * 11 * 13 * 17 * 19 = 1_470_268_800 * 11 * 13? Keep in F2*F2:
+    // Let d1 = 2*3*5*7*11 = 2310, d2 = 13*17*19*23 = 96577 -> build small smooth pool where d1, d2 in F2:
+    // Easier: shifted = 2*3*5*7*11*13*17*19*23 = 223_092_870 -> target = shifted + 1 (if factors in F2).
+    // Even cleaner: shifted = (11 * 13) * (17 * 19 * 2) = 143 * 646 = 92_378? Actually cofac <= cand/10 holds for
+    // 2^8 * 3^3 * 5 * 7 * ... Let's make 11*13*... wait: pool = [2, 3, 5, 7, 11, 29],
+    // d1 = 2^3 * 3 * 5 = 120 (not 2 ops), F2 has (2*5)*(29) = 290 and (3*7)*11 = 231 -> 290*231 = 66_990 (cofac=77<=6699).
+    // Or completely 31-smooth: d1 = (2*7)*3 = 42, d2 = (5*11)*29? Wait 5*11=55, 55*7=385 -> 42*385 = 16_170, + 1!
+    // Wait: test cofac==1 specifically with cand = 2*3*5*7*11*13... wait F2 can hold d1 = (2*101)=202? Then cofac!=1.
+    // What if d1 = 16*3 = 48? Pool = [2, 3, 5, 7, 16, 17], F2 has d1=(16+2)*3=54 (31-smooth!) and d2=(5*7)*17=595, product = 32_130, +1 = 32_131!
+    let sm_pool = [1u64, 2, 3, 5, 7, 16, 17];
+    let mut sm_scratch = FrontierScratch::with_capacity(65_536);
+    build_frontiers(&sm_pool, limit, &mut sm_scratch);
+    sm_scratch.ensure_f2_sorted();
+    let sm_shifted = 54u64 * 595; // 2*3^3*5*7*17 -> completely 31-smooth (cofac == 1)!
+    let p_smooth = search_target(&sm_scratch, sm_shifted + 1, &deep, &mut tscratch)
+        .expect("sieved 31-smooth t - 1 found");
+    verify_synthesized_path(&sm_pool, limit, sm_shifted + 1, &p_smooth);
+
+    // Primitive D bridge harvesting even when all batch targets are unreached (max_depth = 1).
+    let b_pool = [3u64, 101, 103, 1_009, 2_003];
+    let bridge = 101u64 * 103; // F1 (1 op)
+    let unreached_targets = [
+        bridge * 1_009 + 101 * 1009, // >= 3 steps
+        bridge * 2_003 + 103 * 2003,
+    ];
+    let shallow_bridge_cfg = MitmConfig {
+        max_depth: 1,
+        exact_depth4: false,
+        enable_factorization: false,
+        enable_bridges: true,
+        max_bridges: 8,
+        keep_alt_paths: 1,
+        enable_extra_topologies: false,
+        ..MitmConfig::fast_repair()
+    };
+    let mut b_scratch = FrontierScratch::with_capacity(16_384);
+    let batch_unreached = search_batch(
+        &b_pool,
+        &unreached_targets,
+        limit,
+        &shallow_bridge_cfg,
+        &mut b_scratch,
+    );
+    assert!(batch_unreached.paths.iter().all(Option::is_none));
+    // Verify with unreached targets directly 1-2 ops from an F1 bridge while max_depth == 0:
+    let b_only_pool = [17u64, 101, 103, 1_009, 2_003, 3_001];
+    let f1_b = 101u64 * 103;
+    let b_targets = [f1_b * 1_009 + 17, f1_b * 2_003 + 17, f1_b * 3_001 + 17];
+    let zero_depth_cfg = MitmConfig {
+        max_depth: 0,
+        exact_depth4: false,
+        enable_factorization: false,
+        enable_bridges: true,
+        max_bridges: 8,
+        keep_alt_paths: 1,
+        enable_extra_topologies: false,
+        ..MitmConfig::fast_repair()
+    };
+    let res_unreached = search_batch(
+        &b_only_pool,
+        &b_targets,
+        limit,
+        &zero_depth_cfg,
+        &mut b_scratch,
+    );
+    assert!(res_unreached.paths.iter().all(Option::is_none));
+    assert!(
+        res_unreached.bridges.iter().any(|v| v.value == f1_b),
+        "expected unreached batch to still discover F1 bridge {f1_b}: {:?}",
+        res_unreached.bridges
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 

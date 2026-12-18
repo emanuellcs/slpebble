@@ -106,6 +106,7 @@ pub struct ConstructRunSummary {
     pub certified_tiny: usize,
     pub construct_portfolio_sum: usize,
     pub store_total_ops: usize,
+    pub elites_pruned: usize,
     pub max_peak_regs: u8,
     pub elapsed_sec: f64,
 }
@@ -304,11 +305,19 @@ pub fn benchmark_practice(
     practice_csv: &Path,
     db_path: Option<&Path>,
 ) -> Result<PracticeBenchSummary> {
+    benchmark_practice_with(practice_csv, db_path, &ConstructConfig::default())
+}
+
+/// Evaluates both the deterministic binary baseline and Layer 1 Solvers A-E with explicit config.
+pub fn benchmark_practice_with(
+    practice_csv: &Path,
+    db_path: Option<&Path>,
+    cfg: &ConstructConfig,
+) -> Result<PracticeBenchSummary> {
     let start = Instant::now();
     let practice = load_practice_puzzles_csv(practice_csv)
         .with_context(|| format!("load practice {}", practice_csv.display()))?;
 
-    let cfg = ConstructConfig::default();
     let scanner = CpuAffineScanner::default();
     let done_cnt = AtomicUsize::new(0);
     let total_cnt = practice.len();
@@ -317,7 +326,7 @@ pub fn benchmark_practice(
         .map_init(ConstructWorkspace::default, |ws, pp| {
             let base = build_baseline_candidate(&pp.puzzle)
                 .expect("deterministic binary baseline always constructs valid program");
-            let out = construct_portfolio_with(&pp.puzzle, Some(&scanner), &cfg, ws);
+            let out = construct_portfolio_with(&pp.puzzle, Some(&scanner), cfg, ws);
             let done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
             if done.is_multiple_of(50) || done == total_cnt {
                 eprintln!("[bench-practice] progress {done}/{total_cnt}");
@@ -398,18 +407,27 @@ pub fn construct_scored_into_store(
     puzzles_csv: &Path,
     db_path: &Path,
 ) -> Result<ConstructRunSummary> {
+    construct_scored_into_store_with(puzzles_csv, db_path, &ConstructConfig::default())
+}
+
+/// Runs Layer 1 constructors with explicit config across all scored puzzles, promoting improvements
+/// and pruning stale bloated elites when newly promoted solutions shrink the incumbent frontier.
+pub fn construct_scored_into_store_with(
+    puzzles_csv: &Path,
+    db_path: &Path,
+    cfg: &ConstructConfig,
+) -> Result<ConstructRunSummary> {
     let start = Instant::now();
     let puzzles = load_puzzles_csv(puzzles_csv)
         .with_context(|| format!("load puzzles {}", puzzles_csv.display()))?;
 
-    let cfg = ConstructConfig::default();
     let scanner = CpuAffineScanner::default();
     let done_cnt = AtomicUsize::new(0);
     let total_cnt = puzzles.len();
     let outputs: Vec<ConstructOutput> = puzzles
         .par_iter()
         .map_init(ConstructWorkspace::default, |ws, puzzle| {
-            let out = construct_portfolio_with(puzzle, Some(&scanner), &cfg, ws);
+            let out = construct_portfolio_with(puzzle, Some(&scanner), cfg, ws);
             let done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
             if done.is_multiple_of(200) || done == total_cnt {
                 eprintln!("[construct] progress {done}/{total_cnt}");
@@ -440,10 +458,16 @@ pub fn construct_scored_into_store(
         if store.promote_bkp(puzzle, best)? {
             newly_promoted += 1;
         }
-        for cand in out.candidates.iter().take(3) {
+        for cand in out.candidates.iter().take(6) {
             let _ = store.insert_elite(&puzzle.id, cand, None);
         }
     }
+
+    let elites_pruned = if newly_promoted > 0 {
+        store.prune_elites(None, 16, 1.5, 16)?
+    } else {
+        0
+    };
 
     let stats = store.stats(Some(false))?;
     Ok(ConstructRunSummary {
@@ -452,6 +476,7 @@ pub fn construct_scored_into_store(
         certified_tiny,
         construct_portfolio_sum,
         store_total_ops: stats.total_ops,
+        elites_pruned,
         max_peak_regs,
         elapsed_sec: start.elapsed().as_secs_f64(),
     })

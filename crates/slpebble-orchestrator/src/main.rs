@@ -4,10 +4,11 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+use slpebble_construct::ConstructConfig;
 use slpebble_cpsat::{BackendChoice, ortools_enabled};
 use slpebble_orchestrator::{
-    CampaignConfig, LnsPartitionConfig, RecombinePartitionConfig, benchmark_practice,
-    calibrate_store, construct_scored_into_store, core_layer, lift_baseline_into_store,
+    CampaignConfig, LnsPartitionConfig, RecombinePartitionConfig, benchmark_practice_with,
+    calibrate_store, construct_scored_into_store_with, core_layer, lift_baseline_into_store,
     lns_store_partition, recombine_store_partition, run_campaign,
 };
 use slpebble_store::Store;
@@ -55,6 +56,12 @@ enum Commands {
         /// SQLite WAL database path.
         #[arg(long)]
         db: PathBuf,
+        /// Deterministic seed propagated to randomized constructor restarts.
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        /// Number of Backward Beam-Dictionary restarts (`1` runs deterministic base configs).
+        #[arg(long, default_value_t = 1)]
+        beam_restarts: usize,
         /// Optional path to export `submission.csv` immediately after construction.
         #[arg(long)]
         export: Option<PathBuf>,
@@ -67,6 +74,12 @@ enum Commands {
         /// Optional SQLite WAL database path to persist practice BKPs and elites.
         #[arg(long)]
         db: Option<PathBuf>,
+        /// Deterministic seed propagated to randomized constructor restarts.
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        /// Number of Backward Beam-Dictionary restarts (`1` runs deterministic base configs).
+        #[arg(long, default_value_t = 1)]
+        beam_restarts: usize,
     },
     /// Run exact Union Hypergraph recombination over stored `elite_archive` sets.
     Recombine {
@@ -292,16 +305,24 @@ fn main() -> Result<()> {
         Commands::Construct {
             puzzles,
             db,
+            seed,
+            beam_restarts,
             export,
         } => {
-            let summary = construct_scored_into_store(&puzzles, &db)?;
+            let ccfg = ConstructConfig {
+                seed,
+                beam_restarts: beam_restarts.max(1),
+                ..ConstructConfig::default()
+            };
+            let summary = construct_scored_into_store_with(&puzzles, &db, &ccfg)?;
             println!(
-                "CONSTRUCT_SUMMARY puzzles={} newly_promoted={} certified_tiny={} portfolio_sum={} store_total_ops={} max_peak={} elapsed_sec={:.2}",
+                "CONSTRUCT_SUMMARY puzzles={} newly_promoted={} certified_tiny={} portfolio_sum={} store_total_ops={} elites_pruned={} max_peak={} elapsed_sec={:.2}",
                 summary.puzzles,
                 summary.newly_promoted,
                 summary.certified_tiny,
                 summary.construct_portfolio_sum,
                 summary.store_total_ops,
+                summary.elites_pruned,
                 summary.max_peak_regs,
                 summary.elapsed_sec
             );
@@ -317,8 +338,18 @@ fn main() -> Result<()> {
                 );
             }
         }
-        Commands::BenchPractice { practice, db } => {
-            let summary = benchmark_practice(&practice, db.as_deref())?;
+        Commands::BenchPractice {
+            practice,
+            db,
+            seed,
+            beam_restarts,
+        } => {
+            let ccfg = ConstructConfig {
+                seed,
+                beam_restarts: beam_restarts.max(1),
+                ..ConstructConfig::default()
+            };
+            let summary = benchmark_practice_with(&practice, db.as_deref(), &ccfg)?;
             println!(
                 "PRACTICE_SCORECARD puzzles={} hard_lb={} baseline_total={} construct_total={} tiny_certified={}/{} elapsed_sec={:.2}",
                 summary.total_puzzles,

@@ -13,7 +13,15 @@ The total competition score is $`\sum_{p=1}^{1000} \lvert \text{program}_p \rver
 | Layer 1 constructive portfolio | 519,483 | 970,896 | 65.14% | 2 | 288 | 2,060 | 28,566 | Rust + Python pass |
 | Exact Steiner-DAG recombination | 497,542 | 992,837 | 66.62% | 2 | 288 | 2,049 | 28,302 | Rust + Python pass |
 | Memetic LNS and OR-Tools recombination | 469,779 | 1,020,600 | 68.48% | 2 | 274 | 2,014 | 27,842 | Rust + Python pass |
-| Layer 4 adaptive bandit (600 s run) | **459,923** | **1,030,456** | **69.14%** | **2** | **274** | **1,985** | **27,544** | Rust + Python pass |
+| Layer 4 adaptive bandit (600 s run) | 459,923 | 1,030,456 | 69.14% | 2 | 274 | 1,985 | 27,544 | Rust + Python pass |
+| Layer 0/1/2 bugfixes (`core`, `pebble`, `num`, MITM, constructive) | 379,073 | 1,111,306 | 74.57% | 2 | 219 | 1,985 | 27,544 | Rust + Python pass |
+| Backward Beam-Dictionary constructor (`slpebble construct`) | **156,804** | **1,333,575** | **89.48%** | **2** | **157** | **343** | **4,873** | Rust + Python pass |
+
+Scored `slpebble construct` execution details after adding `beam_dict.rs`:
+
+- Executed in `1,148.86 s` across all `1,000` scored puzzles (`911` newly promoted BKPs, `16` certified `tiny`, `7,580` bloated elites pruned, `max_peak = 48`).
+- Achieved `6.432 bits/op` (`5.830 ops/target`) over `1,008,539` target bits (`26,898` required targets), with operation counts `+ = 53,594`, `- = 46,748`, `* = 52,563`, `/ = 3,899` (`63.99%` additive/subtractive).
+- Full-$V$ backward beam configurations won `774 / 1,000` puzzles (`116,625` ops, `6.618 bits/op`, mean peak `39.0` regs), stepped register-windowed configurations (`active_v_window`) won `162 / 1,000` puzzles (`38,560` ops, `5.915 bits/op`, mean peak `40.7` regs), and prior/tiny/structured seeds retained `64 / 1,000` puzzles (`1,619` ops, `5.358 bits/op`).
 
 ## 2. Family-Stratified Practice Evaluation (`practice_puzzles.csv`, 200 Puzzles)
 
@@ -36,7 +44,21 @@ Observations across practice ablations:
 
 - Solver A certified exact global optimality on `16 / 16` `tiny` instances (`max_peak = 3`).
 - Over the `118,903`-instruction constructive archive, OR-Tools Steiner recombination achieved `125 / 184` (`67.93%`) non-tiny wins in `62.60 s`.
-- Starting from a recombined practice archive at `110,199` instructions under `--seed 2026`, LNS + OR-Tools (`Arm B`: `103,118`) saved `7,081` instructions overall and `1,173` beyond LNS alone (`Arm A`: `104,291`), improving monotonically in every non-tiny `(family, tier)` cell. The retained persistent practice partition stands at `103,535` instructions (`5,479` Tier A calibrated `hard_lb`, `max_peak = 48`).
+- Starting from a recombined practice archive at `110,199` instructions under `--seed 2026`, LNS + OR-Tools (`Arm B`: `103,118`) saved `7,081` instructions overall and `1,173` beyond LNS alone (`Arm A`: `104,291`), improving monotonically in every non-tiny `(family, tier)` cell. The retained persistent practice partition in `submissions/slpebble.db` remains at `103,535` instructions (`5,479` Tier A calibrated `hard_lb`, `max_peak = 48`).
+- After the Layer 0/1/2 bugfix pass, isolated `bench-practice` constructive output improved from `118,903` to `115,552` (isolated temp practice DB `87,778`). Adding the Backward Beam-Dictionary constructor reduced isolated `bench-practice` constructive output further to `32,109` (`-87.31%` vs binary baseline `253,063`, `-73.00%` vs `118,903`; `6.386 bits/op` across `205,055` target bits in `193.11 s`), reaching `32,090` in an isolated temporary practice database:
+
+| Family | Tier | Count | Construct LB | Binary Baseline | Initial Layer 1 | Beam-Dict Construct | Isolated Practice DB | Max Peak (DB) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `independent` | `hard` | 42 | 1,274 | 86,465 | 49,214 | 11,011 | 11,011 | 48 |
+| `independent` | `medium` | 3 | 33 | 1,276 | 306 | 194 | 194 | 33 |
+| `mixed` | `hard` | 44 | 1,315 | 74,359 | 42,757 | 9,024 | 9,024 | 48 |
+| `mixed` | `medium` | 4 | 41 | 882 | 215 | 166 | 164 | 15 |
+| `multiplicative` | `hard` | 38 | 1,138 | 30,063 | 7,097 | 4,438 | 4,438 | 44 |
+| `multiplicative` | `medium` | 2 | 23 | 310 | 70 | 63 | 58 | 10 |
+| `shared` | `hard` | 46 | 1,378 | 58,712 | 19,005 | 7,007 | 7,007 | 48 |
+| `shared` | `medium` | 5 | 50 | 926 | 189 | 156 | 144 | 13 |
+| `tiny` | `easy` | 16 | 36 | 70 | 50 | 50 | 50 | 3 |
+| **Total** | **All** | **200** | **5,288** | **253,063** | **118,903** | **32,109** | **32,090** | **48** |
 
 ## 3. Micro-Benchmarks (`criterion`)
 
@@ -119,19 +141,19 @@ Sum across `arm_credit_sum`: `3440.0 + 2994.0 + 1905.09977827051 + 728.0 + 547.4
 
 ## 6. Final Archive Status and Zero-Trust Dual Verification
 
-- **SQLite Archive (`submissions/slpebble.db`):**
+- **SQLite Archive (`submissions/slpebble.db`):** (`slpebble construct` updates only the `SCORED` partition while leaving `PRACTICE` at `103,535`; isolated practice benchmark totals appear in Section 2.)
   - `PRAGMA integrity_check`: `ok`
-  - Stored rows: `bandit_stats = 366`, `elite_archive = 10,568`, `hypergraph_bridges = 216,391`
-  - `SCORED count=1000 solved=1000 total_ops=459923 hard_lb=27892 max_ops=1985 max_bytes=27544 max_peak=48`
+  - Stored rows: `bandit_stats = 366`, `elite_archive = 8,681`, `hypergraph_bridges = 216,391`
+  - `SCORED count=1000 solved=1000 total_ops=156804 hard_lb=27892 max_ops=343 max_bytes=4873 max_peak=48`
   - `PRACTICE count=200 solved=200 total_ops=103535 hard_lb=5479 max_ops=1914 max_bytes=26359 max_peak=48`
 - **Standalone Rust Verifier (`./target/release/slpebble-verify`):**
 
 ```text
-VERIFIED rows=1000 total_score=459923 min=2 med=274 max=1985 max_cell_bytes=27544
+VERIFIED rows=1000 total_score=156804 min=2 med=157 max=343 max_cell_bytes=4873
 ```
 
 - **Independent Pure-Python Arbitrary-Precision Verifier (`.venv/bin/python scripts/verify_submission.py`):**
 
 ```text
-PYTHON_VERIFIED rows=1000 total_score=459923 min=2 med=274 max=1985 max_cell_bytes=27544
+PYTHON_VERIFIED rows=1000 total_score=156804 min=2 med=157 max=343 max_cell_bytes=4873
 ```

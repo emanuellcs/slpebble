@@ -5,7 +5,7 @@
 Key components of the solver architecture include:
 
 - **Decoupled SSA Value-DAG and Pebbling:** Fixed-point dead-code elimination, Zobrist hashing, pebbling-guarded common subexpression elimination, read-before-write black pebbling with zero-spike dominance reduction, linear-time interval graph coloring, and bottleneck rematerialization.
-- **Algebraic Fingerprinting and Constructive Portfolio:** A five-signal Target Affinity Graph routing sub-clusters across exact IDA* and CP-SAT optimal certification, coprime-basis Vector Addition-Subtraction Chains (VASC), latent-hub Minimum Spanning Arborescences, multi-scale dictionary synthesis, and heterogeneous co-synthesis.
+- **Algebraic Fingerprinting and Constructive Portfolio:** A five-signal Target Affinity Graph routing sub-clusters across exact IDA* and CP-SAT optimal certification, coprime-basis Vector Addition-Subtraction Chains (VASC), latent-hub Minimum Spanning Arborescences, multi-scale dictionary synthesis, heterogeneous co-synthesis, and a Backward Beam-Dictionary constructor (`beam_dict.rs`) searching dynamic 0/1-op dictionaries $D = V \cup E_1(V)$ via quotient-remainder splits, nearest-product sweeps, and Pollard-Rho divisor tails under 48-register window descent.
 - **Factorization-Augmented CPU and CUDA Meet-in-the-Middle:** Depth 1 to 4 bidirectional MITM, 7-base deterministic Miller-Rabin and batched Brent Pollard-Rho factorization up to $10^{18}$, shared intermediate bridge harvesting, and a branchless 60-bit Granlund-Montgomery affine scanner with L2-resident blocked Bloom filtering (`--features cuda`).
 - **Memetic LNS and Exact Steiner-DAG Recombination:** Five large neighborhood search operators executed over non-descendant context, value-guarded `egg` equality saturation, a diversity-preserving Elite Archive, and an exact Union Hypergraph Steiner-DAG solver with Tarjan SCC decomposition, lazy external-support cycle cuts, RINS, and lazy pebbling no-good cuts.
 - **Non-Stationary Adaptive Orchestration:** Tier A certified hard lower bounds, within-family 10th-percentile quantile calibration, a three-queue discounted Gamma-Poisson Thompson sampling dispatcher with novelty reheating and delayed provenance credit splitting, WAL-mode SQLite persistence, and zero-trust dual verification.
@@ -14,10 +14,10 @@ Key components of the solver architecture include:
 
 | Benchmark | Reference Baseline | SLPebble Score | Net Saved | Reduction | Notes |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| Competition set (`1,000` scored puzzles) | `1,490,379` | `459,923` | `1,030,456` | `69.14%` | Min `2`, med `274`, max `1,985`, max cell `27,544` B, peak `48` regs |
-| Practice ablation (`200` labeled puzzles) | `253,063` | `103,118` | `149,945` | `59.25%` | `16 / 16` `tiny` instances certified globally optimal |
+| Competition set (`1,000` scored puzzles) | `1,490,379` | `156,804` | `1,333,575` | `89.48%` | Min `2`, med `157`, max `343`, max cell `4,873` B, peak `48` regs |
+| Practice ablation (`200` labeled puzzles) | `253,063` | `32,109` | `220,954` | `87.31%` | Isolated Layer 1 construct (`32,090` in temp DB); `16 / 16` `tiny` optimal |
 
-Across the 1,000 competition puzzles, certified Tier A hard lower bounds sum to `27,892`, and the within-family 10th-percentile calibrated achievable floor is `321,962.1`. Full stage-by-stage ablations, micro-benchmarks, calibration diagnostics, and campaign telemetry appear in [docs/results.md](docs/results.md).
+Across the 1,000 competition puzzles, certified Tier A hard lower bounds sum to `27,892` (within-family 10th-percentile calibration at the `103,535`-op practice archive stood at `321,962.1`). Full stage-by-stage ablations, micro-benchmarks, calibration diagnostics, and campaign telemetry appear in [docs/results.md](docs/results.md).
 
 ## Problem Formulation
 
@@ -43,7 +43,7 @@ flowchart TD
     mitm_cpu["slpebble-mitm-cpu<br/>Layer 2: F1/F2 frontiers, MITM Primitives A/B/D"]
     mitm_gpu["slpebble-mitm-gpu<br/>Layer 2: Reciprocal60, Bloom, feature-gated CUDA"]
     cpsat["slpebble-cpsat<br/>Layer 3: Union hypergraph, feature-gated OR-Tools"]
-    construct["slpebble-construct<br/>Layer 1: Fingerprinter, Solvers A through E"]
+    construct["slpebble-construct<br/>Layer 1: Fingerprinter, Beam-Dict, Solvers A through E"]
     lns["slpebble-lns<br/>Layer 3: 5 LNS ops, egg e-graph, SA, Elite Archive"]
     store["slpebble-store<br/>Layer 0/4: SQLite WAL, rkyv and zstd, CSV export"]
     orch["slpebble-orchestrator<br/>Layer 4: slpebble CLI, Thompson bandit, bounds"]
@@ -119,8 +119,8 @@ See [docker/README.md](docker/README.md) for container build, test, and executio
 All subcommands operate idempotently against a WAL-mode SQLite archive (such as `submissions/slpebble.db`), enforcing replay verification and monotonic Best-Known-Program (`bkp`) promotion:
 
 - `lift-baseline --puzzles <puzzles.csv> [--practice <practice_puzzles.csv>] --sample <sample_submission.csv> --db <db> [--export <submission.csv>]`: Lifts seed submissions into canonical Value-DAGs, runs Tier 1A pebbling, and initializes SQLite storage.
-- `bench-practice --practice <practice_puzzles.csv> [--db <db>]`: Evaluates deterministic binary decomposition baselines and Layer 1 Solvers A through E across all 200 labeled practice puzzles.
-- `construct --puzzles <puzzles.csv> --db <db> [--export <submission.csv>]`: Executes Layer 1 constructors across scored puzzles and seeds diverse elites.
+- `bench-practice --practice <practice_puzzles.csv> [--db <db>] [--seed <u64>] [--beam-restarts <usize>]`: Evaluates deterministic binary decomposition baselines, Backward Beam-Dictionary construction, and Layer 1 Solvers A through E across all 200 labeled practice puzzles.
+- `construct --puzzles <puzzles.csv> --db <db> [--seed <u64>] [--beam-restarts <usize>] [--export <submission.csv>]`: Executes Layer 1 constructors (including Backward Beam-Dictionary search) across scored puzzles, retains top-6 elites per puzzle, and prunes stale bloated elites whenever promotions improve the frontier.
 - `lns --db <db> [--practice] [--time-limit 0.6] [--recombine-time 0.4] [--backend <microlp|pumpkin|subprocess|ortools>] [--workers 8] [--seed 2026] [--export <submission.csv>]`: Runs three-wave memetic LNS bursts (`JointConeCut`, `HubPerturb`, `WindowOrderBeam`, value-guarded `egg` rewrites, `PruneAndSqueeze`) and archive harvesting.
 - `recombine --db <db> [--practice] [--backend <...>] [--time-limit 1.5] [--workers 4] [--solver-workers 2] [--max-elites 6] [--export <submission.csv>]`: Solves exact Union Hypergraph Steiner-DAG recombination over stored elites and mined bridges.
 - `calibrate --db <db> [--model-out <calibration.json>] [--workers 8]`: Computes Tier A certified hard lower bounds and fits Tier B within-family 10th-percentile quantile floors (`tau = 0.10`) over practice BKPs without cross-family pooling.

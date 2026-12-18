@@ -2,12 +2,15 @@
 
 use proptest::prelude::*;
 use slpebble_construct::{
-    ConstructConfig, PuzzleClass, analyze_puzzle, build_baseline_candidate, construct_portfolio,
+    ConstructConfig, DagBuilder, DirectedMsaEdge, PuzzleClass, analyze_puzzle,
+    build_baseline_candidate, chu_liu_edmonds_msa, compact_entropy_pool, construct_portfolio,
     solve_independent_portfolio, solve_multiplicative_portfolio, solve_radix_portfolio_with,
     solve_shared_portfolio, solve_tiny_ida,
 };
-use slpebble_core::{Puzzle, verify_program};
-use slpebble_mitm_cpu::{FrontierScratch, TargetScratch};
+use slpebble_core::{Op, Puzzle, verify_program};
+use slpebble_mitm_cpu::{FrontierScratch, PathStep, SynthesizedPath, TargetScratch};
+use slpebble_mitm_gpu::CpuAffineScanner;
+use smallvec::SmallVec;
 
 #[test]
 fn example_0001_certified_optimal_4_ops() {
@@ -195,9 +198,218 @@ proptest! {
         let out = construct_portfolio(&puzzle, None, &ConstructConfig {
             tiny_max_nodes: 50_000,
             enable_cross_family_portfolio: true,
+            seed: 0,
         });
         prop_assert!(!out.candidates.is_empty());
         let best = &out.candidates[0];
         prop_assert!(verify_program(&puzzle, &best.program).is_ok());
     }
+}
+
+#[test]
+fn compact_entropy_pool_retains_large_60bit_values_and_atomic_apply_path() {
+    let mut pool = Vec::with_capacity(50);
+    for i in 1u64..=38 {
+        pool.push(1u64 << (i.min(36) - 1) ^ (i * 3));
+    }
+    let high_a = 1u64 << 45;
+    let high_b = 1u64 << 55;
+    pool.push(high_a);
+    pool.push(high_b);
+    let compact = compact_entropy_pool(&pool, 1_000_000_000_000_000_000, 32);
+    assert!(compact.len() <= 32);
+    assert!(
+        compact.contains(&high_a) || compact.contains(&high_b),
+        "expected >2^36 anchors to be retained in {compact:?}"
+    );
+
+    let puzzle = Puzzle {
+        id: "atomic_path".to_owned(),
+        starting_values: vec![3, 5],
+        targets: vec![8, 40],
+        value_limit: 100,
+        registers: 48,
+    };
+    let mut builder = DagBuilder::new(&puzzle);
+    let before_ops = builder.op_count();
+    let bad_path = SynthesizedPath {
+        target: 40,
+        steps: SmallVec::from_slice(&[
+            PathStep {
+                op: Op::Add,
+                left: 3,
+                right: 5,
+                out: 8,
+            },
+            PathStep {
+                op: Op::Mul,
+                left: 8,
+                right: 99,
+                out: 40,
+            },
+        ]),
+    };
+    assert!(!builder.apply_path(&bad_path));
+    assert_eq!(builder.op_count(), before_ops);
+    assert!(!builder.contains(8));
+}
+
+#[test]
+fn chu_liu_edmonds_solves_directed_cycle_optimally() {
+    // Classic 4-node graph with root 0 and a 1->2->3->1 zero/low-cost cycle.
+    // Naive min-in picks 1<-3(1), 2<-1(1), 3<-2(1) forming a cycle; optimal breaks at cheapest entry from 0.
+    let edges = vec![
+        DirectedMsaEdge {
+            from: 0,
+            to: 1,
+            weight: 10,
+            id: 0,
+        },
+        DirectedMsaEdge {
+            from: 0,
+            to: 2,
+            weight: 20,
+            id: 1,
+        },
+        DirectedMsaEdge {
+            from: 0,
+            to: 3,
+            weight: 30,
+            id: 2,
+        },
+        DirectedMsaEdge {
+            from: 1,
+            to: 2,
+            weight: 2,
+            id: 3,
+        },
+        DirectedMsaEdge {
+            from: 2,
+            to: 3,
+            weight: 3,
+            id: 4,
+        },
+        DirectedMsaEdge {
+            from: 3,
+            to: 1,
+            weight: 4,
+            id: 5,
+        },
+    ];
+    let parents = chu_liu_edmonds_msa(4, 0, &edges);
+    assert_eq!(parents, vec![None, Some(0), Some(1), Some(2)]);
+}
+
+#[test]
+fn affine_scanner_commit_and_fingerprint_no_collapse() {
+    // Scanner should directly resolve targets without falling back to Horner bloat.
+    let pool_p = Puzzle {
+        id: "affine_commit".to_owned(),
+        starting_values: vec![1, 101, 1_009],
+        targets: vec![(101u64 * 1_009) * 1_009 + 1, (101u64 * 1_009) * 1_009 + 101],
+        value_limit: 1_000_000_000_000,
+        registers: 48,
+    };
+    let scanner = CpuAffineScanner::default();
+    let prof = analyze_puzzle(&pool_p);
+    let cands = solve_independent_portfolio(&pool_p, &prof, Some(&scanner));
+    assert!(!cands.is_empty());
+    verify_program(&pool_p, &cands[0].program).expect("valid scanner commit program");
+
+    // Large random 60-bit numbers sharing gcd=18 must NOT collapse into Multiplicative.
+    let p_no_collapse = Puzzle {
+        id: "no_gcd_collapse".to_owned(),
+        starting_values: vec![3, 7, 11],
+        targets: vec![
+            18 * 10_000_000_000_003,
+            18 * 27_182_818_284_593,
+            18 * 31_415_926_535_907,
+            18 * 49_999_999_999_981,
+        ],
+        value_limit: 10_000_000_000_000_000,
+        registers: 48,
+    };
+    let p_prof = analyze_puzzle(&p_no_collapse);
+    assert_ne!(p_prof.puzzle_class, PuzzleClass::Multiplicative);
+
+    // Pre-existing S_0 composite reuse in Solver B (30 = 2 * 3 * 5 already in starting_values).
+    let mult_s0 = Puzzle {
+        id: "mult_s0_reuse".to_owned(),
+        starting_values: vec![2, 3, 5, 30, 900],
+        targets: vec![900 * 30, 900 * 900, 900 * 5],
+        value_limit: 1_000_000_000,
+        registers: 48,
+    };
+    let m_prof = analyze_puzzle(&mult_s0);
+    let m_cands = solve_multiplicative_portfolio(&mult_s0, &m_prof);
+    let m_best = m_cands.iter().min_by_key(|c| c.program.len()).unwrap();
+    verify_program(&mult_s0, &m_best.program).expect("legal S0 composite reuse");
+    assert!(
+        m_best.program.len() <= 3,
+        "expected <= 3 ops via existing 30/900, got {}",
+        m_best.program.len()
+    );
+
+    // Exact division shortcut in Solver B VASC (900 / 3 = 300).
+    let mult_div = Puzzle {
+        id: "mult_div_shortcut".to_owned(),
+        starting_values: vec![3, 900],
+        targets: vec![300, 900 * 3],
+        value_limit: 1_000_000,
+        registers: 48,
+    };
+    let d_prof = analyze_puzzle(&mult_div);
+    let d_cands = solve_multiplicative_portfolio(&mult_div, &d_prof);
+    let d_best = d_cands.iter().min_by_key(|c| c.program.len()).unwrap();
+    verify_program(&mult_div, &d_best.program).expect("legal Op::Div VASC");
+    assert_eq!(d_best.program.len(), 2);
+
+    // Nested Chu-Liu/Edmonds cycle contraction (2 nested cycles).
+    let nested_edges = vec![
+        DirectedMsaEdge {
+            from: 0,
+            to: 1,
+            weight: 20,
+            id: 0,
+        },
+        DirectedMsaEdge {
+            from: 0,
+            to: 3,
+            weight: 10,
+            id: 1,
+        },
+        DirectedMsaEdge {
+            from: 1,
+            to: 2,
+            weight: 1,
+            id: 2,
+        },
+        DirectedMsaEdge {
+            from: 2,
+            to: 1,
+            weight: 1,
+            id: 3,
+        },
+        DirectedMsaEdge {
+            from: 2,
+            to: 3,
+            weight: 2,
+            id: 4,
+        },
+        DirectedMsaEdge {
+            from: 3,
+            to: 4,
+            weight: 1,
+            id: 5,
+        },
+        DirectedMsaEdge {
+            from: 4,
+            to: 2,
+            weight: 2,
+            id: 6,
+        },
+    ];
+    let nested_parents = chu_liu_edmonds_msa(5, 0, &nested_edges);
+    assert_eq!(nested_parents[0], None);
+    assert!(nested_parents[1..].iter().all(Option::is_some));
 }

@@ -3,10 +3,12 @@
 use hashbrown::{HashMap, HashSet};
 use rayon::prelude::*;
 use slpebble_core::{Op, checked_apply};
-use slpebble_num::{enumerate_divisors_into, factor_into, is_prime_u64, isqrt_u64};
+use slpebble_num::{
+    convergents, enumerate_divisors_into, factor_into, icbrt_u64, is_prime_u64, isqrt_u64,
+};
 use smallvec::SmallVec;
 
-use crate::frontier::{b1_single, build_frontiers, collect_b1_into};
+use crate::frontier::{b1_single, build_frontiers};
 use crate::scratch::{FrontierScratch, TargetScratch, U64BuildHasher, ValLoc};
 
 /// Single arithmetic step inside a synthesized straight-line path.
@@ -69,6 +71,7 @@ pub struct BatchSynthesisResult {
 }
 
 /// Search depth, factorization, and bridge harvesting configuration.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MitmConfig {
     /// Maximum target synthesis depth attempted.
@@ -87,6 +90,9 @@ pub struct MitmConfig {
     pub max_bridges: usize,
     /// Number of alternative paths retained per target for bridge voting.
     pub keep_alt_paths: usize,
+    /// Enable extended depth `5..=7` topologies (nearest-product `F2`, `F2 +- F2`, near-powers,
+    /// continued-fraction convergents, and sieved `t +- c` shifts).
+    pub enable_extra_topologies: bool,
 }
 
 impl MitmConfig {
@@ -94,7 +100,7 @@ impl MitmConfig {
     #[must_use]
     pub const fn fast_repair() -> Self {
         Self {
-            max_depth: 4,
+            max_depth: 6,
             exact_depth4: false,
             enable_factorization: true,
             max_divisors: 2_048,
@@ -102,10 +108,12 @@ impl MitmConfig {
             enable_bridges: false,
             max_bridges: 0,
             keep_alt_paths: 1,
+            enable_extra_topologies: false,
         }
     }
 
-    /// Deep exhaustive CPU configuration enabling exact depth-4 search and Primitive D bridges.
+    /// Deep exhaustive CPU configuration enabling exact depth-4 search, extra depth 5-7
+    /// topologies, and Primitive D bridges.
     #[must_use]
     pub const fn deep_cpu() -> Self {
         Self {
@@ -117,7 +125,40 @@ impl MitmConfig {
             enable_bridges: true,
             max_bridges: 64,
             keep_alt_paths: 4,
+            enable_extra_topologies: true,
         }
+    }
+}
+
+/// Optional remainder filter pushed into [`AffineScanner::scan_affine_filtered`].
+#[derive(Clone, Debug, Default)]
+pub struct AffineFilter<'a> {
+    /// When set, reject nonzero remainders `w_val` exceeding this bit length (`64 - leading_zeros`).
+    pub max_w_bits: Option<u8>,
+    /// When set, allow only `exact_div` hits (`w_val == 0`) or remainders present in this slice.
+    pub w_allowed: Option<&'a [u64]>,
+}
+
+impl AffineFilter<'_> {
+    /// Returns `true` when `(w_val, exact_div)` satisfies both bit-width and membership filters.
+    #[inline]
+    #[must_use]
+    pub fn allows(&self, w_val: u64, exact_div: bool) -> bool {
+        if exact_div || w_val == 0 {
+            return true;
+        }
+        if let Some(max_bits) = self.max_w_bits {
+            let bits = 64 - w_val.leading_zeros();
+            if bits > u32::from(max_bits) {
+                return false;
+            }
+        }
+        if let Some(allowed) = self.w_allowed
+            && !allowed.contains(&w_val)
+        {
+            return false;
+        }
+        true
     }
 }
 
@@ -149,20 +190,41 @@ pub trait AffineScanner: Send + Sync {
         value_limit: u64,
         max_hits: usize,
     ) -> Vec<AffineHit>;
+
+    /// Scans affine hits matching `filter`, truncating only after filtering.
+    fn scan_affine_filtered(
+        &self,
+        u_candidates: &[u64],
+        f2_values: &[u64],
+        targets: &[u64],
+        value_limit: u64,
+        max_hits: usize,
+        filter: &AffineFilter<'_>,
+    ) -> Vec<AffineHit> {
+        let fetch_cap = max_hits.saturating_mul(32).clamp(1_024, 65_536);
+        let mut hits = self.scan_affine(u_candidates, f2_values, targets, value_limit, fetch_cap);
+        hits.retain(|hit| filter.allows(hit.w_val, hit.exact_div));
+        hits.truncate(max_hits);
+        hits
+    }
 }
+
+type B1Cand = (u64, PathStep, Option<u64>);
 
 struct PathCollector {
     keep_cap: usize,
+    max_depth: usize,
     max_alts_enabled: bool,
     alts: Vec<SynthesizedPath>,
     best_cost: usize,
 }
 
 impl PathCollector {
-    fn new(keep_cap: usize) -> Self {
+    fn new(keep_cap: usize, max_depth: u8) -> Self {
         let cap = keep_cap.max(1);
         Self {
             keep_cap: cap,
+            max_depth: usize::from(max_depth),
             max_alts_enabled: cap > 1,
             alts: Vec::with_capacity(cap),
             best_cost: usize::MAX,
@@ -186,6 +248,9 @@ impl PathCollector {
             return;
         };
         let cost = path.cost();
+        if cost > self.max_depth {
+            return;
+        }
         if cost < self.best_cost {
             self.best_cost = cost;
         }
@@ -628,7 +693,7 @@ fn search_depth4_exact(
     collector: &mut PathCollector,
 ) {
     let limit = scratch.value_limit;
-    let mut sub_collector = PathCollector::new(1);
+    let mut sub_collector = PathCollector::new(1, 3);
 
     // Case 1: t = v3 op p with p in P and v3 synthesized in <= 3 ops.
     for &p_val in &scratch.sorted_pool {
@@ -875,6 +940,21 @@ fn search_depth4_exact(
                         &[v2_val],
                         &[step_v3, final_step],
                     );
+                } else if let Some(ValLoc::F2(f2_idx3)) = scratch.lookup(v3_val) {
+                    // Recover asymmetric F2 diamond collisions using v3's canonical F1 parent.
+                    let v1_alt_idx = scratch.f2[f2_idx3 as usize].parent_f1_idx as usize;
+                    let v1_alt = scratch.f1[v1_alt_idx].val;
+                    let v2_step = one_step_from(scratch, v1_alt, v2_val)
+                        .or_else(|| one_step_from(scratch, v3_val, v2_val))
+                        .or_else(|| one_step_pair(v1_alt, v3_val, v2_val, limit));
+                    if let Some(step_v2) = v2_step {
+                        collector.accept_with_prereqs(
+                            scratch,
+                            target,
+                            &[v3_val],
+                            &[step_v2, final_step],
+                        );
+                    }
                 }
             }
             if !need_alts && collector.best_cost() <= 4 {
@@ -884,16 +964,19 @@ fn search_depth4_exact(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_divisor_pair_paths(
     scratch: &FrontierScratch,
     target: u64,
     cand_val: u64,
-    tail_to_target: Option<PathStep>,
+    tail_steps: &[PathStep],
+    tail_prereqs: &[u64],
+    skip_prime_check: bool,
     config: &MitmConfig,
     tscratch: &mut TargetScratch,
     collector: &mut PathCollector,
 ) {
-    if cand_val <= 3 || is_prime_u64(cand_val) {
+    if cand_val <= 3 || (!skip_prime_check && is_prime_u64(cand_val)) {
         return;
     }
     factor_into(
@@ -922,20 +1005,18 @@ fn try_divisor_pair_paths(
         };
 
         if loc_d.is_some() && loc_q.is_some() {
-            if let Some(end_step) = tail_to_target {
-                collector.accept_with_prereqs(
-                    scratch,
-                    target,
-                    &[div_d, quot_q],
-                    &[mul_step, end_step],
-                );
-            } else {
-                collector.accept_with_prereqs(scratch, target, &[div_d, quot_q], &[mul_step]);
-            }
+            let mut steps: SmallVec<[PathStep; 4]> = SmallVec::new();
+            steps.push(mul_step);
+            steps.extend_from_slice(tail_steps);
+            let mut prereqs: SmallVec<[u64; 4]> = SmallVec::new();
+            prereqs.push(div_d);
+            prereqs.push(quot_q);
+            prereqs.extend_from_slice(tail_prereqs);
+            collector.accept_with_prereqs(scratch, target, &prereqs, &steps);
             continue;
         }
 
-        if tail_to_target.is_none() && config.max_depth >= 6 {
+        if tail_steps.is_empty() && config.exact_depth4 && config.max_depth >= 6 {
             let (known_opt, missing) = match (loc_d, loc_q) {
                 (Some(_), None) => (Some(div_d), quot_q),
                 (None, Some(_)) => (Some(quot_q), div_d),
@@ -968,38 +1049,616 @@ fn search_primitive_b(
     tscratch: &mut TargetScratch,
     collector: &mut PathCollector,
 ) {
-    try_divisor_pair_paths(scratch, target, target, None, config, tscratch, collector);
-
-    collect_b1_into(
+    try_divisor_pair_paths(
+        scratch,
         target,
-        &scratch.sorted_pool,
-        scratch.value_limit,
-        &mut tscratch.b1_buf,
+        target,
+        &[],
+        &[],
+        false,
+        config,
+        tscratch,
+        collector,
     );
-    let b1_list: Vec<u64> = tscratch
-        .b1_buf
-        .iter()
-        .copied()
-        .filter(|&cand| cand > 3 && !is_prime_u64(cand))
-        .take(config.max_b1_factorizations)
-        .collect();
 
-    for cand_val in b1_list {
-        for &p_val in &scratch.sorted_pool {
-            for (u_val, op, u_is_left) in b1_single(target, p_val, scratch.value_limit) {
-                if u_val == cand_val {
-                    let tail = step_from_u_and_x(cand_val, p_val, op, u_is_left, target);
-                    try_divisor_pair_paths(
-                        scratch,
-                        target,
-                        cand_val,
-                        Some(tail),
-                        config,
-                        tscratch,
-                        collector,
-                    );
+    if config.max_b1_factorizations == 0 {
+        return;
+    }
+
+    let limit = scratch.value_limit;
+    let add_lim = limit.saturating_sub(target);
+    let mul_lim = limit / target.max(1);
+    let has_one = scratch.lookup(1).is_some();
+
+    // 5 balanced buckets: 0=t/p, 1=add-diff(|t-p|), 2=t+-1, 3=t+p, 4=t*p or p/t.
+    let mut buckets: [SmallVec<[B1Cand; 16]>; 5] = Default::default();
+    if has_one {
+        if target > 4 {
+            let cand = target - 1;
+            buckets[2].push((
+                cand,
+                PathStep {
+                    op: Op::Add,
+                    left: cand,
+                    right: 1,
+                    out: target,
+                },
+                Some(1),
+            ));
+        }
+        if 1 <= add_lim {
+            let cand = target + 1;
+            buckets[2].push((
+                cand,
+                PathStep {
+                    op: Op::Sub,
+                    left: cand,
+                    right: 1,
+                    out: target,
+                },
+                Some(1),
+            ));
+        }
+    }
+
+    for &p_val in &scratch.sorted_pool {
+        if p_val == 0 || p_val > limit {
+            continue;
+        }
+        if p_val > 1 && target.is_multiple_of(p_val) {
+            let cand = target / p_val;
+            if cand > 3 {
+                buckets[0].push((
+                    cand,
+                    PathStep {
+                        op: Op::Mul,
+                        left: cand,
+                        right: p_val,
+                        out: target,
+                    },
+                    None,
+                ));
+            }
+        }
+        if target > p_val && p_val != 1 {
+            let cand = target - p_val;
+            if cand > 3 {
+                buckets[1].push((
+                    cand,
+                    PathStep {
+                        op: Op::Add,
+                        left: cand,
+                        right: p_val,
+                        out: target,
+                    },
+                    None,
+                ));
+            }
+        } else if p_val > target {
+            let cand = p_val - target;
+            if cand > 3 {
+                buckets[1].push((
+                    cand,
+                    PathStep {
+                        op: Op::Sub,
+                        left: p_val,
+                        right: cand,
+                        out: target,
+                    },
+                    None,
+                ));
+            }
+        }
+        if p_val > 1 && p_val <= add_lim {
+            let cand = target + p_val;
+            buckets[3].push((
+                cand,
+                PathStep {
+                    op: Op::Sub,
+                    left: cand,
+                    right: p_val,
+                    out: target,
+                },
+                None,
+            ));
+        }
+        if p_val > 1 && p_val <= mul_lim {
+            let cand = target * p_val;
+            buckets[4].push((
+                cand,
+                PathStep {
+                    op: Op::Div,
+                    left: cand,
+                    right: p_val,
+                    out: target,
+                },
+                None,
+            ));
+        }
+        if p_val > target && p_val.is_multiple_of(target) {
+            let cand = p_val / target;
+            if cand > 3 {
+                buckets[4].push((
+                    cand,
+                    PathStep {
+                        op: Op::Div,
+                        left: p_val,
+                        right: cand,
+                        out: target,
+                    },
+                    None,
+                ));
+            }
+        }
+    }
+
+    if !config.exact_depth4 {
+        const QUICK_PRIMES: [u64; 6] = [2, 3, 5, 7, 11, 13];
+        for bucket in &mut buckets[1..] {
+            if bucket.len() > 1 {
+                bucket.sort_unstable_by_key(|&(cand, _, _)| {
+                    let mut cofac = cand;
+                    for &sp in &QUICK_PRIMES {
+                        while cofac.is_multiple_of(sp) {
+                            cofac /= sp;
+                        }
+                    }
+                    (cofac == cand && cand > 1_000_000_000_000, cofac)
+                });
+            }
+        }
+    }
+
+    tscratch.b1_buf.clear();
+    let mut seen_cands: Option<HashSet<u64, U64BuildHasher>> = (config.max_b1_factorizations > 32)
+        .then(|| {
+            HashSet::with_capacity_and_hasher(
+                config.max_b1_factorizations * 2,
+                U64BuildHasher::default(),
+            )
+        });
+    let mut selected: SmallVec<[B1Cand; 32]> = SmallVec::new();
+    let mut cursors = [0usize; 5];
+
+    while selected.len() < config.max_b1_factorizations {
+        let mut pushed_any = false;
+        for b_idx in 0..5 {
+            while cursors[b_idx] < buckets[b_idx].len() {
+                let item = buckets[b_idx][cursors[b_idx]];
+                cursors[b_idx] += 1;
+                let fresh = match seen_cands {
+                    Some(ref mut set) => set.insert(item.0),
+                    None => !tscratch.b1_buf.contains(&item.0),
+                };
+                if fresh && item.0 > 3 && !is_prime_u64(item.0) {
+                    tscratch.b1_buf.push(item.0);
+                    selected.push(item);
+                    pushed_any = true;
                     break;
                 }
+            }
+            if selected.len() >= config.max_b1_factorizations {
+                break;
+            }
+        }
+        if !pushed_any {
+            break;
+        }
+    }
+
+    for (cand_val, tail_step, extra_prereq) in selected {
+        let prereqs: SmallVec<[u64; 1]> = extra_prereq.into_iter().collect();
+        try_divisor_pair_paths(
+            scratch,
+            target,
+            cand_val,
+            &[tail_step],
+            &prereqs,
+            true,
+            config,
+            tscratch,
+            collector,
+        );
+    }
+}
+
+fn try_rem_step_from_x_p(
+    scratch: &FrontierScratch,
+    target: u64,
+    rem: u64,
+    is_add: bool,
+    prereq_base: &[u64],
+    mul_step: PathStep,
+    collector: &mut PathCollector,
+) {
+    let limit = scratch.value_limit;
+    let base_val = mul_step.out;
+    let extra_x = mul_step.left;
+    let extra_p = mul_step.right;
+    let op_rem = if is_add { Op::Add } else { Op::Sub };
+    if scratch.lookup(rem).is_some() {
+        let final_step = PathStep {
+            op: op_rem,
+            left: base_val,
+            right: rem,
+            out: target,
+        };
+        let mut prereqs: SmallVec<[u64; 4]> = SmallVec::from_slice(prereq_base);
+        prereqs.push(rem);
+        collector.accept_with_prereqs(scratch, target, &prereqs, &[mul_step, final_step]);
+        return;
+    }
+    if let Some(step_rem) = one_step_from(scratch, extra_x, rem)
+        .or_else(|| one_step_from(scratch, extra_p, rem))
+        .or_else(|| one_step_pair(extra_x, extra_p, rem, limit))
+    {
+        let final_step = PathStep {
+            op: op_rem,
+            left: base_val,
+            right: rem,
+            out: target,
+        };
+        collector.accept_with_prereqs(
+            scratch,
+            target,
+            prereq_base,
+            &[mul_step, step_rem, final_step],
+        );
+    }
+}
+
+fn search_extra_topologies(
+    scratch: &FrontierScratch,
+    target: u64,
+    config: &MitmConfig,
+    tscratch: &mut TargetScratch,
+    collector: &mut PathCollector,
+) {
+    let limit = scratch.value_limit;
+    if target == 0 || target > limit || config.max_depth < 5 {
+        return;
+    }
+    let need_alts = config.keep_alt_paths > 1 || config.enable_bridges;
+
+    // Topology 1: Sorted-F2 nearest-product splitting (t = X * p +- rem, p in F2).
+    if !scratch.f2_sorted.is_empty() {
+        let mut x_cands: SmallVec<[u64; 128]> = SmallVec::new();
+        for &p in &scratch.sorted_pool {
+            if p >= 2 {
+                x_cands.push(p);
+            }
+        }
+        let mut f1_sample: Vec<u64> = Vec::with_capacity(scratch.f1.len());
+        for entry in &scratch.f1 {
+            if entry.val >= 2 {
+                f1_sample.push(entry.val);
+            }
+        }
+        let top_start = if f1_sample.len() > 48 {
+            let cut = f1_sample.len() - 48;
+            f1_sample.select_nth_unstable(cut);
+            cut
+        } else {
+            0
+        };
+        for &v in &f1_sample[top_start..] {
+            if !x_cands.contains(&v) {
+                x_cands.push(v);
+            }
+        }
+        for x in x_cands {
+            let q0 = target / x;
+            let pos = scratch.f2_sorted.partition_point(|&v| v < q0);
+            for offset in [-1isize, 0, 1] {
+                let Some(idx) = pos.checked_add_signed(offset) else {
+                    continue;
+                };
+                let Some(&p) = scratch.f2_sorted.get(idx) else {
+                    continue;
+                };
+                let Some(prod) = checked_apply(Op::Mul, x, p, limit) else {
+                    continue;
+                };
+                let mul_step = PathStep {
+                    op: Op::Mul,
+                    left: x,
+                    right: p,
+                    out: prod,
+                };
+                if prod == target {
+                    collector.accept_with_prereqs(scratch, target, &[x, p], &[mul_step]);
+                } else {
+                    let is_add = target > prod;
+                    let rem = target.abs_diff(prod);
+                    try_rem_step_from_x_p(
+                        scratch,
+                        target,
+                        rem,
+                        is_add,
+                        &[x, p],
+                        mul_step,
+                        collector,
+                    );
+                }
+            }
+        }
+        if !need_alts && collector.best_cost() <= 5 {
+            return;
+        }
+    }
+
+    // Topology 2: O(|F2|) hash lookup for F2 +- F2.
+    let mut f2_seen_hit = false;
+    for entry in &scratch.f2 {
+        let a = entry.val;
+        if a < target {
+            let b = target - a;
+            if scratch.lookup(b).is_some() {
+                let step = PathStep {
+                    op: Op::Add,
+                    left: a,
+                    right: b,
+                    out: target,
+                };
+                collector.accept_with_prereqs(scratch, target, &[a, b], &[step]);
+                f2_seen_hit = true;
+            }
+        } else if a > target {
+            let b = a - target;
+            if scratch.lookup(b).is_some() {
+                let step = PathStep {
+                    op: Op::Sub,
+                    left: a,
+                    right: b,
+                    out: target,
+                };
+                collector.accept_with_prereqs(scratch, target, &[a, b], &[step]);
+                f2_seen_hit = true;
+            }
+        }
+        if target <= limit - a {
+            let b = a + target;
+            if scratch.lookup(b).is_some() {
+                let step = PathStep {
+                    op: Op::Sub,
+                    left: b,
+                    right: a,
+                    out: target,
+                };
+                collector.accept_with_prereqs(scratch, target, &[a, b], &[step]);
+                f2_seen_hit = true;
+            }
+        }
+        if f2_seen_hit && !need_alts && collector.best_cost() <= 5 {
+            return;
+        }
+    }
+
+    // Topology 3: Near-square and near-cube roots +- reachable delta.
+    let r0 = isqrt_u64(target);
+    for delta_r in -2i64..=2 {
+        let Some(r) = r0.checked_add_signed(delta_r) else {
+            continue;
+        };
+        if r >= 2
+            && scratch.lookup(r).is_some()
+            && let Some(sq) = checked_apply(Op::Mul, r, r, limit)
+        {
+            let sq_step = PathStep {
+                op: Op::Mul,
+                left: r,
+                right: r,
+                out: sq,
+            };
+            if sq == target {
+                collector.accept_with_prereqs(scratch, target, &[r], &[sq_step]);
+            } else {
+                let rem = target.abs_diff(sq);
+                let is_add = target > sq;
+                let op_rem = if is_add { Op::Add } else { Op::Sub };
+                if scratch.lookup(rem).is_some() {
+                    let final_step = PathStep {
+                        op: op_rem,
+                        left: sq,
+                        right: rem,
+                        out: target,
+                    };
+                    collector.accept_with_prereqs(
+                        scratch,
+                        target,
+                        &[r, rem],
+                        &[sq_step, final_step],
+                    );
+                } else if let Some(step_rem) = one_step_from(scratch, r, rem) {
+                    let final_step = PathStep {
+                        op: op_rem,
+                        left: sq,
+                        right: rem,
+                        out: target,
+                    };
+                    collector.accept_with_prereqs(
+                        scratch,
+                        target,
+                        &[r],
+                        &[sq_step, step_rem, final_step],
+                    );
+                }
+            }
+        }
+    }
+
+    if config.max_depth >= 6 {
+        let c0 = icbrt_u64(target);
+        for delta_c in -2i64..=2 {
+            let Some(c) = c0.checked_add_signed(delta_c) else {
+                continue;
+            };
+            if c >= 2
+                && scratch.lookup(c).is_some()
+                && let Some(sq) = checked_apply(Op::Mul, c, c, limit)
+                && let Some(cube) = checked_apply(Op::Mul, sq, c, limit)
+            {
+                let sq_step = PathStep {
+                    op: Op::Mul,
+                    left: c,
+                    right: c,
+                    out: sq,
+                };
+                let cube_step = PathStep {
+                    op: Op::Mul,
+                    left: sq,
+                    right: c,
+                    out: cube,
+                };
+                if cube == target {
+                    collector.accept_with_prereqs(scratch, target, &[c], &[sq_step, cube_step]);
+                } else {
+                    let rem = target.abs_diff(cube);
+                    let is_add = target > cube;
+                    let op_rem = if is_add { Op::Add } else { Op::Sub };
+                    if scratch.lookup(rem).is_some() {
+                        let final_step = PathStep {
+                            op: op_rem,
+                            left: cube,
+                            right: rem,
+                            out: target,
+                        };
+                        collector.accept_with_prereqs(
+                            scratch,
+                            target,
+                            &[c, rem],
+                            &[sq_step, cube_step, final_step],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Topology 4: Continued-fraction convergents of target / x.
+    if config.max_depth >= 6 {
+        let max_den = (limit / target).min(1_000_000);
+        if max_den >= 2 {
+            for &x in &scratch.sorted_pool {
+                if x < 2 || x >= target {
+                    continue;
+                }
+                for (p_conv, q_conv) in convergents(target, x, max_den) {
+                    if q_conv < 2
+                        || p_conv < 1
+                        || scratch.lookup(p_conv).is_none()
+                        || scratch.lookup(q_conv).is_none()
+                    {
+                        continue;
+                    }
+                    let Some(px) = checked_apply(Op::Mul, p_conv, x, limit) else {
+                        continue;
+                    };
+                    let Some(qt) = checked_apply(Op::Mul, q_conv, target, limit) else {
+                        continue;
+                    };
+                    let mul_step = PathStep {
+                        op: Op::Mul,
+                        left: p_conv,
+                        right: x,
+                        out: px,
+                    };
+                    let err = px.abs_diff(qt);
+                    if err == 0 {
+                        let div_step = PathStep {
+                            op: Op::Div,
+                            left: px,
+                            right: q_conv,
+                            out: target,
+                        };
+                        collector.accept_with_prereqs(
+                            scratch,
+                            target,
+                            &[p_conv, x, q_conv],
+                            &[mul_step, div_step],
+                        );
+                    } else if scratch.lookup(err).is_some() {
+                        let adjust_op = if qt > px { Op::Add } else { Op::Sub };
+                        if checked_apply(adjust_op, px, err, limit) == Some(qt) {
+                            let adj_step = PathStep {
+                                op: adjust_op,
+                                left: px,
+                                right: err,
+                                out: qt,
+                            };
+                            let div_step = PathStep {
+                                op: Op::Div,
+                                left: qt,
+                                right: q_conv,
+                                out: target,
+                            };
+                            collector.accept_with_prereqs(
+                                scratch,
+                                target,
+                                &[p_conv, x, err, q_conv],
+                                &[mul_step, adj_step, div_step],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Topology 5: Trial-sieved t +- c factorization for small reachable shifts c.
+    if config.enable_factorization && config.max_depth >= 6 {
+        const SIEVE_PRIMES: [u64; 11] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31];
+        let mut shifts: SmallVec<[u64; 64]> = SmallVec::new();
+        for c in 1u64..=24 {
+            if scratch.lookup(c).is_some() {
+                shifts.push(c);
+            }
+        }
+        for &p in scratch.sorted_pool.iter().take(16) {
+            if p <= 4_096 && !shifts.contains(&p) {
+                shifts.push(p);
+            }
+        }
+        let mut sieved: SmallVec<[(u64, u64, Op, u64); 32]> = SmallVec::new();
+        for c in shifts {
+            for (cand_opt, op_back) in [
+                (target.checked_sub(c).filter(|&v| v > 3), Op::Add),
+                ((c <= limit - target).then_some(target + c), Op::Sub),
+            ] {
+                let Some(cand) = cand_opt else {
+                    continue;
+                };
+                let mut cofac = cand;
+                for &sp in &SIEVE_PRIMES {
+                    while cofac.is_multiple_of(sp) {
+                        cofac /= sp;
+                    }
+                }
+                if cofac <= cand / 10 {
+                    sieved.push((cofac, cand, op_back, c));
+                }
+            }
+        }
+        sieved.sort_unstable_by_key(|&(cofac, _, _, _)| cofac);
+        for &(_, shifted, op_back, c) in sieved.iter().take(6) {
+            if !is_prime_u64(shifted) {
+                let tail = PathStep {
+                    op: op_back,
+                    left: shifted,
+                    right: c,
+                    out: target,
+                };
+                try_divisor_pair_paths(
+                    scratch,
+                    target,
+                    shifted,
+                    &[tail],
+                    &[c],
+                    true,
+                    config,
+                    tscratch,
+                    collector,
+                );
             }
         }
     }
@@ -1012,7 +1671,7 @@ fn search_target_internal(
     tscratch: &mut TargetScratch,
 ) -> PathCollector {
     let need_alts = config.keep_alt_paths > 1 || config.enable_bridges;
-    let mut collector = PathCollector::new(config.keep_alt_paths);
+    let mut collector = PathCollector::new(config.keep_alt_paths, config.max_depth);
     if target == 0 || target > scratch.value_limit {
         return collector;
     }
@@ -1032,7 +1691,9 @@ fn search_target_internal(
     }
 
     if config.max_depth >= 4 && (collector.best_cost() > 4 || need_alts) {
-        search_depth4_fast(scratch, target, &mut collector);
+        if !config.exact_depth4 || !need_alts {
+            search_depth4_fast(scratch, target, &mut collector);
+        }
         if config.exact_depth4 && (collector.best_cost() > 4 || need_alts) {
             search_depth4_exact(scratch, target, need_alts, &mut collector);
         }
@@ -1041,8 +1702,18 @@ fn search_target_internal(
         }
     }
 
-    if config.enable_factorization && config.max_depth >= 3 && collector.best_cost() > 2 {
+    if config.enable_factorization
+        && config.max_depth >= 3
+        && (collector.best_cost() > 2 || need_alts)
+    {
         search_primitive_b(scratch, target, config, tscratch, &mut collector);
+    }
+
+    if config.enable_extra_topologies
+        && config.max_depth >= 5
+        && (collector.best_cost() > 5 || need_alts)
+    {
+        search_extra_topologies(scratch, target, config, tscratch, &mut collector);
     }
 
     collector
@@ -1139,7 +1810,78 @@ fn harvest_bridges(
         }
     }
 
-    // Also probe single-step B1(t, bridge) for unreached or high-cost targets on already discovered bridges.
+    // Seed candidate bridges from B1 overlaps on unreached targets plus minimal stratified
+    // F1/F2 fallbacks only when discovery paths and B1 overlaps leave < 8 candidates.
+    let unreached_count = collectors
+        .iter()
+        .filter(|c| c.best_cost == usize::MAX)
+        .count();
+    if unreached_count >= 2 {
+        let mut b1_overlaps: HashMap<u64, u32, U64BuildHasher> =
+            HashMap::with_capacity_and_hasher(128, U64BuildHasher::default());
+        for (t_idx, &target) in targets.iter().take(32).enumerate() {
+            if collectors[t_idx].best_cost < usize::MAX
+                || target == 0
+                || target > scratch.value_limit
+            {
+                continue;
+            }
+            for &p_val in &scratch.sorted_pool {
+                for (u_val, _, _) in b1_single(target, p_val, scratch.value_limit) {
+                    if !target_set.contains(&u_val)
+                        && let Some(loc) = scratch.lookup(u_val)
+                    {
+                        match loc {
+                            ValLoc::F1(_) => {
+                                *b1_overlaps.entry(u_val).or_default() += 1;
+                            }
+                            ValLoc::F2(idx) => {
+                                *b1_overlaps.entry(u_val).or_default() += 1;
+                                let p_f1 =
+                                    scratch.f1[scratch.f2[idx as usize].parent_f1_idx as usize].val;
+                                if !target_set.contains(&p_f1) && !scratch.is_in_pool(p_f1) {
+                                    *b1_overlaps.entry(p_f1).or_default() += 1;
+                                }
+                            }
+                            ValLoc::Pool(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        let mut ranked_overlaps: Vec<(u32, u64)> = b1_overlaps
+            .into_iter()
+            .filter(|&(_, cnt)| cnt >= 2)
+            .map(|(v, cnt)| (cnt, v))
+            .collect();
+        ranked_overlaps.sort_unstable_by(|lhs, rhs| rhs.cmp(lhs));
+        for (_, val) in ranked_overlaps.into_iter().take(64) {
+            bridge_costs.entry(val).or_default();
+        }
+    }
+
+    if bridge_costs.len() < 8 {
+        let mut f1_buckets: [Option<u64>; 64] = [None; 64];
+        for entry in &scratch.f1 {
+            if !target_set.contains(&entry.val) {
+                let b = (64 - entry.val.leading_zeros()).min(63) as usize;
+                if f1_buckets[b].is_none() {
+                    f1_buckets[b] = Some(entry.val);
+                }
+            }
+        }
+        for val in f1_buckets.into_iter().flatten().take(24) {
+            bridge_costs.entry(val).or_default();
+        }
+        let step_stride = (scratch.f2.len() / 16).max(1);
+        for entry in scratch.f2.iter().step_by(step_stride).take(16) {
+            if !target_set.contains(&entry.val) {
+                bridge_costs.entry(entry.val).or_default();
+            }
+        }
+    }
+
+    // Also probe single-step B1(t, bridge) for unreached or high-cost targets on candidate bridges.
     let mut votes = Vec::new();
     for (b_val, mut helped_map) in bridge_costs {
         let Some(loc) = scratch.lookup(b_val) else {
@@ -1176,6 +1918,7 @@ fn harvest_bridges(
                 }
                 continue;
             }
+            let mut found_two_step = false;
             for &p_val in &scratch.sorted_pool {
                 for (u_val, _, _) in b1_single(target, p_val, scratch.value_limit) {
                     if one_step_from(scratch, b_val, u_val).is_some() {
@@ -1186,8 +1929,12 @@ fn harvest_bridges(
                         } else {
                             helped_map.push((t_idx_u16, 2));
                         }
+                        found_two_step = true;
                         break;
                     }
+                }
+                if found_two_step {
+                    break;
                 }
             }
         }
@@ -1250,6 +1997,9 @@ pub fn search_batch(
     scratch: &mut FrontierScratch,
 ) -> BatchSynthesisResult {
     build_frontiers(pool, value_limit, scratch);
+    if config.enable_extra_topologies {
+        scratch.ensure_f2_sorted();
+    }
     let mut tscratch = TargetScratch::default();
     let mut collectors = Vec::with_capacity(targets.len());
     for &target in targets {
@@ -1277,6 +2027,9 @@ pub fn search_batch_parallel(
     scratch: &mut FrontierScratch,
 ) -> BatchSynthesisResult {
     build_frontiers(pool, value_limit, scratch);
+    if config.enable_extra_topologies {
+        scratch.ensure_f2_sorted();
+    }
     let shared_scratch: &FrontierScratch = scratch;
     let collectors: Vec<PathCollector> = targets
         .par_iter()

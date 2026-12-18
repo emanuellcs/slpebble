@@ -3,10 +3,10 @@ use rand::RngExt;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use slpebble_core::{Op, checked_apply};
-use slpebble_mitm_cpu::{AffineHit, AffineScanner, U64BuildHasher};
+use slpebble_mitm_cpu::{AffineFilter, AffineHit, AffineScanner, U64BuildHasher};
 use slpebble_mitm_gpu::{
     BlockedBloomFilter, CpuAffineScanner, DEFAULT_BITS_PER_KEY, MAX_DIVISOR_60, Reciprocal60,
-    select_hot_f3,
+    select_hot_f3, select_hot_f3_entries,
 };
 
 #[test]
@@ -282,4 +282,60 @@ fn select_hot_f3_respects_bounds_and_diversity() {
     for &u in &hot {
         assert!((2..=100_000_000_000).contains(&u));
     }
+}
+
+#[test]
+fn select_hot_f3_entries_preserves_f3_quota_reversed_ops_and_valid_steps() {
+    let mut scratch = slpebble_mitm_cpu::FrontierScratch::with_capacity(32_768);
+    let pool = [2u64, 3, 5, 11, 17, 101, 1_009, 97_001, 50_000_003];
+    let limit = 1_000_000_000_000_000u64;
+    slpebble_mitm_cpu::build_frontiers(&pool, limit, &mut scratch);
+
+    let entries = select_hot_f3_entries(&pool, &scratch.f1, &scratch.f2, limit, 64);
+    assert_eq!(entries.len(), 64);
+    let f3_count = entries.iter().filter(|e| e.steps.len() == 3).count();
+    assert!(
+        f3_count >= 16,
+        "expected dedicated F3 quota, got {f3_count}/64"
+    );
+
+    // Every provenance sequence must evaluate legally from the initial pool to entry.val.
+    let mut has_high_bit = false;
+    for entry in &entries {
+        if entry.val >= (1u64 << 36) {
+            has_high_bit = true;
+        }
+        let mut known: HashSet<u64, U64BuildHasher> = HashSet::default();
+        known.extend(pool);
+        for step in &entry.steps {
+            assert!(known.contains(&step.left));
+            assert!(known.contains(&step.right));
+            assert_eq!(
+                checked_apply(step.op, step.left, step.right, limit),
+                Some(step.out)
+            );
+            known.insert(step.out);
+        }
+        assert!(known.contains(&entry.val));
+    }
+    assert!(
+        has_high_bit,
+        "expected high-bit (>2^36) stratified coverage"
+    );
+
+    // Filtered scan must filter huge-remainder noise before truncating to max_hits.
+    let scanner = CpuAffineScanner::default();
+    let u_cands = [1_000_000u64, 1_000_003];
+    let f2_vals = [100u64, 200];
+    // Target = 1_000_003 * 200 + 7 (small w = 7) AND 1_000_000 * 200 + 607 (excluded by 10-bit / w_allowed).
+    let target = 1_000_003 * 200 + 7;
+    let w_ok = [7u64];
+    let filter = AffineFilter {
+        max_w_bits: Some(4),
+        w_allowed: Some(&w_ok),
+    };
+    let filtered = scanner.scan_affine_filtered(&u_cands, &f2_vals, &[target], limit, 1, &filter);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].w_val, 7);
+    assert_eq!(filtered[0].u_val, 1_000_003);
 }

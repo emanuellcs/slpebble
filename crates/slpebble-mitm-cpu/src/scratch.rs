@@ -30,7 +30,7 @@ impl Hasher for SplitMixU64Hasher {
 
     #[inline]
     fn write_u64(&mut self, value: u64) {
-        self.0 = splitmix64(value);
+        self.0 = splitmix64(self.0 ^ value);
     }
 
     #[inline]
@@ -176,6 +176,8 @@ pub struct FrontierScratch {
     pub f1: Vec<F1Entry>,
     /// Depth-2 frontier values.
     pub f2: Vec<F2Entry>,
+    /// Optional sorted unique depth-2 values built on demand via [`Self::ensure_f2_sorted`].
+    pub f2_sorted: Vec<u64>,
     /// Single unified hash index mapping each reachable value to its tagged `ValLoc`.
     pub val_map: HashMap<u64, u32, U64BuildHasher>,
     /// Bit-length occupancy summary across `F0..F2`.
@@ -200,6 +202,7 @@ impl FrontierScratch {
             sorted_pool: Vec::with_capacity(64),
             f1: Vec::with_capacity(4_096),
             f2: Vec::with_capacity(350_000),
+            f2_sorted: Vec::with_capacity(350_000),
             val_map: HashMap::with_capacity_and_hasher(750_000, U64BuildHasher::default()),
             histogram: ScaleHistogram::default(),
             pool_histogram: ScaleHistogram::default(),
@@ -214,10 +217,19 @@ impl FrontierScratch {
             sorted_pool: Vec::with_capacity(64),
             f1: Vec::with_capacity(map_cap.min(4_096)),
             f2: Vec::with_capacity(map_cap),
+            f2_sorted: Vec::with_capacity(map_cap),
             val_map: HashMap::with_capacity_and_hasher(map_cap, U64BuildHasher::default()),
             histogram: ScaleHistogram::default(),
             pool_histogram: ScaleHistogram::default(),
             value_limit: 0,
+        }
+    }
+
+    /// Populates sorted ascending `f2_sorted` from `f2` if not yet built for the current frontier.
+    pub fn ensure_f2_sorted(&mut self) {
+        if self.f2_sorted.is_empty() && !self.f2.is_empty() {
+            self.f2_sorted.extend(self.f2.iter().map(|entry| entry.val));
+            self.f2_sorted.sort_unstable();
         }
     }
 

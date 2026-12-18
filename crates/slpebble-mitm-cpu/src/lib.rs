@@ -10,7 +10,7 @@ pub use scratch::{
     U64BuildHasher, ValLoc,
 };
 pub use search::{
-    AffineHit, AffineScanner, BatchSynthesisResult, BridgeVote, MitmConfig, PathStep,
+    AffineFilter, AffineHit, AffineScanner, BatchSynthesisResult, BridgeVote, MitmConfig, PathStep,
     SynthesizedPath, search_batch, search_batch_parallel, search_target,
 };
 

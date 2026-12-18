@@ -143,8 +143,7 @@ pub fn analyze_puzzle(puzzle: &Puzzle) -> PuzzleProfile {
     let n = required.len();
     let headroom_ratio = puzzle.headroom_ratio();
     let is_tight = puzzle.is_tight();
-    let is_tiny =
-        puzzle.targets.len() <= 4 && puzzle.value_limit <= 64 && puzzle.starting_values.len() <= 4;
+    let is_tiny = n <= 4 && puzzle.value_limit <= 64 && puzzle.starting_values.len() <= 4;
 
     let mut target_diags = Vec::with_capacity(n);
     let mut fac_out = Vec::with_capacity(16);
@@ -225,7 +224,11 @@ pub fn analyze_puzzle(puzzle: &Puzzle) -> PuzzleProfile {
                 mult_edge_count += 1;
             } else {
                 let g = gcd_u64(ti, tj);
-                if g > 16 || (g > 1 && max_p_i <= 100_000 && target_diags[j].max_prime <= 100_000) {
+                let qroot = isqrt_u64(isqrt_u64(ti.min(tj)));
+                if g > 1_024
+                    || (qroot > 16 && g > qroot)
+                    || (g > 1 && max_p_i <= 100_000 && target_diags[j].max_prime <= 100_000)
+                {
                     let log_g = (64 - g.leading_zeros()) as f64;
                     edges.push(AffinityEdge {
                         left: i,
@@ -238,14 +241,14 @@ pub fn analyze_puzzle(puzzle: &Puzzle) -> PuzzleProfile {
                 }
             }
 
-            // Signal 3a: continued fraction small-denominator ratio.
+            // Signal 3a: continued fraction small-denominator ratio (1e-6 relative error, allowing 1/1).
             let convs = convergents(tj, ti, 48);
             for (p_conv, q_conv) in convs {
-                if p_conv > 1 && q_conv >= 1 && p_conv <= 48 && q_conv <= 48 {
+                if p_conv >= 1 && q_conv >= 1 && p_conv <= 48 && q_conv <= 48 {
                     let lhs = u128::from(p_conv) * u128::from(ti);
                     let rhs = u128::from(q_conv) * u128::from(tj);
                     let err = lhs.abs_diff(rhs);
-                    if err * 4_096 <= u128::from(tj) {
+                    if err * 1_000_000 <= u128::from(tj) {
                         edges.push(AffinityEdge {
                             left: i,
                             right: j,
@@ -260,9 +263,10 @@ pub fn analyze_puzzle(puzzle: &Puzzle) -> PuzzleProfile {
             }
 
             // Signal 3b: shifted square/cube root proximity.
-            if target_diags[i].isqrt.abs_diff(target_diags[j].isqrt) <= 16
-                || (target_diags[i].icbrt > 2
-                    && target_diags[i].icbrt.abs_diff(target_diags[j].icbrt) <= 8)
+            if (target_diags[i].isqrt > 32
+                && target_diags[i].isqrt.abs_diff(target_diags[j].isqrt) <= 16)
+                || (target_diags[i].icbrt > 16
+                    && target_diags[i].icbrt.abs_diff(target_diags[j].icbrt) <= 2)
             {
                 edges.push(AffinityEdge {
                     left: i,
@@ -276,19 +280,45 @@ pub fn analyze_puzzle(puzzle: &Puzzle) -> PuzzleProfile {
         }
     }
 
-    // Signal 2: difference-GCD probe across sorted neighbor diffs and sampled diff pairs.
-    let mut diffs = Vec::with_capacity(n * 2);
+    // Signal 2: difference-GCD probe across adjacent, stride-2, and pair differences.
+    let mut diffs = Vec::with_capacity(n * 3);
     for w in required.windows(2) {
         let d = w[1] - w[0];
         if d > 1 {
-            diffs.push((d, w[0]));
+            diffs.push(d);
+        }
+    }
+    for w in required.windows(3) {
+        let d = w[2] - w[0];
+        if d > 1 {
+            diffs.push(d);
+        }
+    }
+    if n <= 24 {
+        for i in 0..n {
+            for j in (i + 3)..n {
+                let d = required[j] - required[i];
+                if d > 1 {
+                    diffs.push(d);
+                }
+            }
+        }
+    }
+    diffs.sort_unstable();
+    diffs.dedup();
+    let mut sampled_diffs = Vec::new();
+    if diffs.len() <= 64 {
+        sampled_diffs = diffs;
+    } else {
+        for k in 0..64 {
+            sampled_diffs.push(diffs[(k * diffs.len()) / 64]);
         }
     }
     let mut diff_gcd_counts: HashMap<u64, usize, U64BuildHasher> =
         HashMap::with_capacity_and_hasher(64, U64BuildHasher::default());
-    for a in 0..diffs.len().min(24) {
-        for b in (a + 1)..diffs.len().min(24) {
-            let g = gcd_u64(diffs[a].0, diffs[b].0);
+    for a in 0..sampled_diffs.len() {
+        for b in (a + 1)..sampled_diffs.len() {
+            let g = gcd_u64(sampled_diffs[a], sampled_diffs[b]);
             if g >= 100 {
                 *diff_gcd_counts.entry(g).or_default() += 1;
             }
@@ -319,16 +349,39 @@ pub fn analyze_puzzle(puzzle: &Puzzle) -> PuzzleProfile {
         }
     }
 
-    // Signal 3c: LLL simultaneous Diophantine approximation & linear relations (bounded to dim <= 8).
-    let mut lll_windows: Vec<(usize, &[u64])> = Vec::new();
+    // Signal 3c: LLL simultaneous Diophantine approximation & linear relations across
+    // overlapping full-range windows (size <= 8, stride 4, up to 4 evenly spaced windows).
+    let mut all_windows: Vec<(usize, &[u64])> = Vec::new();
     if n >= 3 {
-        lll_windows.push((0, &required[..n.min(8)]));
-        if n > 8 {
-            lll_windows.push((n - 8, &required[(n - 8)..]));
+        if n <= 8 {
+            all_windows.push((0, &required[..n]));
+        } else {
+            let mut offset = 0usize;
+            while offset + 8 <= n {
+                all_windows.push((offset, &required[offset..(offset + 8)]));
+                offset += 4;
+            }
+            let tail_off = n - 8;
+            if all_windows.last().is_none_or(|&(off, _)| off != tail_off) {
+                all_windows.push((tail_off, &required[tail_off..]));
+            }
+        }
+    }
+    let mut lll_windows: Vec<(usize, &[u64])> = Vec::new();
+    if all_windows.len() <= 4 {
+        lll_windows = all_windows;
+    } else {
+        for k in 0..4 {
+            let idx = (k * (all_windows.len() - 1)) / 3;
+            if !lll_windows
+                .iter()
+                .any(|&(off, _)| off == all_windows[idx].0)
+            {
+                lll_windows.push(all_windows[idx]);
+            }
         }
     }
 
-    let max_t = required.last().copied().unwrap_or(1).max(1);
     let mut best_base_score: Option<(usize, u128, LatentBaseMatch)> = None;
     for &(_, slice) in &lll_windows {
         if let Some(cand_match) = find_simultaneous_diophantine_base(slice, 64) {
@@ -346,9 +399,9 @@ pub fn analyze_puzzle(puzzle: &Puzzle) -> PuzzleProfile {
                     break;
                 };
                 let rem = i128::from(t) - i128::from(mult_64) * base_128;
-                if mult_64.abs() > 0
-                    && mult_64.abs() <= 256
-                    && rem.unsigned_abs() * 1_000 <= u128::from(max_t)
+                if mult_64.unsigned_abs() > 0
+                    && mult_64.unsigned_abs() <= 256
+                    && rem.unsigned_abs() * 1_000 <= u128::from(base)
                 {
                     aligned_cnt += 1;
                 }
@@ -377,13 +430,17 @@ pub fn analyze_puzzle(puzzle: &Puzzle) -> PuzzleProfile {
 
     let latent_base = best_base_score.map(|(_, _, m)| m);
     if let Some(ref base_match) = latent_base {
+        let base_u128 = u128::from(base_match.base);
         let aligned: Vec<usize> = base_match
             .multipliers
             .iter()
             .zip(base_match.remainders.iter())
             .enumerate()
             .filter_map(|(idx, (&m, &r))| {
-                if m.abs() > 0 && m.abs() <= 256 && r.unsigned_abs() * 1_000 <= u128::from(max_t) {
+                if m.unsigned_abs() > 0
+                    && m.unsigned_abs() <= 256
+                    && r.unsigned_abs() * 1_000 <= base_u128
+                {
                     Some(idx)
                 } else {
                     None
@@ -514,9 +571,6 @@ pub fn analyze_puzzle(puzzle: &Puzzle) -> PuzzleProfile {
         } else if comp_shared_edges > 0 && indices.len() >= 2 {
             has_shared_cluster = true;
             ClusterKind::Shared
-        } else if indices.len() == 1 && target_diags[indices[0]].is_smooth {
-            has_mult_cluster = true;
-            ClusterKind::Multiplicative
         } else {
             has_indep_cluster = true;
             ClusterKind::Independent
@@ -530,7 +584,8 @@ pub fn analyze_puzzle(puzzle: &Puzzle) -> PuzzleProfile {
 
     let structured_frac = (smooth_count + shared_edge_count.min(n)) as f64 / (n.max(1) as f64);
     let puzzle_class = if smooth_count * 4 >= n * 3
-        || (coprime_rank <= n + 4 && mult_edge_count > shared_edge_count)
+        || (coprime_rank * 2 <= n.saturating_add(puzzle.starting_values.len())
+            && mult_edge_count > shared_edge_count)
     {
         if has_indep_cluster
             && clusters

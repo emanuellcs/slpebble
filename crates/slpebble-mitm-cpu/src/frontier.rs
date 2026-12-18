@@ -11,6 +11,7 @@ pub fn build_frontiers(pool: &[u64], value_limit: u64, scratch: &mut FrontierScr
     scratch.sorted_pool.clear();
     scratch.f1.clear();
     scratch.f2.clear();
+    scratch.f2_sorted.clear();
     scratch.val_map.clear();
     scratch.histogram.clear();
     scratch.pool_histogram.clear();

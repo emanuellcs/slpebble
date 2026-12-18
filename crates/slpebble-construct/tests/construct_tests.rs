@@ -2,8 +2,9 @@
 
 use proptest::prelude::*;
 use slpebble_construct::{
-    ConstructConfig, DagBuilder, DirectedMsaEdge, PuzzleClass, analyze_puzzle,
-    build_baseline_candidate, chu_liu_edmonds_msa, compact_entropy_pool, construct_portfolio,
+    BeamDictConfig, ConstructConfig, DagBuilder, DirectedMsaEdge, DynamicDict, PuzzleClass,
+    analyze_puzzle, build_baseline_candidate, chu_liu_edmonds_msa, compact_entropy_pool,
+    construct_portfolio, search_target_beam, solve_beam_dict_portfolio,
     solve_independent_portfolio, solve_multiplicative_portfolio, solve_radix_portfolio_with,
     solve_shared_portfolio, solve_tiny_ida,
 };
@@ -199,6 +200,7 @@ proptest! {
             tiny_max_nodes: 50_000,
             enable_cross_family_portfolio: true,
             seed: 0,
+            beam_restarts: 1,
         });
         prop_assert!(!out.candidates.is_empty());
         let best = &out.candidates[0];
@@ -412,4 +414,224 @@ fn affine_scanner_commit_and_fingerprint_no_collapse() {
     let nested_parents = chu_liu_edmonds_msa(5, 0, &nested_edges);
     assert_eq!(nested_parents[0], None);
     assert!(nested_parents[1..].iter().all(Option::is_some));
+}
+
+#[test]
+fn beam_dict_tight_headroom_and_no_overshoot() {
+    let puzzle = Puzzle {
+        id: "beam_tight".to_owned(),
+        starting_values: vec![7, 19],
+        targets: vec![133, 190_001, 9_999_999_997, 10_000_000_003],
+        value_limit: 10_000_000_003,
+        registers: 48,
+    };
+    let prof = analyze_puzzle(&puzzle);
+    let mut ts = TargetScratch::default();
+    let cands = solve_beam_dict_portfolio(&puzzle, &prof, 0, 1, &mut ts);
+    assert!(!cands.is_empty());
+    for cand in &cands {
+        verify_program(&puzzle, &cand.program).expect("strict tight value_limit compliance");
+        assert!(cand.peak_regs <= 48);
+    }
+}
+
+#[test]
+fn beam_dict_implicit_unit_and_window_eviction_preserve_anchors() {
+    // Missing 1 in S0: forces implicit r / r = 1 and tests windowed eviction consistency.
+    let mut s_targets = Vec::new();
+    let mut x = 1_009u64;
+    for i in 0..24u64 {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let t = (x % 900_000_000_000_000_000).max(1_000_000 + i);
+        s_targets.push(t);
+    }
+    s_targets.sort_unstable();
+    s_targets.dedup();
+    let puzzle = Puzzle {
+        id: "beam_win_evict".to_owned(),
+        starting_values: vec![7, 19],
+        targets: s_targets,
+        value_limit: 1_000_000_000_000_000_000,
+        registers: 48,
+    };
+    let prof = analyze_puzzle(&puzzle);
+    let mut ts = TargetScratch::default();
+    let cands = solve_beam_dict_portfolio(&puzzle, &prof, 7, 1, &mut ts);
+    assert!(!cands.is_empty());
+    for cand in &cands {
+        verify_program(&puzzle, &cand.program).expect("windowed beam_dict verifies cleanly");
+    }
+
+    // Direct non-FIFO active_v_window utility eviction unit test.
+    let mut builder = DagBuilder::new(&puzzle);
+    builder.ensure_unit();
+    let _ = builder.try_apply(Op::Add, 1, 1); // 2
+    let anchor_50bit = 1u64 << 50;
+    assert!(builder.synthesize_value_safe(anchor_50bit, 0));
+    for k in 3..=40u64 {
+        let _ = builder.synthesize_value_safe(k, 0);
+    }
+    assert!(builder.contains(anchor_50bit));
+    let mut dict = DynamicDict::from_builder(&builder, Some(16), 8_192, 512);
+    dict.sync_from_builder(&builder, &[anchor_50bit, 7, 19], &puzzle.targets);
+    assert!(dict.active_v().len() <= 16);
+    assert!(dict.in_v(1));
+    assert!(dict.in_v(7) && dict.in_v(19));
+    assert!(dict.in_v(anchor_50bit));
+    assert!(dict.d_sorted().windows(2).all(|w| w[0] < w[1]));
+}
+
+#[test]
+fn beam_dict_max_e1_stratified_compaction_keeps_all_v_and_scale_buckets() {
+    let puzzle = Puzzle {
+        id: "beam_e1_cap".to_owned(),
+        starting_values: vec![1, 2, 3, 5, 7, 11],
+        targets: vec![1u64 << 50],
+        value_limit: 1_000_000_000_000_000_000,
+        registers: 48,
+    };
+    let mut builder = DagBuilder::new(&puzzle);
+    let mut vals = vec![13u64, 29, 61, 127, 251, 509, 1_021, 2_039, 4_093];
+    for shift in 12u32..48 {
+        vals.push(1u64 << shift);
+    }
+    for v in vals {
+        let _ = builder.synthesize_value_safe(v, 0);
+    }
+    let dict = DynamicDict::from_builder(&builder, None, 256, 256);
+    assert!(dict.len() <= 256);
+    for &v in dict.active_v() {
+        assert!(
+            dict.in_v(v),
+            "every active_v value must stay InV after E1 compaction"
+        );
+    }
+    assert!(dict.d_sorted().iter().any(|&v| v <= 4_096));
+    assert!(dict.d_sorted().iter().any(|&v| v >= (1u64 << 40)));
+}
+
+#[test]
+fn beam_dict_exact_square_cube_revdiv_and_nearest_product_hits() {
+    let mut ts = TargetScratch::default();
+    let cfg = BeamDictConfig::default();
+
+    let puzzle = Puzzle {
+        id: "beam_special_hits".to_owned(),
+        starting_values: vec![3, 17, 1009, 2_000_000_000_000],
+        targets: vec![
+            1_018_081,         // 1009^2
+            27,                // 3^3
+            1_000_000_000_000, // 2e12 / 2 where 2 = (17 + 3) ... Wait exact reverse div:
+            1009 * 17,         // E1 product
+        ],
+        value_limit: 1_000_000_000_000_000_000,
+        registers: 48,
+    };
+    let mut builder = DagBuilder::new(&puzzle);
+    builder.ensure_unit();
+    let _ = builder.try_apply(Op::Add, 1, 1); // 2
+    let dict = DynamicDict::from_builder(&builder, None, 16_384, 512);
+
+    // Exact square 1009 * 1009
+    let p_sq = search_target_beam(&dict, 1009 * 1009, &cfg, &mut ts).expect("exact square");
+    assert_eq!(p_sq.cost(), 1);
+
+    // Exact cube 1009^3
+    let p_cb = search_target_beam(&dict, 1009u64 * 1009 * 1009, &cfg, &mut ts).expect("exact cube");
+    assert_eq!(p_cb.cost(), 2);
+
+    // Exact reverse division: 2_000_000_000_000 / 2 = 1_000_000_000_000
+    let p_div =
+        search_target_beam(&dict, 1_000_000_000_000, &cfg, &mut ts).expect("exact reverse div");
+    assert_eq!(p_div.cost(), 1);
+
+    // Nearest product hit: (1009 * 17) * 3 + 1
+    let p_np = search_target_beam(&dict, (1009 * 17) * 3 + 1, &cfg, &mut ts)
+        .expect("sorted-D product + 1");
+    assert!(p_np.cost() <= 3);
+}
+
+#[test]
+fn beam_dict_seeded_reproducible_and_beats_baseline_on_synthetic_60bit() {
+    let mut targets = Vec::with_capacity(16);
+    let mut s = 0x1234_5678_9ABC_DEF0u64;
+    for _ in 0..16 {
+        s = s
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let t = (s >> 4) | (1u64 << 57);
+        if t < 1_000_000_000_000_000_000 {
+            targets.push(t);
+        }
+    }
+    targets.sort_unstable();
+    targets.dedup();
+    let puzzle = Puzzle {
+        id: "beam_synth_60".to_owned(),
+        starting_values: vec![3, 17, 41],
+        targets,
+        value_limit: 1_000_000_000_000_000_000,
+        registers: 48,
+    };
+    let prof = analyze_puzzle(&puzzle);
+    let base = build_baseline_candidate(&puzzle).expect("baseline");
+
+    let rep_puzzle = Puzzle {
+        id: "beam_synth_60_rep".to_owned(),
+        starting_values: puzzle.starting_values.clone(),
+        targets: puzzle.targets[..8.min(puzzle.targets.len())].to_vec(),
+        value_limit: puzzle.value_limit,
+        registers: 48,
+    };
+    let rep_prof = analyze_puzzle(&rep_puzzle);
+    let mut ts1 = TargetScratch::default();
+    let c1 = solve_beam_dict_portfolio(&rep_puzzle, &rep_prof, 42, 2, &mut ts1);
+    let mut ts2 = TargetScratch::default();
+    let c2 = solve_beam_dict_portfolio(&rep_puzzle, &rep_prof, 42, 2, &mut ts2);
+    assert!(!c1.is_empty());
+    assert_eq!(c1.len(), c2.len());
+    for (a, b) in c1.iter().zip(c2.iter()) {
+        assert_eq!(a.program.len(), b.program.len());
+        assert_eq!(a.dag.edge_hash, b.dag.edge_hash);
+    }
+
+    let full_cands = solve_beam_dict_portfolio(&puzzle, &prof, 0, 1, &mut ts1);
+    let best = full_cands.iter().min_by_key(|c| c.program.len()).unwrap();
+    verify_program(&puzzle, &best.program).expect("synthetic 60bit program valid");
+    assert!(best.peak_regs <= 48);
+    assert!(
+        best.program.len() * 100 <= base.program.len() * 60,
+        "expected >=40% savings vs baseline: beam={} vs base={}",
+        best.program.len(),
+        base.program.len()
+    );
+}
+
+#[test]
+fn beam_dict_two_ptr_finds_e1_mul_e1_plus_e1() {
+    let e1 = 1009u64 + 11;
+    let e2 = 2003u64 + 11;
+    let e3 = 4001u64 - 11;
+    let target = e1 * e2 + e3;
+    let puzzle = Puzzle {
+        id: "beam_two_ptr_e1_triple".to_owned(),
+        starting_values: vec![11, 1009, 2003, 4001],
+        targets: vec![target],
+        value_limit: 1_000_000_000,
+        registers: 48,
+    };
+    let mut builder = DagBuilder::new(&puzzle);
+    let dict = DynamicDict::from_builder(&builder, None, 4_096, 512);
+    let mut ts = TargetScratch::default();
+    let cfg = BeamDictConfig::default();
+    let path = search_target_beam(&dict, target, &cfg, &mut ts).expect("two-ptr E1 triple hit");
+    assert!(
+        path.cost() <= 5,
+        "expected <= 5 ops for E1*E1 + E1, got {}",
+        path.cost()
+    );
+    assert!(builder.apply_path(&path));
+    assert!(builder.contains(target));
 }

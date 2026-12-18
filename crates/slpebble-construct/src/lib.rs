@@ -1,6 +1,7 @@
 //! Layer 1 algebraic fingerprinter, Target Affinity Graph, and family-specialized Solvers A through E.
 
 pub mod baseline;
+pub mod beam_dict;
 pub mod builder;
 pub mod fingerprint;
 pub mod solver_indep;
@@ -15,6 +16,10 @@ use slpebble_core::{CandidateDag, Puzzle};
 use slpebble_mitm_cpu::{AffineScanner, FrontierScratch, TargetScratch};
 
 pub use baseline::build_baseline_candidate;
+pub use beam_dict::{
+    BeamDictConfig, DictOrigin, DynamicDict, TargetOrder, search_target_beam, solve_beam_dict_into,
+    solve_beam_dict_portfolio,
+};
 pub use builder::{DagBuilder, compact_entropy_pool, compact_entropy_pool_weighted};
 pub use fingerprint::{
     AffinityEdge, AffinityKind, ClusterKind, PuzzleClass, PuzzleProfile, TargetCluster, TargetDiag,
@@ -53,6 +58,8 @@ pub struct ConstructConfig {
     pub enable_cross_family_portfolio: bool,
     /// Deterministic seed propagated across randomized/multi-lineage constructor passes.
     pub seed: u64,
+    /// Number of Backward Beam-Dictionary portfolio restarts (`1` runs deterministic base arms).
+    pub beam_restarts: usize,
 }
 
 impl Default for ConstructConfig {
@@ -61,6 +68,7 @@ impl Default for ConstructConfig {
             tiny_max_nodes: 400_000,
             enable_cross_family_portfolio: true,
             seed: 0,
+            beam_restarts: 1,
         }
     }
 }
@@ -174,6 +182,15 @@ pub fn construct_portfolio_with(
                 }
                 all_cands.extend(solve_radix_portfolio_with(puzzle, scratch, tscratch));
             }
+        }
+        if profile.puzzle_class != PuzzleClass::Tiny {
+            all_cands.extend(solve_beam_dict_portfolio(
+                puzzle,
+                &profile,
+                config.seed,
+                config.beam_restarts.max(1),
+                tscratch,
+            ));
         }
     }
 

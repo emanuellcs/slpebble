@@ -2,7 +2,7 @@
 
 use hashbrown::HashSet;
 use slpebble_core::{Op, checked_apply};
-use slpebble_mitm_cpu::{AffineHit, AffineScanner, U64BuildHasher};
+use slpebble_mitm_cpu::{AffineFilter, AffineHit, AffineScanner, U64BuildHasher};
 
 use crate::bloom::{BlockedBloomFilter, DEFAULT_BITS_PER_KEY};
 use crate::reciprocal::{MAX_DIVISOR_60, Reciprocal60};
@@ -34,16 +34,16 @@ impl CpuAffineScanner {
             use_bloom,
         }
     }
-}
 
-impl AffineScanner for CpuAffineScanner {
-    fn scan_affine(
+    #[allow(clippy::too_many_arguments)]
+    fn scan_affine_impl(
         &self,
         u_candidates: &[u64],
         f2_values: &[u64],
         targets: &[u64],
         value_limit: u64,
         max_hits: usize,
+        filter: Option<&AffineFilter<'_>>,
     ) -> Vec<AffineHit> {
         if max_hits == 0
             || value_limit == 0
@@ -67,12 +67,6 @@ impl AffineScanner for CpuAffineScanner {
             return Vec::new();
         }
 
-        let bloom = if self.use_bloom {
-            Some(BlockedBloomFilter::build(&clean_f2, self.bits_per_key))
-        } else {
-            None
-        };
-
         let mut recs = Vec::with_capacity(u_candidates.len());
         let mut seen_u: HashSet<u64, U64BuildHasher> =
             HashSet::with_capacity_and_hasher(u_candidates.len(), U64BuildHasher::default());
@@ -88,6 +82,57 @@ impl AffineScanner for CpuAffineScanner {
         if recs.is_empty() {
             return Vec::new();
         }
+
+        let valid_target_count = targets
+            .iter()
+            .filter(|&&t| t >= 1 && t <= max_legal)
+            .count();
+        if valid_target_count == 0 {
+            return Vec::new();
+        }
+
+        // Skip Bloom construction on tiny scans where hash lookups are cheaper than building.
+        let bloom = if self.use_bloom && recs.len().saturating_mul(valid_target_count) >= 4_096 {
+            Some(BlockedBloomFilter::build(&clean_f2, self.bits_per_key))
+        } else {
+            None
+        };
+
+        let w_set: Option<HashSet<u64, U64BuildHasher>> =
+            filter.and_then(|f| f.w_allowed).and_then(|slice| {
+                if slice.len() > 16 {
+                    let mut set =
+                        HashSet::with_capacity_and_hasher(slice.len(), U64BuildHasher::default());
+                    set.extend(slice.iter().copied());
+                    Some(set)
+                } else {
+                    None
+                }
+            });
+        let max_w_bits = filter.and_then(|f| f.max_w_bits);
+        let small_w_slice = if w_set.is_none() {
+            filter.and_then(|f| f.w_allowed)
+        } else {
+            None
+        };
+
+        let w_matches = |w_val: u64, exact_div: bool| -> bool {
+            if exact_div || w_val == 0 {
+                return true;
+            }
+            if let Some(max_bits) = max_w_bits
+                && 64 - w_val.leading_zeros() > u32::from(max_bits)
+            {
+                return false;
+            }
+            if let Some(ref set) = w_set {
+                return set.contains(&w_val);
+            }
+            if let Some(slice) = small_w_slice {
+                return slice.contains(&w_val);
+            }
+            true
+        };
 
         let mut hits = Vec::with_capacity(max_hits.min(256));
         let is_f2_member = |cand_v: u64| -> bool {
@@ -131,6 +176,7 @@ impl AffineScanner for CpuAffineScanner {
 
                 if q >= 1
                     && r <= value_limit
+                    && w_matches(r, false)
                     && is_f2_member(q)
                     && let Some(prod) = checked_apply(Op::Mul, u, q, value_limit)
                     && checked_apply(Op::Add, prod, r, value_limit) == Some(t)
@@ -149,7 +195,7 @@ impl AffineScanner for CpuAffineScanner {
                 }
 
                 let comp = u - r;
-                if comp <= value_limit - t {
+                if comp <= value_limit - t && w_matches(comp, false) {
                     let q1 = q + 1;
                     if is_f2_member(q1)
                         && let Some(prod) = checked_apply(Op::Mul, u, q1, value_limit)
@@ -172,5 +218,44 @@ impl AffineScanner for CpuAffineScanner {
         }
 
         hits
+    }
+}
+
+impl AffineScanner for CpuAffineScanner {
+    fn scan_affine(
+        &self,
+        u_candidates: &[u64],
+        f2_values: &[u64],
+        targets: &[u64],
+        value_limit: u64,
+        max_hits: usize,
+    ) -> Vec<AffineHit> {
+        self.scan_affine_impl(
+            u_candidates,
+            f2_values,
+            targets,
+            value_limit,
+            max_hits,
+            None,
+        )
+    }
+
+    fn scan_affine_filtered(
+        &self,
+        u_candidates: &[u64],
+        f2_values: &[u64],
+        targets: &[u64],
+        value_limit: u64,
+        max_hits: usize,
+        filter: &AffineFilter<'_>,
+    ) -> Vec<AffineHit> {
+        self.scan_affine_impl(
+            u_candidates,
+            f2_values,
+            targets,
+            value_limit,
+            max_hits,
+            Some(filter),
+        )
     }
 }

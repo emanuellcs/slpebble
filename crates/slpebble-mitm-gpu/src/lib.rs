@@ -11,7 +11,7 @@ pub use bloom::{BLOCK_WORDS, BlockedBloomFilter, DEFAULT_BITS_PER_KEY};
 pub use cpu_scan::CpuAffineScanner;
 #[cfg(feature = "cuda")]
 pub use cuda::CudaAffineScanner;
-pub use hot_f3::select_hot_f3;
+pub use hot_f3::{HotEntry, select_hot_f3, select_hot_f3_entries};
 pub use reciprocal::{MAX_DIVISOR_60, Reciprocal60};
 
 /// Returns `true` when compiled with NVIDIA CUDA PTX support (`--features cuda`).

@@ -6,7 +6,7 @@
 
 ```mermaid
 flowchart LR
-    Data["Competition CSVs<br/>puzzles and practice_puzzles"] --> L1["Layer 1: Fingerprinter and Solvers A-E"]
+    Data["Competition CSVs<br/>puzzles and practice_puzzles"] --> L1["Layer 1: Fingerprinter, Beam-Dict, Solvers A-E"]
     Sample["Baseline CSV"] --> Lift["Layer 0: Program-to-DAG Lifter"]
     Lift --> Store["Layer 0/4: SQLite WAL BKP Archive"]
     L1 -->|"Verified CandidateDag"| Store
@@ -29,7 +29,7 @@ flowchart LR
 | Layer | Crates | Key Modules | Core Responsibility |
 | :--- | :--- | :--- | :--- |
 | Layer 0 | `slpebble-core`, `slpebble-pebble`, `slpebble-store` | `arith.rs`, `dag.rs`, `lift.rs`, `tier1a.rs`, `tier1b.rs`, `tier2.rs`, `color.rs`, `codec.rs` | `u128` arithmetic laws, canonical Value-DAG, RBW pebbling, interval coloring, WAL storage |
-| Layer 1 | `slpebble-construct` | `fingerprint.rs`, `solver_tiny.rs`, `solver_mult.rs`, `solver_shared.rs`, `solver_indep.rs`, `solver_mixed.rs` | Target Affinity Graph, exact tiny IDA*, coprime VASC, MSA hubs, multi-scale MITM, co-synthesis |
+| Layer 1 | `slpebble-construct` | `fingerprint.rs`, `beam_dict.rs`, `solver_tiny.rs`, `solver_mult.rs`, `solver_shared.rs`, `solver_indep.rs`, `solver_mixed.rs` | Target Affinity Graph, Backward Beam-Dictionary search, exact tiny IDA*, coprime VASC, MSA hubs, multi-scale MITM, co-synthesis |
 | Layer 2 | `slpebble-num`, `slpebble-mitm-cpu`, `slpebble-mitm-gpu` | `mont.rs`, `factor.rs`, `coprime.rs`, `lll.rs`, `frontier.rs`, `search.rs`, `reciprocal.rs`, `bloom.rs`, `cuda.rs` | Primality/factorization, LLL, $F_1/F_2$ frontiers, Primitives A/B/D, Granlund-Montgomery CUDA scanner |
 | Layer 3 | `slpebble-lns`, `slpebble-cpsat` | `archive.rs`, `ops.rs`, `egraph.rs`, `memetic.rs`, `hypergraph.rs`, `scc.rs`, `recombine.rs`, `backend.rs` | Non-descendant LNS, guarded `egg` rewrites, Elite Archive, Steiner-DAG IP, Tarjan SCC + lazy cuts |
 | Layer 4 | `slpebble-orchestrator` | `bounds.rs`, `calibrate.rs`, `bandit.rs`, `campaign.rs`, `main.rs` | Certified lower bounds, quantile calibrator, Thompson Sampling 3-queue dispatcher, CLI |
@@ -136,7 +136,13 @@ Connected components route target subsets to five constructors emitting verified
 - **Solver B (`multiplicative`):** Bernstein coprime basis with correlation-contracted composite super-atoms, joint basis factory, three Vector Addition-Subtraction Chain (VASC) topologies (signed Bos-Coster/Olivos with $V$-guarded divisive overshoot skipping when $z \cdot b > V$, Pippenger frequent-subvector hub mining, and exponent-space exact Steiner optimization), and $t = M \pm c$ impure wrappers.
 - **Solver C (`shared`):** Four-probe latent hub mining (GCD/diff-GCD, CF ratio voting, integer LLL + simultaneous Diophantine approximation, shifted-root and $B_1$ intersections), directed arithmetic proximity graph, Chu-Liu/Edmonds Minimum Spanning Arborescence with greedy Steiner hub activation, and pool-aware beam decoding.
 - **Solver D (`independent`):** Multi-scale dictionary engineering ($K \in \{4, 10, 16, 22, 28\}$) reserving scratch slots, maximizing unique scale-weighted $F_2(P)$ log-bucket expansion plus Primitive D multi-target bridge votes, and entropy-preserving eviction when $\lvert P \rvert \ge 42$.
-- **Solver E (`mixed`):** Three-phase backbone-first co-synthesis resolving structured sub-clusters first, auditing the intermediate scale histogram, topping up independent tails selectively, and emitting interleaved diversification seeds.
+- **Solver E (`mixed`):** Three-phase backbone-first co-synthesis resolving structured sub-clusters first, preserving target priority ordering alongside a Backward Beam-Dictionary pass over `indep_targets`, topping up tails selectively, and emitting interleaved diversification seeds.
+- **Backward Beam-Dictionary (`beam_dict.rs`):** Constructs targets over an incremental 0/1-op dictionary `DynamicDict` maintaining $D = V \cup E_1(V)$ (tracking implicit $1 = v / v$ without binding it to a single parent), an ascending `d_sorted` index rebuilt once per committed target, a `1,048,576`-bit L1 presence bitset (`small_d_bits`), stratified bit-bucket `E1` compaction capped at `max_e1 = 120_000`, and non-FIFO utility/anchor eviction under `active_v_window`.
+  - Ranks partial beam states by entropy-rate cost $g + \max(\log_2(u)/R, 1.25)$ ($R \in [6.5, 9.5]$ bits/op) plus multi-need and optional full-$V$ reuse-span penalties (`span_weight`), advancing backward from each remaining target after draining `0`/`1`/`2`-op hits.
+  - Expands unresolved subgoals (`<= max_needs`) across five move families with `value_limit` ($V \le 10^{18}$) overshoot guards: (0) direct 1-op inverses, nearest `D` differences, `isqrt_u64`/`icbrt_u64` near-powers; (1) quotient-remainder splits $r = q \cdot m \pm \text{rem}$ for $q \in \{q_0 - 1, q_0, q_0 + 1\}$ and reverse division $r \cdot m$; (2) $O(\lvert D \rvert)$ two-pointer `D x D` product sweeps and binary-searched nearest products $\lvert r - X \cdot p \rvert$; (3) cached Pollard-Rho divisor tails near $\sqrt{r}$ on $r$ and small shifts $r \pm c$; and (4) $O(\lvert D \rvert)$ two-pointer `D + D` / `D - D` sweeps and $V \pm D$ search.
+  - `solve_beam_dict_portfolio` evaluates full-$V$ schedules (`R in {7.5, 8.0, 8.5}`) and steps down register-window caps `[112, 92, 76, 64, 54, 46, 40]` with `ProfileOrdered` fallback whenever full-$V$ exceeds 48 registers, while supporting deterministic seeded restarts (`--seed`, `--beam-restarts`).
+
+Across `slpebble-construct`, `DagBuilder::compact_entropy_pool` stratifies retained pool values across all populated bit-buckets while preserving roots, top-$k$ largest anchors, and top-$k$ hubs, preventing eviction of large ($> 2^{36}$) anchors, and `synthesize_value_safe` inserts quotient-remainder and Pollard-Rho decomposition ahead of binary Horner fallback. `fingerprint.rs` tightens `MultiplicativeGcd` ($g > 2^{10}$ or $g > \min(t_i, t_j)^{1/4}$) and `RationalRatio` ($10^{-6}$ tolerance) thresholds to prevent random 60-bit giant-component collapse.
 
 ## 3. Layer 2: Factorization-Augmented CPU and CUDA MITM
 

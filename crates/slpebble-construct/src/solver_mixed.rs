@@ -3,6 +3,7 @@
 use slpebble_core::{CandidateDag, Puzzle};
 use slpebble_mitm_cpu::{AffineScanner, FrontierScratch, TargetScratch};
 
+use crate::beam_dict::{BeamDictConfig, solve_beam_dict_into};
 use crate::builder::DagBuilder;
 use crate::fingerprint::{ClusterKind, PuzzleProfile};
 use crate::solver_indep::{solve_independent_into_ordered, solve_radix_subset_with};
@@ -100,6 +101,46 @@ pub fn solve_mixed_portfolio_with(
             scratch,
             tscratch,
         ));
+        let mut beam_builder = base_builder.clone();
+        let beam_cfg = BeamDictConfig {
+            beam_width: 32,
+            max_rounds: 12,
+            entropy_rate: 8.0,
+            active_v_window: None,
+            warm_seed: false,
+            factor_budget: 16,
+            tag: "solver_e_backbone_beam_dict",
+            ..BeamDictConfig::default()
+        };
+        if solve_beam_dict_into(
+            &indep_targets,
+            &mut beam_builder,
+            Some(profile),
+            &beam_cfg,
+            tscratch,
+        ) && beam_builder.finish_remaining_targets(38, scratch, tscratch)
+            && let Some(cand) = beam_builder.finalize("solver_e_backbone_beam_dict")
+        {
+            candidates.push(cand);
+        } else {
+            let mut win_builder = base_builder;
+            let win_cfg = BeamDictConfig {
+                active_v_window: Some(42),
+                tag: "solver_e_backbone_beam_win42",
+                ..beam_cfg
+            };
+            if solve_beam_dict_into(
+                &indep_targets,
+                &mut win_builder,
+                Some(profile),
+                &win_cfg,
+                tscratch,
+            ) && win_builder.finish_remaining_targets(38, scratch, tscratch)
+                && let Some(cand) = win_builder.finalize("solver_e_backbone_beam_win42")
+            {
+                candidates.push(cand);
+            }
+        }
     }
 
     candidates

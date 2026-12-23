@@ -291,7 +291,7 @@ impl ExactOrderOracle for PebbleOrderOracle {
 
 #[must_use]
 fn cand_score(cand: &CandidateDag) -> (usize, u8, u64) {
-    (cand.dag.op_count(), cand.peak_regs, cand.dag.bit_sum())
+    (cand.program.len(), cand.peak_regs, cand.dag.bit_sum())
 }
 
 fn ancestor_cone_edges(
@@ -342,12 +342,13 @@ fn ancestor_cone_edges(
 }
 
 /// Computes non-root Tarjan SCCs, adding upfront rank inequalities for small SCCs (`2 <= |C| <= scc_rank_limit`)
-/// and explicit 2-cycle exclusion bans for larger cyclic SCCs, plus valid rank hints for warm starts.
+/// bounded by `op_budget` and explicit 2-cycle exclusion bans for all cyclic SCCs, plus valid rank hints.
 fn add_scc_and_two_cycle_constraints(
     model: &mut ExactModel,
     hg: &UnionHypergraph,
     y_var: &[usize],
     scc_rank_limit: usize,
+    op_budget: usize,
     incumbent_topo_rank: Option<&[usize]>,
 ) {
     let n = hg.nodes.len();
@@ -378,7 +379,8 @@ fn add_scc_and_two_cycle_constraints(
         }
 
         if comp.len() <= scc_rank_limit {
-            let c_len = i64::try_from(comp.len()).unwrap_or(i64::MAX);
+            let c_len_usize = comp.len().min(op_budget.max(2)).max(2);
+            let c_len = i64::try_from(c_len_usize).unwrap_or(i64::MAX);
             let mut rank_var: HashMap<usize, usize> = HashMap::with_capacity(comp.len());
             let mut sorted_comp = comp.clone();
             if let Some(ranks) = incumbent_topo_rank {
@@ -411,32 +413,32 @@ fn add_scc_and_two_cycle_constraints(
                     model.add_le(terms, c_len - 1);
                 }
             }
-        } else {
-            // Ban all direct 2-cycles {u <-> v} upfront in giant SCCs.
-            let mut dir_edges: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
-            for &v in comp {
-                for &ei in &hg.nodes[v].in_edges {
-                    for &u in &hg.edges[ei].operands {
-                        if u != v && node_scc[u] == cid {
-                            dir_edges.entry((u, v)).or_default().push(ei);
-                        }
+        }
+
+        // Ban all direct 2-cycles {u <-> v} upfront in every non-trivial SCC.
+        let mut dir_edges: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+        for &v in comp {
+            for &ei in &hg.nodes[v].in_edges {
+                for &u in &hg.edges[ei].operands {
+                    if u != v && node_scc[u] == cid {
+                        dir_edges.entry((u, v)).or_default().push(ei);
                     }
                 }
             }
-            for (&(u, v), fwd_list) in &dir_edges {
-                if u < v
-                    && let Some(rev_list) = dir_edges.get(&(v, u))
-                {
-                    let mut terms: Vec<(usize, i64)> =
-                        Vec::with_capacity(fwd_list.len() + rev_list.len());
-                    for &ei in fwd_list {
-                        terms.push((y_var[ei], 1));
-                    }
-                    for &ei in rev_list {
-                        terms.push((y_var[ei], 1));
-                    }
-                    model.add_le(terms, 1);
+        }
+        for (&(u, v), fwd_list) in &dir_edges {
+            if u < v
+                && let Some(rev_list) = dir_edges.get(&(v, u))
+            {
+                let mut terms: Vec<(usize, i64)> =
+                    Vec::with_capacity(fwd_list.len() + rev_list.len());
+                for &ei in fwd_list {
+                    terms.push((y_var[ei], 1));
                 }
+                for &ei in rev_list {
+                    terms.push((y_var[ei], 1));
+                }
+                model.add_le(terms, 1);
             }
         }
     }
@@ -586,12 +588,15 @@ pub fn recombine_candidates(
     let mut last_status = SolveStatus::Optimal;
     let reported_nodes = hg1.nodes.len();
     let reported_edges = hg1.edges.len();
+    let req_targets = puzzle.required_targets();
+    let can_s2 = cfg.mine.include_reverse_edges && reported_nodes <= 2_000;
+    let can_s3 = req_targets.len() > cfg.cluster_window;
 
     if !hg1.target_nodes.is_empty() && !hg1.edges.is_empty() {
         let mut consensus = Vec::new();
         let apply_rins = candidates.len() >= 2
             && (hg1.nodes.len() > cfg.rins_node_threshold
-                || best_cand.dag.op_count() >= cfg.rins_op_threshold);
+                || best_cand.program.len() >= cfg.rins_op_threshold);
         if apply_rins {
             let mut common = candidates[0].dag.distinct_op_values();
             for c in &candidates[1..] {
@@ -601,16 +606,17 @@ pub fn recombine_candidates(
             consensus.extend(common);
             consensus.sort_unstable();
         }
-        let s1_deadline =
-            Instant::now() + Duration::from_secs_f64(cfg.time_limit_secs.max(0.1) * 0.45);
-        let out1 = solve_hypergraph_inner(
-            puzzle,
-            &hg1,
-            &best_cand,
-            &consensus,
-            cfg,
-            s1_deadline.min(total_deadline),
-        )?;
+        let rem_s1 = total_deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs_f64();
+        let s1_deadline = if !can_s2 && !can_s3 {
+            total_deadline
+        } else {
+            let s1_frac = if !can_s2 || !can_s3 { 0.65 } else { 0.50 };
+            (Instant::now() + Duration::from_secs_f64((rem_s1 * s1_frac).max(0.05)))
+                .min(total_deadline)
+        };
+        let out1 = solve_hypergraph_inner(puzzle, &hg1, &best_cand, &consensus, cfg, s1_deadline)?;
         total_cycle_cuts += out1.cycle_cuts;
         total_pebble_cuts += out1.pebble_cuts;
         cycle_exhausted |= out1.cycle_exhausted;
@@ -623,27 +629,28 @@ pub fn recombine_candidates(
 
     // Stage 2: Bidirectional Sub/Div + optional 1-node bridges on bounded hypergraphs.
     let rem_after_s1 = total_deadline.saturating_duration_since(Instant::now());
-    if rem_after_s1.as_secs_f64() >= 0.15
-        && cfg.mine.include_reverse_edges
-        && reported_nodes <= 2_000
-    {
+    if rem_after_s1.as_secs_f64() >= 0.10 && can_s2 {
         let stage2_mine = MineConfig {
             include_reverse_edges: true,
             enable_bridges: cfg.mine.enable_bridges && reported_nodes <= 800,
             ..cfg.mine
         };
-        let hg2 = UnionHypergraph::build(puzzle, &dag_refs, bridges, &stage2_mine);
+        let mut s2_dags = dag_refs.clone();
+        if stage_won != 0 {
+            s2_dags.push(&best_cand.dag);
+        }
+        let hg2 = UnionHypergraph::build(puzzle, &s2_dags, bridges, &stage2_mine);
         if !hg2.target_nodes.is_empty() && !hg2.edges.is_empty() {
-            let s2_deadline =
-                Instant::now() + Duration::from_secs_f64(cfg.time_limit_secs.max(0.1) * 0.25);
-            let out2 = solve_hypergraph_inner(
-                puzzle,
-                &hg2,
-                &best_cand,
-                &[],
-                cfg,
-                s2_deadline.min(total_deadline),
-            )?;
+            let rem_s2_avail = total_deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs_f64();
+            let s2_deadline = if can_s3 {
+                (Instant::now() + Duration::from_secs_f64((rem_s2_avail * 0.50).max(0.05)))
+                    .min(total_deadline)
+            } else {
+                total_deadline
+            };
+            let out2 = solve_hypergraph_inner(puzzle, &hg2, &best_cand, &[], cfg, s2_deadline)?;
             total_cycle_cuts += out2.cycle_cuts;
             total_pebble_cuts += out2.pebble_cuts;
             cycle_exhausted |= out2.cycle_exhausted;
@@ -656,9 +663,8 @@ pub fn recombine_candidates(
     }
 
     // Stage 3: Anchored overlapping target-cluster sub-hypergraph sweep for multi-target puzzles.
-    let req_targets = puzzle.required_targets();
     let rem_after_s2 = total_deadline.saturating_duration_since(Instant::now());
-    if rem_after_s2.as_secs_f64() >= 0.15 && req_targets.len() > cfg.cluster_window {
+    if rem_after_s2.as_secs_f64() >= 0.10 && can_s3 {
         let out3 =
             recombine_clustered(puzzle, &dag_refs, bridges, &best_cand, cfg, total_deadline)?;
         total_cycle_cuts += out3.cycle_cuts;
@@ -696,6 +702,21 @@ fn solve_hypergraph_inner(
 ) -> Result<RecombineOutcome, CpsatError> {
     let n = hg.nodes.len();
     let m = hg.edges.len();
+    let inc_ops = incumbent.program.len();
+    if inc_ops <= 1 {
+        return Ok(RecombineOutcome {
+            improved: false,
+            candidate: incumbent.clone(),
+            stage_won: 0,
+            cycle_exhausted: false,
+            cycle_cuts: 0,
+            pebble_cuts: 0,
+            hypergraph_nodes: n,
+            hypergraph_edges: m,
+            status: SolveStatus::Optimal,
+        });
+    }
+    let op_cutoff = inc_ops - 1;
 
     let mut model = ExactModel::new();
     let mut x_var = vec![None; n];
@@ -707,8 +728,10 @@ fn solve_hypergraph_inner(
     let y_var: Vec<usize> = (0..m).map(|_| model.add_binary()).collect();
 
     let obj_terms: Vec<(usize, i64)> = x_var.iter().flatten().map(|&xv| (xv, 1)).collect();
-    let inc_ops = i64::try_from(incumbent.dag.op_count()).unwrap_or(i64::MAX);
-    model.add_le(obj_terms.clone(), inc_ops);
+    model.add_le(
+        obj_terms.clone(),
+        i64::try_from(op_cutoff).unwrap_or(i64::MAX),
+    );
     model.set_objective(obj_terms);
 
     for &t in &hg.target_nodes {
@@ -717,6 +740,7 @@ fn solve_hypergraph_inner(
         }
     }
 
+    let mut is_rins_pinned = vec![false; n];
     for &val in consensus_vals {
         if let Some(v) = hg.node_of(val)
             && !hg.nodes[v].is_root
@@ -724,6 +748,7 @@ fn solve_hypergraph_inner(
             && let Some(xv) = x_var[v]
         {
             model.add_eq([(xv, 1)], 1);
+            is_rins_pinned[v] = true;
         }
     }
 
@@ -736,6 +761,12 @@ fn solve_hypergraph_inner(
                     hnode.in_edges.iter().map(|&ei| (y_var[ei], 1)).collect();
                 terms.push((xv, -1));
                 model.add_eq(terms, 0);
+            }
+            if !hnode.is_target && !is_rins_pinned[v] {
+                let mut out_terms: Vec<(usize, i64)> =
+                    hnode.out_edges.iter().map(|&ei| (y_var[ei], 1)).collect();
+                out_terms.push((xv, -1));
+                model.add_ge(out_terms, 0);
             }
         }
     }
@@ -768,6 +799,7 @@ fn solve_hypergraph_inner(
         hg,
         &y_var,
         cfg.scc_rank_limit,
+        op_cutoff,
         inc_info.as_ref().map(|(_, r)| r.as_slice()),
     );
 
@@ -801,7 +833,7 @@ fn solve_hypergraph_inner(
     let mut cycle_exhausted = false;
     let mut last_status = SolveStatus::Unknown;
 
-    for _pebble_round in 0..=cfg.max_pebble_cuts {
+    for pebble_round in 0..=cfg.max_pebble_cuts {
         if deadline
             .saturating_duration_since(Instant::now())
             .as_secs_f64()
@@ -818,10 +850,16 @@ fn solve_hypergraph_inner(
             if rem < 0.05 {
                 break;
             }
+            let rounds_left = (cfg.max_cycle_cuts + 1).saturating_sub(cycle_round).max(1) as f64;
+            let round_budget = (rem / rounds_left).max(0.05).min(rem);
+            let round_seed = (cfg
+                .seed
+                .wrapping_add((pebble_round * 31 + cycle_round * 7) as u32))
+                & 0x7FFF_FFFF;
             let solve_cfg = SolveConfig {
-                time_limit_secs: rem,
+                time_limit_secs: round_budget,
                 num_workers: cfg.num_workers,
-                seed: cfg.seed,
+                seed: round_seed,
             };
             let out = solve_with_choice(&cfg.backend, &model, &solve_cfg)?;
             last_status = out.status;
@@ -991,9 +1029,8 @@ fn recombine_clustered(
     }
 
     let step = cfg.cluster_stride.max(1);
-    let win = cfg.cluster_window.max(1);
-    let mut offset = 0usize;
-    let mut windows_run = 0usize;
+    let win = cfg.cluster_window.max(1).min(req.len());
+    let start_offset = ((cfg.seed as usize).wrapping_mul(step)) % req.len();
 
     let cluster_mine = MineConfig {
         max_mine_nodes: 2_500,
@@ -1003,15 +1040,18 @@ fn recombine_clustered(
         include_reverse_edges: cfg.mine.include_reverse_edges,
     };
 
-    while offset < req.len() && windows_run < cfg.max_cluster_windows {
+    for windows_run in 0..cfg.max_cluster_windows {
+        if windows_run * step >= req.len() {
+            break;
+        }
         let rem_total = total_deadline
             .saturating_duration_since(Instant::now())
             .as_secs_f64();
         if rem_total < 0.08 {
             break;
         }
-        let end = (offset + win).min(req.len());
-        let window_vec: Vec<u64> = req[offset..end].to_vec();
+        let offset = (start_offset + windows_run * step) % req.len();
+        let window_vec: Vec<u64> = (0..win).map(|k| req[(offset + k) % req.len()]).collect();
         let window_set: HashSet<u64> = window_vec.iter().copied().collect();
 
         // Non-descendant values of `window_set`: everything feeding targets outside `window_set`.
@@ -1043,11 +1083,13 @@ fn recombine_clustered(
             }
         }
 
+        let mut win_dags = dag_refs.to_vec();
+        win_dags.push(&best.dag);
         let sub_hg = UnionHypergraph::build_with_anchors(
             puzzle,
             &extra_anchors,
             Some(&window_vec),
-            dag_refs,
+            &win_dags,
             bridges,
             &cluster_mine,
         );
@@ -1072,12 +1114,6 @@ fn recombine_clustered(
                 best = sub_out.candidate;
             }
         }
-
-        if end == req.len() {
-            break;
-        }
-        offset += step;
-        windows_run += 1;
     }
 
     Ok(RecombineOutcome {
@@ -1103,6 +1139,28 @@ fn solve_hypergraph_sub(
 ) -> Result<RecombineOutcome, CpsatError> {
     let n = sub_hg.nodes.len();
     let m = sub_hg.edges.len();
+    let inc_non_outside_ops = incumbent
+        .dag
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|&(i, node)| !outside_needed[i] && matches!(node.kind, NodeKind::Op { .. }))
+        .count();
+    if inc_non_outside_ops == 0 {
+        return Ok(RecombineOutcome {
+            improved: false,
+            candidate: incumbent.clone(),
+            stage_won: 0,
+            cycle_exhausted: false,
+            cycle_cuts: 0,
+            pebble_cuts: 0,
+            hypergraph_nodes: n,
+            hypergraph_edges: m,
+            status: SolveStatus::Optimal,
+        });
+    }
+    let op_cutoff = inc_non_outside_ops - 1;
+
     let mut model = ExactModel::new();
     let mut x_var = vec![None; n];
     for (v, hnode) in sub_hg.nodes.iter().enumerate() {
@@ -1112,20 +1170,11 @@ fn solve_hypergraph_sub(
     }
     let y_var: Vec<usize> = (0..m).map(|_| model.add_binary()).collect();
 
-    let inc_non_outside_ops = incumbent
-        .dag
-        .nodes
-        .iter()
-        .enumerate()
-        .filter(|&(i, n)| !outside_needed[i] && matches!(n.kind, NodeKind::Op { .. }))
-        .count();
     let obj_terms: Vec<(usize, i64)> = x_var.iter().flatten().map(|&xv| (xv, 1)).collect();
-    if inc_non_outside_ops > 0 {
-        model.add_le(
-            obj_terms.clone(),
-            i64::try_from(inc_non_outside_ops).unwrap_or(i64::MAX),
-        );
-    }
+    model.add_le(
+        obj_terms.clone(),
+        i64::try_from(op_cutoff).unwrap_or(i64::MAX),
+    );
     model.set_objective(obj_terms);
 
     for &t in &sub_hg.target_nodes {
@@ -1142,6 +1191,12 @@ fn solve_hypergraph_sub(
                     hnode.in_edges.iter().map(|&ei| (y_var[ei], 1)).collect();
                 terms.push((xv, -1));
                 model.add_eq(terms, 0);
+            }
+            if !hnode.is_target {
+                let mut out_terms: Vec<(usize, i64)> =
+                    hnode.out_edges.iter().map(|&ei| (y_var[ei], 1)).collect();
+                out_terms.push((xv, -1));
+                model.add_ge(out_terms, 0);
             }
             let mut by_op: HashMap<usize, Vec<usize>> = HashMap::new();
             for &ei in &hnode.in_edges {
@@ -1168,6 +1223,7 @@ fn solve_hypergraph_sub(
         sub_hg,
         &y_var,
         cfg.scc_rank_limit.min(200),
+        op_cutoff,
         inc_info.as_ref().map(|(_, r)| r.as_slice()),
     );
 
@@ -1200,10 +1256,13 @@ fn solve_hypergraph_sub(
         if rem < 0.05 {
             break;
         }
+        let rounds_left = (cfg.max_cycle_cuts + 1).saturating_sub(cycle_round).max(1) as f64;
+        let round_budget = (rem / rounds_left).max(0.05).min(rem);
+        let round_seed = (cfg.seed.wrapping_add((cycle_round * 7) as u32)) & 0x7FFF_FFFF;
         let solve_cfg = SolveConfig {
-            time_limit_secs: rem,
+            time_limit_secs: round_budget,
             num_workers: cfg.num_workers,
-            seed: cfg.seed,
+            seed: round_seed,
         };
         let out = solve_with_choice(&cfg.backend, &model, &solve_cfg)?;
         last_status = out.status;
@@ -1239,6 +1298,7 @@ fn solve_hypergraph_sub(
             Ok(topo) => {
                 let mut merged = ValueDag::new();
                 let mut val_to_id: HashMap<u64, NodeId> = HashMap::new();
+                let mut node_to_id: Vec<Option<NodeId>> = vec![None; incumbent.dag.nodes.len()];
                 for (ri, &sv) in real_puzzle.starting_values.iter().enumerate() {
                     if !val_to_id.contains_key(&sv)
                         && let Ok(reg) = Reg::new(ri as u8)
@@ -1250,14 +1310,22 @@ fn solve_hypergraph_sub(
                     if !outside_needed[idx] {
                         continue;
                     }
-                    if let NodeKind::Op { op, left, right } = node.kind {
-                        let lv = incumbent.dag.nodes[left.index()].val;
-                        let rv = incumbent.dag.nodes[right.index()].val;
-                        if let (Some(&li), Some(&ri)) = (val_to_id.get(&lv), val_to_id.get(&rv))
-                            && !val_to_id.contains_key(&node.val)
-                        {
-                            let id = merged.push_op(node.val, op, li, ri);
-                            val_to_id.insert(node.val, id);
+                    match node.kind {
+                        NodeKind::Root { .. } => {
+                            node_to_id[idx] = val_to_id.get(&node.val).copied();
+                        }
+                        NodeKind::Op { op, left, right } => {
+                            let lv = incumbent.dag.nodes[left.index()].val;
+                            let rv = incumbent.dag.nodes[right.index()].val;
+                            let li =
+                                node_to_id[left.index()].or_else(|| val_to_id.get(&lv).copied());
+                            let ri =
+                                node_to_id[right.index()].or_else(|| val_to_id.get(&rv).copied());
+                            if let (Some(li), Some(ri)) = (li, ri) {
+                                let id = merged.push_op(node.val, op, li, ri);
+                                node_to_id[idx] = Some(id);
+                                val_to_id.entry(node.val).or_insert(id);
+                            }
                         }
                     }
                 }
@@ -1278,21 +1346,33 @@ fn solve_hypergraph_sub(
                         val_to_id.insert(sub_hg.nodes[v].val, id);
                     }
                 }
-                if canonicalize_pebble_safe(real_puzzle, &mut merged).is_ok()
-                    && let Ok((_, res)) =
-                        rematerialize_bottleneck(real_puzzle, &merged, None, DEFAULT_MAX_SPLITS)
-                    && let Some((program, peak_regs)) = res.into_program()
-                    && verify_program(real_puzzle, &program).is_ok()
-                {
-                    let cand = CandidateDag {
-                        dag: merged,
-                        program,
-                        peak_regs,
-                        provenance: "cpsat_cluster".to_owned(),
-                        discovery_cost_sec: 0.0,
-                    };
-                    if cand_score(&cand) < cand_score(&best_cand) {
-                        best_cand = cand;
+                merged.recompute_hashes();
+                if let Ok(mut pebble_res) = canonicalize_pebble_safe(real_puzzle, &mut merged) {
+                    let mut final_dag = merged;
+                    if !pebble_res.is_feasible()
+                        && let Ok((split_dag, split_res)) = rematerialize_bottleneck(
+                            real_puzzle,
+                            &final_dag,
+                            None,
+                            DEFAULT_MAX_SPLITS,
+                        )
+                    {
+                        final_dag = split_dag;
+                        pebble_res = split_res;
+                    }
+                    if let Some((program, peak_regs)) = pebble_res.into_program()
+                        && verify_program(real_puzzle, &program).is_ok()
+                    {
+                        let cand = CandidateDag {
+                            dag: final_dag,
+                            program,
+                            peak_regs,
+                            provenance: "cpsat_cluster".to_owned(),
+                            discovery_cost_sec: 0.0,
+                        };
+                        if cand_score(&cand) < cand_score(&best_cand) {
+                            best_cand = cand;
+                        }
                     }
                 }
                 break;

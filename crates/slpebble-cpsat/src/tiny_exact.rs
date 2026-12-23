@@ -33,8 +33,9 @@ pub fn solve_tiny_exact(
 
     // Seed multi-layer reachable ops up to `max_ops` BFS layers.
     for _layer in 0..max_ops.min(8) {
-        let cur_vals: Vec<(u64, slpebble_core::NodeId)> =
+        let mut cur_vals: Vec<(u64, slpebble_core::NodeId)> =
             node_by_val.iter().map(|(&v, &id)| (v, id)).collect();
+        cur_vals.sort_unstable_by_key(|&(v, _)| v);
         let mut added_any = false;
         for (ia, &(va, ida)) in cur_vals.iter().enumerate() {
             for &(vb, idb) in &cur_vals[ia..] {
@@ -71,7 +72,24 @@ pub fn solve_tiny_exact(
         enable_bridges: false,
         include_reverse_edges: true,
     };
-    let hg = UnionHypergraph::build(puzzle, &[&seed_dag], &[], &mine);
+    let mut unit_bridges = Vec::new();
+    if !puzzle.starting_values.contains(&1) {
+        let mut sorted_sv = puzzle.starting_values.clone();
+        sorted_sv.sort_unstable();
+        sorted_sv.dedup();
+        for sv in sorted_sv {
+            if sv > 1 && sv <= vl {
+                unit_bridges.push(slpebble_store::HypergraphBridge {
+                    op: Op::Div,
+                    left_val: sv,
+                    right_val: sv,
+                    result_val: 1,
+                    provenance: "tiny_unit".to_owned(),
+                });
+            }
+        }
+    }
+    let hg = UnionHypergraph::build(puzzle, &[&seed_dag], &unit_bridges, &mine);
     if hg.target_nodes.is_empty() || hg.edges.is_empty() {
         return None;
     }
@@ -167,6 +185,36 @@ pub fn solve_tiny_exact(
             }
         }
     }
+    for (cid, comp) in sccs.iter().enumerate() {
+        if comp.len() < 2 {
+            continue;
+        }
+        let mut dir_edges: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+        for &v in comp {
+            for &ei in &hg.nodes[v].in_edges {
+                for &u in &hg.edges[ei].operands {
+                    if u != v && node_scc[u] == cid {
+                        dir_edges.entry((u, v)).or_default().push(ei);
+                    }
+                }
+            }
+        }
+        for (&(u, v), fwd_list) in &dir_edges {
+            if u < v
+                && let Some(rev_list) = dir_edges.get(&(v, u))
+            {
+                let mut terms: Vec<(usize, i64)> =
+                    Vec::with_capacity(fwd_list.len() + rev_list.len());
+                for &ei in fwd_list {
+                    terms.push((y_var[ei], 1));
+                }
+                for &ei in rev_list {
+                    terms.push((y_var[ei], 1));
+                }
+                model.add_le(terms, 1);
+            }
+        }
+    }
 
     for _ in 0..16 {
         let out = solve_with_choice(backend, &model, cfg).ok()?;
@@ -200,13 +248,31 @@ pub fn solve_tiny_exact(
         match topo_or_cycles(n, &is_active, &preds) {
             Ok(order) => {
                 let dag = hg.build_value_dag(puzzle, &order, &selected).ok()?;
-                return Some((dag, out.status == SolveStatus::Optimal));
+                let pebble_ok = matches!(
+                    slpebble_pebble::schedule_tier1a_or_1b_unchecked(
+                        &dag,
+                        slpebble_pebble::DEFAULT_BEAM_WIDTH,
+                    ),
+                    Ok(res) if res.is_feasible()
+                );
+                return Some((
+                    dag,
+                    out.status == SolveStatus::Optimal && !hg.truncated && pebble_ok,
+                ));
             }
             Err(cycles) => {
                 for cyc in cycles {
                     let mut in_cyc = vec![false; n];
+                    let mut cyc_edges = Vec::with_capacity(cyc.len());
                     for &v in &cyc {
                         in_cyc[v] = true;
+                        if let Some(ei) = selected[v] {
+                            cyc_edges.push(y_var[ei]);
+                        }
+                    }
+                    if cyc_edges.len() >= 2 {
+                        let rhs = i64::try_from(cyc_edges.len() - 1).unwrap_or(i64::MAX);
+                        model.add_le(cyc_edges.into_iter().map(|yv| (yv, 1)), rhs);
                     }
                     let mut ext_edges = Vec::new();
                     for &v in &cyc {

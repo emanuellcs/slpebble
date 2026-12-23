@@ -7,7 +7,7 @@ use egg::{
     Analysis, Condition, CostFunction, DidMerge, EGraph, Extractor, Id, RecExpr, Rewrite, Runner,
     Subst, Var, define_language,
 };
-use hashbrown::HashSet;
+use hashbrown::{HashMap, HashSet};
 use slpebble_core::{CandidateDag, NodeKind, Op, Puzzle, ValueDag, checked_apply};
 use slpebble_mitm_cpu::{PathStep, U64BuildHasher};
 use slpebble_store::HypergraphBridge;
@@ -32,6 +32,18 @@ pub struct LegalValAnalysis {
     pub value_limit: u64,
     /// Precomputed context values in `I(K')` unified automatically to `SlpLang::Num(v)` for cost-0 sharing.
     pub known_ctx: Arc<HashSet<u64, U64BuildHasher>>,
+    /// Maps each novel positive intermediate value to an e-class representative for deduplication.
+    pub val_to_id: HashMap<u64, Id, U64BuildHasher>,
+}
+
+impl LegalValAnalysis {
+    fn with_ctx(value_limit: u64, known_ctx: Arc<HashSet<u64, U64BuildHasher>>) -> Self {
+        Self {
+            value_limit,
+            known_ctx,
+            val_to_id: HashMap::with_hasher(U64BuildHasher::default()),
+        }
+    }
 }
 
 impl Analysis<SlpLang> for LegalValAnalysis {
@@ -61,13 +73,23 @@ impl Analysis<SlpLang> for LegalValAnalysis {
     }
 
     fn modify(egraph: &mut EGraph<SlpLang, Self>, id: Id) {
-        if let Some(v) = egraph[id].data
-            && egraph.analysis.known_ctx.contains(&v)
-        {
-            let num_node = SlpLang::Num(v);
-            if !egraph[id].nodes.contains(&num_node) {
-                let nid = egraph.add(num_node);
-                egraph.union(id, nid);
+        if let Some(v) = egraph[id].data {
+            if egraph.analysis.known_ctx.contains(&v) {
+                let num_node = SlpLang::Num(v);
+                if !egraph[id].nodes.contains(&num_node) {
+                    let nid = egraph.add(num_node);
+                    egraph.union(id, nid);
+                }
+            } else if let Some(&prev) = egraph.analysis.val_to_id.get(&v) {
+                let p_find = egraph.find(prev);
+                let cur_find = egraph.find(id);
+                if p_find == cur_find {
+                    egraph.analysis.val_to_id.insert(v, p_find);
+                } else {
+                    egraph.union(cur_find, p_find);
+                }
+            } else {
+                egraph.analysis.val_to_id.insert(v, id);
             }
         }
     }
@@ -239,6 +261,18 @@ pub fn rewrite_subdag_egraph(
     target_subset: &[u64],
     allow_if_multi_instance: bool,
 ) -> EgraphOutcome {
+    rewrite_subdag_egraph_with(puzzle, dag, target_subset, allow_if_multi_instance, false)
+}
+
+/// Runs bounded value-guarded `egg` saturation, optionally permitting `+1` op uphill proposals.
+#[must_use]
+pub fn rewrite_subdag_egraph_with(
+    puzzle: &Puzzle,
+    dag: &ValueDag,
+    target_subset: &[u64],
+    allow_if_multi_instance: bool,
+    allow_uphill: bool,
+) -> EgraphOutcome {
     if dag.op_count() == 0 || (dag.multi_instance && !allow_if_multi_instance) {
         return EgraphOutcome {
             candidate: None,
@@ -295,12 +329,22 @@ pub fn rewrite_subdag_egraph(
     let has_unit = ctx_set.contains(&1);
     let known_ctx = Arc::new(ctx_set.clone());
 
-    let mut egraph = EGraph::new(LegalValAnalysis {
-        value_limit: puzzle.value_limit,
-        known_ctx: Arc::clone(&known_ctx),
-    });
+    let mut egraph = EGraph::new(LegalValAnalysis::with_ctx(
+        puzzle.value_limit,
+        Arc::clone(&known_ctx),
+    ));
     let mut node_to_eid: Vec<Option<Id>> = vec![None; dag.nodes.len()];
     let mut orig_edges: HashSet<(u8, u64, u64, u64)> = HashSet::with_capacity(dag.nodes.len());
+
+    let insert_canon_orig =
+        |orig: &mut HashSet<(u8, u64, u64, u64)>, op: Op, l: u64, r: u64, v: u64| {
+            let (cl, cr) = if op.is_commutative() && l > r {
+                (r, l)
+            } else {
+                (l, r)
+            };
+            orig.insert((op_code(op), cl, cr, v));
+        };
 
     for (idx, node) in dag.nodes.iter().enumerate() {
         if keep_mask[idx] {
@@ -310,23 +354,25 @@ pub fn rewrite_subdag_egraph(
                 node_to_eid[idx] = Some(egraph.add(SlpLang::Num(node.val)));
             }
             if let NodeKind::Op { op, left, right } = node.kind {
-                orig_edges.insert((
-                    op_code(op),
+                insert_canon_orig(
+                    &mut orig_edges,
+                    op,
                     dag.nodes[left.index()].val,
                     dag.nodes[right.index()].val,
                     node.val,
-                ));
+                );
             }
             continue;
         }
 
         if let NodeKind::Op { op, left, right } = node.kind {
-            orig_edges.insert((
-                op_code(op),
+            insert_canon_orig(
+                &mut orig_edges,
+                op,
                 dag.nodes[left.index()].val,
                 dag.nodes[right.index()].val,
                 node.val,
-            ));
+            );
             let Some(lid) = node_to_eid[left.index()] else {
                 return EgraphOutcome {
                     candidate: None,
@@ -366,58 +412,97 @@ pub fn rewrite_subdag_egraph(
 
     egraph.rebuild();
     let rules = build_guarded_rules(has_unit);
-    let mut runner: Runner<SlpLang, LegalValAnalysis, ()> = Runner::new(LegalValAnalysis {
-        value_limit: puzzle.value_limit,
-        known_ctx,
-    })
-    .with_egraph(egraph)
-    .with_node_limit(2_000)
-    .with_iter_limit(5)
-    .with_time_limit(Duration::from_millis(40));
+    let mut runner: Runner<SlpLang, LegalValAnalysis, ()> =
+        Runner::new(LegalValAnalysis::with_ctx(puzzle.value_limit, known_ctx))
+            .with_egraph(egraph)
+            .with_node_limit(2_000)
+            .with_iter_limit(5)
+            .with_time_limit(Duration::from_millis(40));
     runner.roots.extend(target_eids.iter().map(|&(_, eid)| eid));
     let runner = runner.run(&rules);
 
-    let bridges = collect_legal_bridges(&runner.egraph, &orig_edges, puzzle.value_limit);
-
-    let extractor = Extractor::new(
-        &runner.egraph,
-        LegalValCost {
-            context_vals: &runner.egraph.analysis.known_ctx,
-            value_limit: puzzle.value_limit,
-            egraph: &runner.egraph,
-        },
-    );
+    let mut extract_egraph = runner.egraph;
+    let bridges = collect_legal_bridges(&extract_egraph, &orig_edges, puzzle.value_limit);
 
     let mut steps = Vec::new();
     let mut built_vals: HashSet<u64, U64BuildHasher> = ctx_set;
+    let mut last_synced_vals = built_vals.clone();
     let mut ok = true;
-    for &(t_val, eid) in &target_eids {
-        let (cost, expr) = extractor.find_best(eid);
-        if cost >= INF_COST {
-            ok = false;
+    let mut next_idx = 0usize;
+    while next_idx < target_eids.len() {
+        let start_len = built_vals.len();
+        {
+            let extractor = Extractor::new(
+                &extract_egraph,
+                LegalValCost {
+                    context_vals: &last_synced_vals,
+                    value_limit: puzzle.value_limit,
+                    egraph: &extract_egraph,
+                },
+            );
+            while next_idx < target_eids.len() {
+                let (t_val, eid) = target_eids[next_idx];
+                next_idx += 1;
+                if built_vals.contains(&t_val) {
+                    continue;
+                }
+                let canon_eid = extract_egraph.find(eid);
+                let (cost, expr) = extractor.find_best(canon_eid);
+                if cost >= INF_COST {
+                    ok = false;
+                    break;
+                }
+                if let Some(root_eval) =
+                    emit_recexpr_steps(&expr, puzzle.value_limit, &mut built_vals, &mut steps)
+                    && root_eval == t_val
+                {
+                    if built_vals.len() > start_len && next_idx < target_eids.len() {
+                        break;
+                    }
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
             break;
         }
-        if let Some(root_eval) =
-            emit_recexpr_steps(&expr, puzzle.value_limit, &mut built_vals, &mut steps)
-            && root_eval == t_val
-        {
-            continue;
+        if built_vals.len() > last_synced_vals.len() && next_idx < target_eids.len() {
+            let mut unioned = false;
+            for &bv in &built_vals {
+                if !last_synced_vals.contains(&bv)
+                    && let Some(&existing_id) = extract_egraph.analysis.val_to_id.get(&bv)
+                {
+                    let cur = extract_egraph.find(existing_id);
+                    let num_node = SlpLang::Num(bv);
+                    if !extract_egraph[cur].nodes.contains(&num_node) {
+                        let nid = extract_egraph.add(num_node);
+                        extract_egraph.union(cur, nid);
+                        unioned = true;
+                    }
+                }
+            }
+            if unioned {
+                extract_egraph.rebuild();
+            }
+            last_synced_vals.clone_from(&built_vals);
         }
-        ok = false;
-        break;
     }
 
-    if !ok || steps.len() > cut_ops {
+    let max_steps_allowed = cut_ops + usize::from(allow_uphill);
+    if !ok || steps.len() > max_steps_allowed {
         return EgraphOutcome {
             candidate: None,
             bridges,
         };
     }
 
+    let max_total_ops = dag.op_count() + usize::from(allow_uphill);
     let candidate = analysis
         .splice_steps(puzzle, dag, &keep_mask, &steps)
         .and_then(|new_dag| finalize_candidate(puzzle, new_dag, "lns_egraph", 0.0))
-        .filter(|cand| cand.program.len() <= dag.op_count());
+        .filter(|cand| cand.program.len() <= max_total_ops);
 
     EgraphOutcome { candidate, bridges }
 }
@@ -544,22 +629,21 @@ pub fn saturate_and_extract_expr(
     let expr: RecExpr<SlpLang> = expr_str.parse().ok()?;
     let ctx_set: HashSet<u64, U64BuildHasher> = context_vals.iter().copied().collect();
     let known_ctx = Arc::new(ctx_set.clone());
-    let mut egraph = EGraph::new(LegalValAnalysis {
+    let mut egraph = EGraph::new(LegalValAnalysis::with_ctx(
         value_limit,
-        known_ctx: Arc::clone(&known_ctx),
-    });
+        Arc::clone(&known_ctx),
+    ));
     let init_root = egraph.add_expr(&expr);
     egraph.rebuild();
     let target_val = egraph[init_root].data?;
 
     let rules = build_guarded_rules(ctx_set.contains(&1));
-    let mut runner: Runner<SlpLang, LegalValAnalysis, ()> = Runner::new(LegalValAnalysis {
-        value_limit,
-        known_ctx,
-    })
-    .with_egraph(egraph)
-    .with_node_limit(2_000)
-    .with_iter_limit(5);
+    let mut runner: Runner<SlpLang, LegalValAnalysis, ()> =
+        Runner::new(LegalValAnalysis::with_ctx(value_limit, known_ctx))
+            .with_egraph(egraph)
+            .with_node_limit(2_000)
+            .with_iter_limit(5)
+            .with_time_limit(Duration::from_millis(40));
     runner.roots.push(init_root);
     let runner = runner.run(&rules);
     let root = runner.roots[0];

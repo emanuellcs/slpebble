@@ -1,5 +1,7 @@
 //! Structural health potential, Simulated Annealing plateau walker, and 3-wave memetic loop.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use hashbrown::HashSet;
@@ -13,7 +15,8 @@ use slpebble_store::HypergraphBridge;
 use crate::archive::EliteArchive;
 use crate::context::LnsWorkspace;
 use crate::ops::{
-    LnsOpKind, egraph_rewrite, hub_perturb, joint_cone_cut, prune_and_squeeze, window_order_beam,
+    LnsOpKind, egraph_rewrite_with, hub_perturb_with, joint_cone_cut_with, prune_and_squeeze,
+    window_order_beam_with,
 };
 
 /// Structural health tie-breaking potential Phi(G) for zero-delta Simulated Annealing walks.
@@ -83,6 +86,10 @@ pub struct MemeticConfig {
     pub seed: u64,
     /// Maximum discovered bridges retained per puzzle run.
     pub max_bridges: usize,
+    /// Optional external hard wall-clock deadline overriding wave budgets.
+    pub deadline: Option<Instant>,
+    /// Optional cooperative cancellation signal checked across SA bursts and waves.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for MemeticConfig {
@@ -99,6 +106,8 @@ impl Default for MemeticConfig {
             sa_t_min: 0.01,
             seed: 2026,
             max_bridges: 256,
+            deadline: None,
+            cancel: None,
         }
     }
 }
@@ -145,11 +154,28 @@ pub fn run_single_operator(
     rng: &mut Xoshiro256PlusPlus,
     ws: &mut LnsWorkspace,
 ) -> crate::ops::LnsMoveOutcome {
+    run_single_operator_with(puzzle, cand, op, scanner, rng, ws, false)
+}
+
+/// Runs a single named LNS operator, optionally allowing `+1` op uphill proposals.
+pub fn run_single_operator_with(
+    puzzle: &Puzzle,
+    cand: &CandidateDag,
+    op: LnsOpKind,
+    scanner: Option<&dyn AffineScanner>,
+    rng: &mut Xoshiro256PlusPlus,
+    ws: &mut LnsWorkspace,
+    allow_uphill: bool,
+) -> crate::ops::LnsMoveOutcome {
     match op {
-        LnsOpKind::JointConeCut => joint_cone_cut(puzzle, &cand.dag, rng, ws),
-        LnsOpKind::HubPerturb => hub_perturb(puzzle, &cand.dag, scanner, rng, ws),
-        LnsOpKind::WindowOrderBeam => window_order_beam(puzzle, &cand.dag, rng, ws),
-        LnsOpKind::EgraphRewrite => egraph_rewrite(puzzle, &cand.dag, rng),
+        LnsOpKind::JointConeCut => joint_cone_cut_with(puzzle, &cand.dag, rng, ws, allow_uphill),
+        LnsOpKind::HubPerturb => {
+            hub_perturb_with(puzzle, &cand.dag, scanner, rng, ws, allow_uphill)
+        }
+        LnsOpKind::WindowOrderBeam => {
+            window_order_beam_with(puzzle, &cand.dag, rng, ws, allow_uphill)
+        }
+        LnsOpKind::EgraphRewrite => egraph_rewrite_with(puzzle, &cand.dag, rng, allow_uphill),
         LnsOpKind::PruneAndSqueeze => prune_and_squeeze(puzzle, &cand.dag),
     }
 }
@@ -207,7 +233,12 @@ fn run_sa_burst(
     };
 
     let mut step = 0usize;
-    while Instant::now() < deadline && step < 48 {
+    let cancelled = |cfg: &MemeticConfig| {
+        cfg.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    };
+    while Instant::now() < deadline && !cancelled(cfg) && step < 48 {
         let op = if step < deterministic_seq.len() {
             deterministic_seq[step]
         } else if polish_only {
@@ -233,7 +264,8 @@ fn run_sa_burst(
         step += 1;
         attempted += 1;
 
-        let move_out = run_single_operator(puzzle, &current, op, scanner, &mut rng, ws);
+        let move_out =
+            run_single_operator_with(puzzle, &current, op, scanner, &mut rng, ws, !polish_only);
         bridges.extend(move_out.bridges);
 
         let Some(next_cand) = move_out.candidate else {
@@ -418,14 +450,22 @@ pub fn run_memetic(
         vec![0]
     };
 
-    let wave1_deadline = Instant::now() + wave1_dur;
+    let is_cancelled = || {
+        cfg.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+            || cfg.deadline.is_some_and(|dl| Instant::now() >= dl)
+    };
+    let clamp_deadline = |dl: Instant| cfg.deadline.map_or(dl, |ext| dl.min(ext));
+
+    let wave1_deadline = clamp_deadline(Instant::now() + wave1_dur);
     let per_seed_dur = wave1_dur / u32::try_from(seed_indices.len()).unwrap_or(1);
     for &si in &seed_indices {
         let now = Instant::now();
-        if now >= wave1_deadline {
+        if now >= wave1_deadline || is_cancelled() {
             break;
         }
-        let d = (now + per_seed_dur).min(wave1_deadline);
+        let d = clamp_deadline((now + per_seed_dur).min(wave1_deadline));
         let br = run_sa_burst(puzzle, &snap1.entries[si].cand, scanner, d, cfg, ws, false);
         for (i, w) in br.op_wins.iter().enumerate() {
             op_wins[i] += *w;
@@ -445,7 +485,11 @@ pub fn run_memetic(
 
     // Wave 2: Recombine diverse elites + harvested cross-bridges via exact hypergraph solver.
     let mut wave2_won = false;
-    if has_wave2 && archive.len() >= 2 {
+    let rem_w2_secs = cfg.deadline.map_or(cfg.recombine_time_secs, |dl| {
+        cfg.recombine_time_secs
+            .min(dl.saturating_duration_since(Instant::now()).as_secs_f64())
+    });
+    if has_wave2 && archive.len() >= 2 && !is_cancelled() && rem_w2_secs >= 0.05 {
         let before_w2_ops = archive.best().map_or(usize::MAX, |b| b.program.len());
         let snap2 = archive.snapshot();
         let elites = snap2.diverse_subset(cfg.max_recombine_elites);
@@ -456,9 +500,9 @@ pub fn run_memetic(
 
         let rec_cfg = RecombineConfig {
             backend: cfg.recombine_backend.clone(),
-            time_limit_secs: cfg.recombine_time_secs,
+            time_limit_secs: rem_w2_secs,
             num_workers: cfg.recombine_workers.max(1),
-            seed: u32::try_from(cfg.seed & 0xFFFF_FFFF).unwrap_or(42),
+            seed: u32::try_from(cfg.seed & 0x7FFF_FFFF).unwrap_or(42),
             ..RecombineConfig::default()
         };
         if let Ok(rec) = recombine_candidates(puzzle, &elites, &combined_bridges, &rec_cfg)
@@ -473,12 +517,12 @@ pub fn run_memetic(
     }
 
     // Wave 3: Focused polishing burst on updated incumbent if time remains or Wave 2 improved.
-    if has_wave2 && !polish_dur.is_zero() && (wave2_won || archive.len() >= 2) {
+    if has_wave2 && !polish_dur.is_zero() && !is_cancelled() && (wave2_won || archive.len() >= 2) {
         let snap3 = archive.snapshot();
         let best_now = snap3.best().expect("archive non-empty");
-        if best_now.program.len() > puzzle.trivial_lower_bound() {
-            let d = Instant::now() + polish_dur;
-            let br = run_sa_burst(puzzle, best_now, scanner, d, cfg, ws, true);
+        let w3_deadline = clamp_deadline(Instant::now() + polish_dur);
+        if best_now.program.len() > puzzle.trivial_lower_bound() && Instant::now() < w3_deadline {
+            let br = run_sa_burst(puzzle, best_now, scanner, w3_deadline, cfg, ws, true);
             for (i, w) in br.op_wins.iter().enumerate() {
                 op_wins[i] += *w;
             }

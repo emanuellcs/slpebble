@@ -1,10 +1,12 @@
 //! Layer 4 3-queue heterogeneous campaign dispatcher, single SQLite WAL writer, telemetry, and atomic rolling export.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -13,15 +15,18 @@ use hashbrown::HashMap;
 use rand::{RngExt, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use serde::Serialize;
-use slpebble_construct::{ConstructConfig, ConstructWorkspace, construct_portfolio_with};
+use slpebble_construct::{
+    ConstructConfig, ConstructWorkspace, compact_entropy_pool, construct_portfolio_with,
+};
 use slpebble_core::{CandidateDag, Op, Puzzle, checked_apply};
 use slpebble_cpsat::{BackendChoice, RecombineConfig, recombine_candidates};
 use slpebble_lns::{
-    LnsOpKind, LnsWorkspace, MemeticConfig, compute_cone_costs, hub_perturb, run_memetic,
-    run_single_operator,
+    LnsOpKind, LnsWorkspace, MAX_MITM_POOL, MemeticConfig, compute_cone_costs, hub_perturb_with,
+    materialize_from_scratch, run_memetic, run_single_operator,
 };
-use slpebble_mitm_cpu::{AffineScanner, FrontierScratch, build_frontiers};
-use slpebble_mitm_gpu::{CpuAffineScanner, select_hot_f3};
+use slpebble_mitm_cpu::{AffineScanner, FrontierScratch, PathStep, build_frontiers};
+use slpebble_mitm_gpu::{CpuAffineScanner, select_hot_f3_entries};
+use slpebble_pebble::{DEFAULT_BEAM_WIDTH, PebbleResult, schedule_tier1b};
 use slpebble_store::{BanditArmRow, HypergraphBridge, Store};
 use tracing::{info, warn};
 
@@ -31,9 +36,10 @@ use crate::bandit::{
 };
 use crate::bounds::{PuzzleFeatures, compute_hard_lb};
 use crate::calibrate::{CalibrationArtifact, calibrate_store};
-use crate::load_candidates_for_puzzle;
+use crate::{DeferredElite, load_candidates_with_deferred};
 
 const MAX_EDGE_ORIGINS_PER_PUZZLE: usize = 2_048;
+static STAGING_EXPORT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Configuration governing the continuous 3-queue adaptive campaign runner.
 #[derive(Clone, Debug)]
@@ -62,8 +68,12 @@ pub struct CampaignConfig {
     pub theta_fresh: f64,
     /// Novelty reheating decay time constant `tau_fresh` (in puzzle quanta).
     pub tau_fresh: f64,
-    /// Trigger an atomic rolling CSV export whenever this many net instructions are saved.
+    /// Trigger an atomic rolling CSV export whenever this many net instructions are saved
+    /// (used only when `export_interval_secs <= 0.0`).
     pub export_every_saved: usize,
+    /// Background timer interval in seconds for read-only WAL verified exports (`<= 0.0` falls back
+    /// to threshold mode using `export_every_saved`).
+    pub export_interval_secs: f64,
     /// Optional puzzles CSV path enabling external verifier checks on rolling exports.
     pub puzzles_csv: Option<PathBuf>,
     /// Target path for rolling verified `submission.csv` output.
@@ -96,6 +106,7 @@ impl Default for CampaignConfig {
             theta_fresh: 0.45,
             tau_fresh: 8.0,
             export_every_saved: 5,
+            export_interval_secs: 120.0,
             puzzles_csv: None,
             export_path: None,
             verify_bin: None,
@@ -166,8 +177,10 @@ struct WorkerJob {
     puzzle_idx: usize,
     arm: ArmKind,
     seed: u64,
+    deadline: Instant,
     puzzle: Puzzle,
     candidates: Vec<CandidateDag>,
+    deferred_elites: Vec<DeferredElite>,
     bridges: Vec<HypergraphBridge>,
 }
 
@@ -178,6 +191,7 @@ struct WorkerResult {
     best_cand: Option<CandidateDag>,
     extra_elites: Vec<CandidateDag>,
     bridges: Vec<HypergraphBridge>,
+    cancelled: bool,
 }
 
 const fn queue_idx(q: QueueKind) -> usize {
@@ -250,12 +264,85 @@ fn build_scanner(use_cuda: bool) -> (Arc<dyn AffineScanner + Send + Sync>, bool)
     (Arc::new(CpuAffineScanner::default()), false)
 }
 
+fn cancelled_worker_result(job: &WorkerJob) -> WorkerResult {
+    WorkerResult {
+        puzzle_idx: job.puzzle_idx,
+        arm: job.arm,
+        cost_quanta: 0.0,
+        best_cand: None,
+        extra_elites: Vec::new(),
+        bridges: Vec::new(),
+        cancelled: true,
+    }
+}
+
+fn hydrate_deferred_elites(
+    puzzle: &Puzzle,
+    deferred: &[DeferredElite],
+    candidates: &mut Vec<CandidateDag>,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) {
+    if deferred.is_empty() {
+        return;
+    }
+    let mut added = false;
+    for (dag, _prev_peak, provenance) in deferred {
+        if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+            break;
+        }
+        if let Ok(PebbleResult::Feasible { program, peak_regs }) =
+            schedule_tier1b(puzzle, dag, DEFAULT_BEAM_WIDTH)
+            && !candidates
+                .iter()
+                .any(|c| c.dag.edge_hash == dag.edge_hash && c.dag.op_count() == dag.op_count())
+        {
+            candidates.push(CandidateDag {
+                dag: dag.clone(),
+                program,
+                peak_regs,
+                provenance: provenance.clone(),
+                discovery_cost_sec: 0.0,
+            });
+            added = true;
+        }
+    }
+    if added {
+        candidates.sort_unstable_by_key(|c| (c.program.len(), c.peak_regs, c.dag.bit_sum()));
+    }
+}
+
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn coprime_stride(n: usize) -> usize {
+    if n <= 1 {
+        return 1;
+    }
+    for &s in &[7usize, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 1] {
+        if gcd_usize(s, n) == 1 {
+            return s;
+        }
+    }
+    1
+}
+
 fn execute_fast_job(
     job: &WorkerJob,
     scanner: &dyn AffineScanner,
     construct_ws: &mut ConstructWorkspace,
     lns_ws: &mut LnsWorkspace,
+    cancel: &AtomicBool,
 ) -> WorkerResult {
+    if cancel.load(Ordering::Acquire) || Instant::now() >= job.deadline {
+        return cancelled_worker_result(job);
+    }
     let start = Instant::now();
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(job.seed);
 
@@ -263,7 +350,7 @@ fn execute_fast_job(
         let ccfg = ConstructConfig {
             tiny_max_nodes: 300_000,
             enable_cross_family_portfolio: true,
-            seed: job.seed,
+            seed: job.seed | 1,
             beam_restarts: 1,
         };
         let out = construct_portfolio_with(&job.puzzle, Some(scanner), &ccfg, construct_ws);
@@ -276,8 +363,18 @@ fn execute_fast_job(
             best_cand,
             extra_elites,
             bridges: Vec::new(),
+            cancelled: false,
         };
     }
+
+    let mut candidates = job.candidates.clone();
+    hydrate_deferred_elites(
+        &job.puzzle,
+        &job.deferred_elites,
+        &mut candidates,
+        job.deadline,
+        cancel,
+    );
 
     let op = match job.arm {
         ArmKind::LnsHub => LnsOpKind::HubPerturb,
@@ -292,13 +389,16 @@ fn execute_fast_job(
     let mut bridges = Vec::new();
     let mut seen_hashes = HashSet::new();
 
-    for cand in job.candidates.iter().take(3) {
+    'outer: for cand in candidates.iter().take(3) {
         let trials = if op == LnsOpKind::PruneAndSqueeze {
             1
         } else {
             3
         };
         for _ in 0..trials {
+            if cancel.load(Ordering::Acquire) || Instant::now() >= job.deadline {
+                break 'outer;
+            }
             let mv = run_single_operator(&job.puzzle, cand, op, Some(scanner), &mut rng, lns_ws);
             bridges.extend(mv.bridges);
             if let Some(mut next_cand) = mv.candidate {
@@ -326,6 +426,7 @@ fn execute_fast_job(
         best_cand,
         extra_elites,
         bridges,
+        cancelled: false,
     }
 }
 
@@ -336,23 +437,43 @@ fn execute_heavy_job(
     max_elites: usize,
     scanner: &dyn AffineScanner,
     lns_ws: &mut LnsWorkspace,
+    cancel: &Arc<AtomicBool>,
 ) -> WorkerResult {
+    if cancel.load(Ordering::Acquire) || Instant::now() >= job.deadline {
+        return cancelled_worker_result(job);
+    }
     let start = Instant::now();
+    let mut candidates = job.candidates.clone();
+    hydrate_deferred_elites(
+        &job.puzzle,
+        &job.deferred_elites,
+        &mut candidates,
+        job.deadline,
+        cancel.as_ref(),
+    );
+
     if job.arm == ArmKind::Recombine {
-        let rcfg = RecombineConfig {
-            backend: backend.clone(),
-            time_limit_secs: 1.2,
-            num_workers: solver_workers.max(1),
-            seed: (job.seed & 0xFFFF_FFFF) as u32,
-            ..RecombineConfig::default()
-        };
-        let best_cand = if !job.candidates.is_empty()
-            && let Ok(out) = recombine_candidates(&job.puzzle, &job.candidates, &job.bridges, &rcfg)
-            && out.improved
-        {
-            let mut c = out.candidate;
-            ArmKind::Recombine.as_str().clone_into(&mut c.provenance);
-            Some(c)
+        let rem_secs = job
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs_f64();
+        let best_cand = if rem_secs >= 0.05 && !candidates.is_empty() {
+            let rcfg = RecombineConfig {
+                backend: backend.clone(),
+                time_limit_secs: rem_secs.min(1.2),
+                num_workers: solver_workers.max(1),
+                seed: (job.seed & 0x7FFF_FFFF) as u32,
+                ..RecombineConfig::default()
+            };
+            if let Ok(out) = recombine_candidates(&job.puzzle, &candidates, &job.bridges, &rcfg)
+                && out.improved
+            {
+                let mut c = out.candidate;
+                ArmKind::Recombine.as_str().clone_into(&mut c.provenance);
+                Some(c)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -364,19 +485,11 @@ fn execute_heavy_job(
             best_cand,
             extra_elites: extra,
             bridges: Vec::new(),
+            cancelled: false,
         };
     }
 
-    let mcfg = MemeticConfig {
-        lns_time_secs: 0.45,
-        recombine_time_secs: 0.35,
-        recombine_backend: backend.clone(),
-        recombine_workers: solver_workers.max(1),
-        max_recombine_elites: max_elites.max(2),
-        seed: job.seed,
-        ..MemeticConfig::default()
-    };
-    if job.candidates.is_empty() {
+    if candidates.is_empty() {
         return WorkerResult {
             puzzle_idx: job.puzzle_idx,
             arm: job.arm,
@@ -384,21 +497,44 @@ fn execute_heavy_job(
             best_cand: None,
             extra_elites: Vec::new(),
             bridges: Vec::new(),
+            cancelled: false,
         };
     }
+    let rem_secs = job
+        .deadline
+        .saturating_duration_since(Instant::now())
+        .as_secs_f64();
+    if rem_secs < 0.04 {
+        return cancelled_worker_result(job);
+    }
+    let lns_secs = (rem_secs * 0.56).min(0.45);
+    let recombine_secs = (rem_secs - lns_secs).clamp(0.0, 0.35);
+    let mcfg = MemeticConfig {
+        lns_time_secs: lns_secs,
+        recombine_time_secs: recombine_secs,
+        recombine_backend: backend.clone(),
+        recombine_workers: solver_workers.max(1),
+        max_recombine_elites: max_elites.max(2),
+        seed: job.seed,
+        deadline: Some(job.deadline),
+        cancel: Some(Arc::clone(cancel)),
+        ..MemeticConfig::default()
+    };
     let out = run_memetic(
         &job.puzzle,
-        &job.candidates,
+        &candidates,
         &job.bridges,
         Some(scanner),
         &mcfg,
         lns_ws,
     );
-    let mut best = out.best;
-    ArmKind::MemeticBurst
-        .as_str()
-        .clone_into(&mut best.provenance);
-    let best_cand = Some(best);
+    let best_cand = out.improved.then(|| {
+        let mut best = out.best;
+        ArmKind::MemeticBurst
+            .as_str()
+            .clone_into(&mut best.provenance);
+        best
+    });
     WorkerResult {
         puzzle_idx: job.puzzle_idx,
         arm: job.arm,
@@ -406,6 +542,21 @@ fn execute_heavy_job(
         best_cand,
         extra_elites: out.elites,
         bridges: out.bridges,
+        cancelled: false,
+    }
+}
+
+fn push_step_bridges(steps: &[PathStep], value_limit: u64, bridges: &mut Vec<HypergraphBridge>) {
+    for step in steps {
+        if checked_apply(step.op, step.left, step.right, value_limit) == Some(step.out) {
+            bridges.push(HypergraphBridge {
+                op: step.op,
+                left_val: step.left,
+                right_val: step.right,
+                result_val: step.out,
+                provenance: "affine_scan".to_owned(),
+            });
+        }
     }
 }
 
@@ -414,13 +565,27 @@ fn execute_gpu_job(
     scanner: &dyn AffineScanner,
     scratch: &mut FrontierScratch,
     lns_ws: &mut LnsWorkspace,
+    cancel: &AtomicBool,
 ) -> WorkerResult {
+    if cancel.load(Ordering::Acquire) || Instant::now() >= job.deadline {
+        return cancelled_worker_result(job);
+    }
     let start = Instant::now();
     let mut bridges = Vec::new();
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(job.seed);
     let req = job.puzzle.required_targets();
 
-    let Some(inc) = job.candidates.first() else {
+    let mut candidates = job.candidates.clone();
+    if candidates.is_empty() {
+        hydrate_deferred_elites(
+            &job.puzzle,
+            &job.deferred_elites,
+            &mut candidates,
+            job.deadline,
+            cancel,
+        );
+    }
+    let Some(inc) = candidates.first() else {
         return WorkerResult {
             puzzle_idx: job.puzzle_idx,
             arm: job.arm,
@@ -428,27 +593,45 @@ fn execute_gpu_job(
             best_cand: None,
             extra_elites: Vec::new(),
             bridges,
+            cancelled: false,
         };
     };
 
-    let mut pool: Vec<u64> = inc.dag.nodes.iter().map(|n| n.val).collect();
-    pool.sort_unstable();
-    pool.dedup();
-    if pool.len() > slpebble_lns::MAX_MITM_POOL {
-        pool.truncate(slpebble_lns::MAX_MITM_POOL);
-    }
+    let raw_pool: Vec<u64> = inc.dag.nodes.iter().map(|n| n.val).collect();
+    let pool = compact_entropy_pool(&raw_pool, job.puzzle.value_limit, MAX_MITM_POOL);
 
     build_frontiers(&pool, job.puzzle.value_limit, scratch);
     let f2_vals: Vec<u64> = scratch.f2.iter().take(65_536).map(|e| e.val).collect();
-    let u_cands = select_hot_f3(&pool, &scratch.f1, &scratch.f2, job.puzzle.value_limit, 128);
+    let hot_entries =
+        select_hot_f3_entries(&pool, &scratch.f1, &scratch.f2, job.puzzle.value_limit, 128);
+    let u_cands: Vec<u64> = hot_entries.iter().map(|e| e.val).collect();
+    let u_steps_map: HashMap<u64, &[PathStep]> = hot_entries
+        .iter()
+        .map(|e| (e.val, e.steps.as_slice()))
+        .collect();
     let hits = scanner.scan_affine(&u_cands, &f2_vals, &req, job.puzzle.value_limit, 16);
     let pool_set: HashSet<u64> = pool.iter().copied().collect();
+    let mut v_steps = Vec::with_capacity(4);
+    let mut w_steps = Vec::with_capacity(4);
 
     for h in hits {
         let Some(&t) = req.get(usize::from(h.target_idx)) else {
             continue;
         };
-        if let Some(prod) = checked_apply(Op::Mul, h.u_val, h.v_val, job.puzzle.value_limit) {
+        let Some(prod) = checked_apply(Op::Mul, h.u_val, h.v_val, job.puzzle.value_limit) else {
+            continue;
+        };
+        v_steps.clear();
+        if !materialize_from_scratch(scratch, h.v_val, &mut v_steps) {
+            continue;
+        }
+        let u_steps = u_steps_map.get(&h.u_val).copied().unwrap_or(&[]);
+        if h.exact_div {
+            if prod != t {
+                continue;
+            }
+            push_step_bridges(u_steps, job.puzzle.value_limit, &mut bridges);
+            push_step_bridges(&v_steps, job.puzzle.value_limit, &mut bridges);
             bridges.push(HypergraphBridge {
                 op: Op::Mul,
                 left_val: h.u_val,
@@ -456,29 +639,57 @@ fn execute_gpu_job(
                 result_val: prod,
                 provenance: "affine_scan".to_owned(),
             });
-            if !h.exact_div && h.w_val > 0 {
-                let tail_op = if h.add_w { Op::Add } else { Op::Sub };
-                if checked_apply(tail_op, prod, h.w_val, job.puzzle.value_limit) == Some(t)
-                    && (pool_set.contains(&h.w_val) || pool_set.contains(&t))
-                {
-                    bridges.push(HypergraphBridge {
-                        op: tail_op,
-                        left_val: prod,
-                        right_val: h.w_val,
-                        result_val: t,
-                        provenance: "affine_scan".to_owned(),
-                    });
-                }
-            }
+            continue;
         }
+        if h.w_val == 0 {
+            continue;
+        }
+        let tail_op = if h.add_w { Op::Add } else { Op::Sub };
+        if checked_apply(tail_op, prod, h.w_val, job.puzzle.value_limit) != Some(t) {
+            continue;
+        }
+        w_steps.clear();
+        let w_ok =
+            pool_set.contains(&h.w_val) || materialize_from_scratch(scratch, h.w_val, &mut w_steps);
+        if !w_ok {
+            continue;
+        }
+        push_step_bridges(u_steps, job.puzzle.value_limit, &mut bridges);
+        push_step_bridges(&v_steps, job.puzzle.value_limit, &mut bridges);
+        push_step_bridges(&w_steps, job.puzzle.value_limit, &mut bridges);
+        bridges.push(HypergraphBridge {
+            op: Op::Mul,
+            left_val: h.u_val,
+            right_val: h.v_val,
+            result_val: prod,
+            provenance: "affine_scan".to_owned(),
+        });
+        bridges.push(HypergraphBridge {
+            op: tail_op,
+            left_val: prod,
+            right_val: h.w_val,
+            result_val: t,
+            provenance: "affine_scan".to_owned(),
+        });
     }
 
-    let mv = hub_perturb(&job.puzzle, &inc.dag, Some(scanner), &mut rng, lns_ws);
-    bridges.extend(mv.bridges);
-    let best_cand = mv.candidate.map(|mut c| {
-        ArmKind::AffineScan.as_str().clone_into(&mut c.provenance);
-        c
-    });
+    let best_cand = if !cancel.load(Ordering::Acquire) && Instant::now() < job.deadline {
+        let mv = hub_perturb_with(
+            &job.puzzle,
+            &inc.dag,
+            Some(scanner),
+            &mut rng,
+            lns_ws,
+            false,
+        );
+        bridges.extend(mv.bridges);
+        mv.candidate.map(|mut c| {
+            ArmKind::AffineScan.as_str().clone_into(&mut c.provenance);
+            c
+        })
+    } else {
+        None
+    };
     let extra = best_cand.iter().cloned().collect();
 
     WorkerResult {
@@ -488,11 +699,45 @@ fn execute_gpu_job(
         best_cand,
         extra_elites: extra,
         bridges,
+        cancelled: false,
+    }
+}
+
+struct StagingFileGuard {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct StopExportGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for StopExportGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
     }
 }
 
 fn verified_atomic_export(store: &Store, out_path: &Path, cfg: &CampaignConfig) -> Result<usize> {
-    let staging = PathBuf::from(format!("{}.staging.csv", out_path.display()));
+    let mut staging_os = OsString::from(out_path.as_os_str());
+    let seq = STAGING_EXPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+    staging_os.push(format!(".staging.{}.{}.csv", std::process::id(), seq));
+    let staging = PathBuf::from(staging_os);
+    let mut guard = StagingFileGuard {
+        path: staging.clone(),
+        keep: false,
+    };
+
     let exp = store.export_submission_csv(&staging, cfg.practice)?;
 
     if let Some(ref vbin) = cfg.verify_bin {
@@ -543,6 +788,7 @@ fn verified_atomic_export(store: &Store, out_path: &Path, cfg: &CampaignConfig) 
     }
 
     fs::rename(&staging, out_path)?;
+    guard.keep = true;
     Ok(exp.total_ops)
 }
 
@@ -707,11 +953,17 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
     let mut bridges_added = 0usize;
     let mut exports_completed = 0usize;
     let mut saved_since_export = 0usize;
-
     let mut queue_jobs_arr = [0usize; 3];
     let mut arm_jobs_arr = [0usize; ArmKind::COUNT];
     let mut arm_wins_arr = [0usize; ArmKind::COUNT];
     let mut arm_credit_arr = [0.0f64; ArmKind::COUNT];
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let use_bg_export = cfg.export_path.is_some() && cfg.export_interval_secs > 0.0;
+    let saved_ops_atomic = Arc::new(AtomicUsize::new(0));
+    let last_exported_ops = Arc::new(AtomicUsize::new(0));
+    let exports_done_atomic = Arc::new(AtomicUsize::new(0));
+    let export_stop = Arc::new((Mutex::new(false), Condvar::new()));
 
     info!(
         puzzles = runtimes.len(),
@@ -722,19 +974,80 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
         heavy_n,
         gpu_n,
         cuda_active,
+        export_interval_secs = cfg.export_interval_secs,
         "starting 3-queue Thompson campaign"
     );
 
     std::thread::scope(|scope| -> Result<()> {
+        let _export_stop_guard = StopExportGuard(Arc::clone(&export_stop));
+        if use_bg_export && let Some(ref exp_path) = cfg.export_path {
+            let stop_pair = Arc::clone(&export_stop);
+            let saved_ctr = Arc::clone(&saved_ops_atomic);
+            let last_exp = Arc::clone(&last_exported_ops);
+            let exp_ctr = Arc::clone(&exports_done_atomic);
+            let exp_out = exp_path.clone();
+            let interval = Duration::from_secs_f64(cfg.export_interval_secs.max(0.5));
+            scope.spawn(move || {
+                let (lock, cvar) = &*stop_pair;
+                let Ok(mut stopped) = lock.lock() else {
+                    return;
+                };
+                while !*stopped {
+                    let (new_guard, _timed) = match cvar.wait_timeout(stopped, interval) {
+                        Ok(res) => res,
+                        Err(e) => e.into_inner(),
+                    };
+                    stopped = new_guard;
+                    if *stopped {
+                        break;
+                    }
+                    let cur = saved_ctr.load(Ordering::Acquire);
+                    let prev = last_exp.load(Ordering::Acquire);
+                    if cur > prev || !exp_out.exists() {
+                        drop(stopped);
+                        match Store::open_readonly(db_path)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|ro_store| verified_atomic_export(&ro_store, &exp_out, cfg))
+                        {
+                            Ok(written_ops) => {
+                                last_exp.store(cur, Ordering::Release);
+                                let cnt = exp_ctr.fetch_add(1, Ordering::Release) + 1;
+                                info!(
+                                    total_ops = written_ops,
+                                    exports_completed = cnt,
+                                    path = %exp_out.display(),
+                                    "verified background rolling CSV export committed"
+                                );
+                            }
+                            Err(err) => {
+                                warn!("background rolling export skipped/failed: {err}");
+                            }
+                        }
+                        stopped = match lock.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                    }
+                }
+            });
+        }
+
         for _ in 0..fast_n {
             let rx = fast_rx.clone();
             let tx = res_tx.clone();
             let sc = Arc::clone(&scanner);
+            let cancel_flag = Arc::clone(&cancel);
             scope.spawn(move || {
                 let mut c_ws = ConstructWorkspace::default();
                 let mut l_ws = LnsWorkspace::default();
                 while let Ok(job) = rx.recv() {
-                    let res = execute_fast_job(&job, sc.as_ref(), &mut c_ws, &mut l_ws);
+                    let res = execute_fast_job(
+                        &job,
+                        sc.as_ref(),
+                        &mut c_ws,
+                        &mut l_ws,
+                        cancel_flag.as_ref(),
+                    );
                     if tx.send(res).is_err() {
                         break;
                     }
@@ -749,10 +1062,19 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
             let backend = cfg.backend.clone();
             let sw = cfg.solver_workers;
             let me = cfg.max_elites;
+            let cancel_flag = Arc::clone(&cancel);
             scope.spawn(move || {
                 let mut l_ws = LnsWorkspace::default();
                 while let Ok(job) = rx.recv() {
-                    let res = execute_heavy_job(&job, &backend, sw, me, sc.as_ref(), &mut l_ws);
+                    let res = execute_heavy_job(
+                        &job,
+                        &backend,
+                        sw,
+                        me,
+                        sc.as_ref(),
+                        &mut l_ws,
+                        &cancel_flag,
+                    );
                     if tx.send(res).is_err() {
                         break;
                     }
@@ -764,11 +1086,18 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
             let rx = gpu_rx.clone();
             let tx = res_tx.clone();
             let sc = Arc::clone(&scanner);
+            let cancel_flag = Arc::clone(&cancel);
             scope.spawn(move || {
                 let mut scratch = FrontierScratch::default();
                 let mut l_ws = LnsWorkspace::default();
                 while let Ok(job) = rx.recv() {
-                    let res = execute_gpu_job(&job, sc.as_ref(), &mut scratch, &mut l_ws);
+                    let res = execute_gpu_job(
+                        &job,
+                        sc.as_ref(),
+                        &mut scratch,
+                        &mut l_ws,
+                        cancel_flag.as_ref(),
+                    );
                     if tx.send(res).is_err() {
                         break;
                     }
@@ -796,6 +1125,8 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
         let mut dirty_bandit: HashMap<(usize, usize), BanditArmRow> = HashMap::new();
         let mut last_flush = Instant::now();
         let mut last_tel = Instant::now();
+        let n_puz = runtimes.len();
+        let stride = coprime_stride(n_puz);
 
         loop {
             let now = Instant::now();
@@ -803,6 +1134,7 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
                 now >= deadline || cfg.stop_file.as_ref().is_some_and(|p| p.exists());
 
             if stop_requested {
+                cancel.store(true, Ordering::Release);
                 fast_tx_opt = None;
                 heavy_tx_opt = None;
                 gpu_tx_opt = None;
@@ -810,6 +1142,7 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
                     break;
                 }
             } else {
+                let mut dispatched_any_q = false;
                 for (q, cap) in [
                     (QueueKind::FastCpu, queue_cap[0]),
                     (QueueKind::HeavyCpu, queue_cap[1]),
@@ -817,14 +1150,12 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
                 ] {
                     let qi = queue_idx(q);
                     while in_flight_q[qi] < cap {
-                        // Sample top arm+puzzle pair for this queue across up to 64 sampled idle puzzles.
                         let mut best_pick: Option<(f64, usize, ArmKind)> = None;
-                        let n_puz = runtimes.len();
                         let scan_count = n_puz.min(96);
                         let offset = rng.random_range(0..n_puz);
 
                         for step in 0..scan_count {
-                            let idx = (offset + step * 7) % n_puz;
+                            let idx = (offset + step * stride) % n_puz;
                             let rt = &runtimes[idx];
                             if rt.in_flight {
                                 continue;
@@ -859,6 +1190,42 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
                             }
                         }
 
+                        if best_pick.is_none() && n_puz > scan_count {
+                            for (idx, rt) in runtimes.iter().enumerate() {
+                                if rt.in_flight {
+                                    continue;
+                                }
+                                let precond = PuzzlePrecond {
+                                    bkp_ops: rt.bkp_ops,
+                                    hard_lb: rt.hard_lb,
+                                    elite_count: rt.elite_count,
+                                    bridge_count: rt.bridge_count,
+                                    is_tiny: rt.is_tiny,
+                                    has_novel_since_recombine: rt.has_novel_since_recombine,
+                                };
+                                let headroom_gap = if rt.bkp_ops == usize::MAX {
+                                    10.0
+                                } else {
+                                    ((rt.bkp_ops as f64) - rt.ach_floor).max(0.5)
+                                };
+                                for arm in ArmKind::ALL {
+                                    if arm.queue() != q || !check_precondition(arm, &precond) {
+                                        continue;
+                                    }
+                                    let s = rt.arms[arm.index()].sample_score(
+                                        &mut rng,
+                                        rt.puzzle_clock,
+                                        headroom_gap,
+                                        cfg.theta_fresh,
+                                        cfg.tau_fresh,
+                                    );
+                                    if best_pick.is_none_or(|(bs, _, _)| s > bs) {
+                                        best_pick = Some((s, idx, arm));
+                                    }
+                                }
+                            }
+                        }
+
                         let Some((_, idx, arm)) = best_pick else {
                             break;
                         };
@@ -867,19 +1234,29 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
                         } else {
                             2
                         };
-                        let (candidates, bridges, _, _) = load_candidates_for_puzzle(
-                            &store,
-                            &runtimes[idx].puzzle,
-                            max_elites_load,
-                        )?;
+                        let (candidates, deferred_elites, bridges, _, _) =
+                            load_candidates_with_deferred(
+                                &store,
+                                &runtimes[idx].puzzle,
+                                max_elites_load,
+                            )?;
 
                         job_seq = job_seq.wrapping_add(1);
+                        let job_budget_secs = match q {
+                            QueueKind::FastCpu | QueueKind::Gpu => 1.5,
+                            QueueKind::HeavyCpu => 2.5,
+                        };
+                        let job_deadline = (Instant::now()
+                            + Duration::from_secs_f64(job_budget_secs))
+                        .min(deadline);
                         let job = WorkerJob {
                             puzzle_idx: idx,
                             arm,
                             seed: cfg.seed ^ job_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                            deadline: job_deadline,
                             puzzle: runtimes[idx].puzzle.clone(),
                             candidates,
+                            deferred_elites,
                             bridges,
                         };
                         let sent = match q {
@@ -898,7 +1275,26 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
                         }
                         runtimes[idx].in_flight = true;
                         in_flight_q[qi] += 1;
+                        dispatched_any_q = true;
                     }
+                }
+                if !dispatched_any_q
+                    && in_flight_q.iter().sum::<usize>() == 0
+                    && runtimes.iter().all(|rt| {
+                        let pre = PuzzlePrecond {
+                            bkp_ops: rt.bkp_ops,
+                            hard_lb: rt.hard_lb,
+                            elite_count: rt.elite_count,
+                            bridge_count: rt.bridge_count,
+                            is_tiny: rt.is_tiny,
+                            has_novel_since_recombine: rt.has_novel_since_recombine,
+                        };
+                        rt.bkp_ops <= rt.hard_lb
+                            || !ArmKind::ALL.iter().any(|&a| check_precondition(a, &pre))
+                    })
+                {
+                    info!("all puzzles saturated or no eligible arms remaining; exiting early");
+                    break;
                 }
             }
 
@@ -924,12 +1320,16 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
             for res in batch {
                 let qi = queue_idx(res.arm.queue());
                 in_flight_q[qi] = in_flight_q[qi].saturating_sub(1);
-                jobs_completed += 1;
-                queue_jobs_arr[qi] += 1;
-                arm_jobs_arr[res.arm.index()] += 1;
 
                 let rt = &mut runtimes[res.puzzle_idx];
                 rt.in_flight = false;
+                if res.cancelled {
+                    continue;
+                }
+
+                jobs_completed += 1;
+                queue_jobs_arr[qi] += 1;
+                arm_jobs_arr[res.arm.index()] += 1;
                 rt.puzzle_clock += res.cost_quanta;
 
                 let mut novelty_discovered = false;
@@ -942,10 +1342,18 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
                         let new_peak = best.peak_regs;
                         rt.bkp_ops = new_ops;
                         rt.peak_regs = new_peak;
-                        if prev_ops != usize::MAX && new_ops < prev_ops {
+                        if prev_ops == usize::MAX {
+                            current_total_ops = current_total_ops.saturating_add(new_ops);
+                            saved_since_export += 1;
+                            saved_ops_atomic.fetch_add(1, Ordering::Release);
+                            jobs_improved += 1;
+                            arm_wins_arr[res.arm.index()] += 1;
+                            any_saved_now = true;
+                        } else if new_ops < prev_ops {
                             delta_l = prev_ops - new_ops;
                             current_total_ops = current_total_ops.saturating_sub(delta_l);
                             saved_since_export += delta_l;
+                            saved_ops_atomic.fetch_add(delta_l, Ordering::Release);
                             jobs_improved += 1;
                             arm_wins_arr[res.arm.index()] += 1;
                             any_saved_now = true;
@@ -1001,6 +1409,11 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
                         rt.arms[ArmKind::Recombine.index()]
                             .to_row(&rt.puzzle.id, ArmKind::Recombine),
                     );
+                    dirty_bandit.insert(
+                        (res.puzzle_idx, ArmKind::MemeticBurst.index()),
+                        rt.arms[ArmKind::MemeticBurst.index()]
+                            .to_row(&rt.puzzle.id, ArmKind::MemeticBurst),
+                    );
                 }
 
                 if delta_l > 0
@@ -1044,11 +1457,15 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
                 last_flush = Instant::now();
             }
 
-            if let Some(ref exp_path) = cfg.export_path
+            if !use_bg_export
+                && let Some(ref exp_path) = cfg.export_path
                 && saved_since_export >= cfg.export_every_saved.max(1)
             {
                 let written_ops = verified_atomic_export(&store, exp_path, cfg)?;
                 exports_completed += 1;
+                exports_done_atomic.fetch_add(1, Ordering::Release);
+                last_exported_ops
+                    .store(saved_ops_atomic.load(Ordering::Acquire), Ordering::Release);
                 saved_since_export = 0;
                 info!(
                     total_ops = written_ops,
@@ -1059,6 +1476,11 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
             }
 
             if last_tel.elapsed() >= Duration::from_secs(15) {
+                let exp_cnt = if use_bg_export {
+                    exports_done_atomic.load(Ordering::Acquire)
+                } else {
+                    exports_completed
+                };
                 let tel = build_telemetry(
                     start.elapsed().as_secs_f64(),
                     current_total_ops,
@@ -1069,7 +1491,7 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
                     jobs_improved,
                     elites_added,
                     bridges_added,
-                    exports_completed,
+                    exp_cnt,
                     cuda_active,
                     &queue_jobs_arr,
                     &arm_jobs_arr,
@@ -1100,8 +1522,13 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
         Ok(())
     })?;
 
+    if use_bg_export {
+        exports_completed = exports_done_atomic.load(Ordering::Acquire);
+    }
+    let has_unexported_saves =
+        saved_ops_atomic.load(Ordering::Acquire) > last_exported_ops.load(Ordering::Acquire);
     if let Some(ref exp_path) = cfg.export_path
-        && (saved_since_export > 0 || !exp_path.exists())
+        && (has_unexported_saves || !exp_path.exists())
     {
         let _ = verified_atomic_export(&store, exp_path, cfg)?;
         exports_completed += 1;
@@ -1198,5 +1625,23 @@ fn build_telemetry(
         arm_jobs,
         arm_wins,
         arm_credit_sum,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coprime_stride_avoids_aliasing_for_all_partition_sizes() {
+        assert_eq!(coprime_stride(1), 1);
+        assert_eq!(coprime_stride(7), 11);
+        assert_eq!(coprime_stride(14), 11);
+        assert_eq!(coprime_stride(105), 11);
+        assert_eq!(coprime_stride(7 * 11 * 13), 17);
+        for n in 1..=2_000 {
+            let s = coprime_stride(n);
+            assert_eq!(gcd_usize(s, n), 1, "stride {s} not coprime to {n}");
+        }
     }
 }

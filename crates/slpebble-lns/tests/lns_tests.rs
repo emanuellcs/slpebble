@@ -6,9 +6,10 @@ use slpebble_core::{
     verify_dag, verify_program,
 };
 use slpebble_lns::{
-    EliteArchive, LnsOpKind, LnsWorkspace, MemeticConfig, egraph_rewrite, finalize_candidate,
-    hub_perturb, joint_cone_cut, prune_and_squeeze, run_memetic, run_single_operator,
-    saturate_and_extract_expr, window_order_beam,
+    EliteArchive, LnsOpKind, LnsWorkspace, MemeticConfig, compute_cone_costs, egraph_rewrite,
+    finalize_candidate, hub_perturb, joint_cone_cut, prune_and_squeeze, rewrite_subdag_egraph,
+    rewrite_subdag_egraph_with, run_memetic, run_single_operator, saturate_and_extract_expr,
+    window_order_beam, window_order_beam_with,
 };
 use slpebble_pebble::{DEFAULT_MAX_SPLITS, rematerialize_bottleneck};
 
@@ -413,4 +414,175 @@ proptest! {
         verify_dag(&puzzle, &mem.best.dag).expect("memetic valid DAG");
         verify_program(&puzzle, &mem.best.program).expect("memetic valid program");
     }
+}
+
+#[test]
+fn lns_uphill_egraph_intermediate_zeroing_and_archive_invariants() {
+    // 1. E-graph: commutative orig_edges canonicalization, novel equal intermediate merging,
+    // and zero marginal cost for emitted intermediates.
+    let puzzle_eg = Puzzle {
+        id: "eg_pr4".to_owned(),
+        starting_values: vec![3, 5, 7],
+        targets: vec![31, 120],
+        value_limit: 500,
+        registers: 48,
+    };
+    let (mut dag_eg, map_eg) = ValueDag::with_roots(&puzzle_eg);
+    // Target 120 via (3 + 5) * 3 * 5 -> 8, 24_a, 120.
+    // Target 31 via ((5 * 3) + (3 * 3)) + 7 -> 15, 9, 24_b, 31 (two distinct trees yielding 24!).
+    let n8 = dag_eg.push_op(8, Op::Add, map_eg[&5], map_eg[&3]);
+    let n24_a = dag_eg.push_op(24, Op::Mul, n8, map_eg[&3]);
+    let _t120 = dag_eg.push_op(120, Op::Mul, n24_a, map_eg[&5]);
+    let n15 = dag_eg.push_op(15, Op::Mul, map_eg[&5], map_eg[&3]);
+    let n9 = dag_eg.push_op(9, Op::Mul, map_eg[&3], map_eg[&3]);
+    let n24_b = dag_eg.push_op(24, Op::Add, n15, n9);
+    let _t31 = dag_eg.push_op(31, Op::Add, n24_b, map_eg[&7]);
+    dag_eg.recompute_hashes();
+    let eg_out = rewrite_subdag_egraph(&puzzle_eg, &dag_eg, &puzzle_eg.targets, true);
+    let eg_cand = eg_out
+        .candidate
+        .expect("egraph merges novel intermediate 24");
+    assert!(eg_cand.program.len() <= 4);
+    assert!(
+        !eg_out
+            .bridges
+            .iter()
+            .any(|b| b.op == Op::Add && b.left_val == 3 && b.right_val == 5 && b.result_val == 8),
+        "canonicalized commutative orig_edges must not re-emit 3+5=8 as bridge"
+    );
+
+    // 2. Uphill allowance gating (`allow_uphill = true` permits +1 step while `false` rejects).
+    let puzzle_up = Puzzle {
+        id: "uphill_gate".to_owned(),
+        starting_values: vec![3, 5, 11, 17],
+        targets: vec![60, 66],
+        value_limit: 500,
+        registers: 48,
+    };
+    let cand_up = build_cand_from_steps(
+        &puzzle_up,
+        &[
+            (Op::Mul, 5, 11, 55),
+            (Op::Add, 55, 5, 60),
+            (Op::Add, 55, 11, 66),
+        ],
+        "up_init",
+    );
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
+    let mut ws = LnsWorkspace::default();
+    let no_up = window_order_beam_with(&puzzle_up, &cand_up.dag, &mut rng, &mut ws, false);
+    let yes_up = window_order_beam_with(&puzzle_up, &cand_up.dag, &mut rng, &mut ws, true);
+    let c_yes = yes_up
+        .candidate
+        .expect("allow_uphill=true should allow 4-op window rebuild when MITM misses 55");
+    assert_eq!(c_yes.program.len(), cand_up.program.len() + 1);
+    assert!(
+        no_up.candidate.is_none(),
+        "allow_uphill=false must reject +1 op proposal"
+    );
+    let eg_no_up = rewrite_subdag_egraph_with(&puzzle_up, &cand_up.dag, &[], false, false);
+    if let Some(c) = eg_no_up.candidate {
+        assert!(c.program.len() <= cand_up.program.len());
+    }
+
+    // 3. EliteArchive: quality ceiling, no generation bump on immediate eviction, and empty-DAG cone cost.
+    let empty_dag = ValueDag::new();
+    let empty_cones = compute_cone_costs(&puzzle_up.targets, &empty_dag);
+    assert_eq!(empty_cones, vec![u16::MAX, u16::MAX]);
+
+    let p_arch = Puzzle {
+        id: "arch_pr4".to_owned(),
+        starting_values: vec![2],
+        targets: vec![32],
+        value_limit: 1_000,
+        registers: 48,
+    };
+    let best_arch = build_cand_from_steps(
+        &p_arch,
+        &[
+            (Op::Mul, 2, 2, 4),
+            (Op::Mul, 4, 2, 8),
+            (Op::Mul, 8, 2, 16),
+            (Op::Mul, 16, 2, 32),
+        ],
+        "best",
+    );
+    let mut worse_steps = vec![(Op::Add, 2, 2, 4)];
+    let mut acc = 4u64;
+    for _ in 0..14 {
+        worse_steps.push((Op::Add, acc, 2, acc + 2));
+        acc += 2;
+    }
+    let very_worse = build_cand_from_steps(&p_arch, &worse_steps, "worse");
+    assert_eq!(very_worse.program.len(), 15);
+
+    let mut arch = EliteArchive::new(&p_arch, 4, 0.99);
+    assert!(arch.insert(best_arch));
+    let c5 = build_cand_from_steps(
+        &p_arch,
+        &[
+            (Op::Add, 2, 2, 4),
+            (Op::Add, 4, 2, 6),
+            (Op::Add, 6, 2, 8),
+            (Op::Mul, 8, 2, 16),
+            (Op::Mul, 16, 2, 32),
+        ],
+        "c5",
+    );
+    let c6 = build_cand_from_steps(
+        &p_arch,
+        &[
+            (Op::Add, 2, 2, 4),
+            (Op::Add, 4, 2, 6),
+            (Op::Add, 6, 2, 8),
+            (Op::Add, 8, 2, 10),
+            (Op::Add, 10, 6, 16),
+            (Op::Mul, 16, 2, 32),
+        ],
+        "c6",
+    );
+    let c7 = build_cand_from_steps(
+        &p_arch,
+        &[
+            (Op::Add, 2, 2, 4),
+            (Op::Add, 4, 2, 6),
+            (Op::Add, 6, 2, 8),
+            (Op::Add, 8, 2, 10),
+            (Op::Add, 10, 2, 12),
+            (Op::Add, 12, 4, 16),
+            (Op::Mul, 16, 2, 32),
+        ],
+        "c7",
+    );
+    let c8 = build_cand_from_steps(
+        &p_arch,
+        &[
+            (Op::Add, 2, 2, 4),
+            (Op::Add, 4, 2, 6),
+            (Op::Add, 6, 2, 8),
+            (Op::Add, 8, 2, 10),
+            (Op::Add, 10, 2, 12),
+            (Op::Add, 12, 2, 14),
+            (Op::Add, 14, 2, 16),
+            (Op::Mul, 16, 2, 32),
+        ],
+        "c8",
+    );
+    assert!(arch.insert(c5));
+    assert!(arch.insert(c6));
+    assert!(arch.insert(c7));
+    let gen_full = arch.generation();
+    assert!(
+        !arch.insert(very_worse),
+        "candidate exceeding quality ceiling (15 > 4 + 1 + 8) must be rejected once archive is full"
+    );
+    assert_eq!(arch.generation(), gen_full);
+
+    // Within quality ceiling (8 <= 13), but worst non-protected entry -> immediately evicted,
+    // returning false without advancing generation.
+    assert!(
+        !arch.insert(c8),
+        "immediately evicted elite must return false and not advance generation"
+    );
+    assert_eq!(arch.generation(), gen_full);
 }

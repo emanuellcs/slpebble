@@ -17,16 +17,16 @@ use slpebble_construct::{
     ConstructConfig, ConstructOutput, ConstructWorkspace, build_baseline_candidate,
     construct_portfolio_with,
 };
+use slpebble_core::zobrist::splitmix64;
 use slpebble_core::{
-    CandidateDag, DesignTier, Family, LinearProgram, Puzzle, lift_program_to_dag,
+    CandidateDag, DesignTier, Family, LinearProgram, Puzzle, ValueDag, lift_program_to_dag,
     load_practice_puzzles_csv, load_puzzles_csv, load_submission_csv, verify_program,
 };
 use slpebble_cpsat::{BackendChoice, RecombineConfig, recombine_candidates};
 use slpebble_lns::{LnsWorkspace, MemeticConfig, run_memetic};
 use slpebble_mitm_gpu::CpuAffineScanner;
 use slpebble_pebble::{
-    DEFAULT_MAX_SPLITS, PebbleResult, canonicalize_pebble_safe, rematerialize_bottleneck,
-    schedule_tier1a,
+    PebbleResult, canonicalize_pebble_safe, schedule_tier1a, schedule_tier1a_unchecked,
 };
 use slpebble_store::Store;
 
@@ -510,25 +510,35 @@ struct RecombineTaskOutput {
     candidate: Option<CandidateDag>,
 }
 
-fn load_candidates_for_puzzle(
-    store: &Store,
-    puzzle: &Puzzle,
-    max_elites: usize,
-) -> Result<(
+/// Fast-path candidate bundle returned for worker hydration without blocking the dispatcher.
+pub type DeferredElite = (ValueDag, u8, String);
+
+/// Return tuple for [`load_candidates_with_deferred`]: hydrated candidates, deferred elites,
+/// bridges, best-known op count, and best-known peak register pressure.
+pub type LoadedDeferredCandidates = (
     Vec<CandidateDag>,
+    Vec<DeferredElite>,
     Vec<slpebble_store::HypergraphBridge>,
     usize,
     u8,
-)> {
+);
+
+/// Loads BKP + archived elites for `puzzle` without running slow Tier 2B rematerialization on the caller thread,
+/// sorting before deduplication and returning any non-Tier-1A elites for background worker hydration.
+pub fn load_candidates_with_deferred(
+    store: &Store,
+    puzzle: &Puzzle,
+    max_elites: usize,
+) -> Result<LoadedDeferredCandidates> {
     let bkp_opt = store.load_bkp(&puzzle.id)?;
     let elites = store.load_elites(&puzzle.id, max_elites)?;
     let bridges = store.load_bridges(&puzzle.id)?;
 
     let mut candidates = Vec::with_capacity(elites.len() + 1);
+    let mut deferred = Vec::new();
     if let Some((prog, peak)) = bkp_opt.as_ref()
-        && let Ok(mut dag) = lift_program_to_dag(puzzle, prog)
+        && let Ok(dag) = lift_program_to_dag(puzzle, prog)
     {
-        let _ = dag.canonicalize(puzzle);
         candidates.push(CandidateDag {
             dag,
             program: prog.clone(),
@@ -538,26 +548,44 @@ fn load_candidates_for_puzzle(
         });
     }
     for e in elites {
-        if let Ok((dag, res)) = rematerialize_bottleneck(puzzle, &e.dag, None, DEFAULT_MAX_SPLITS)
-            && let Some((program, peak_regs)) = res.into_program()
-            && verify_program(puzzle, &program).is_ok()
+        if let Ok(PebbleResult::Feasible { program, peak_regs }) = schedule_tier1a_unchecked(&e.dag)
         {
             candidates.push(CandidateDag {
-                dag,
+                dag: e.dag,
                 program,
                 peak_regs,
                 provenance: e.provenance,
                 discovery_cost_sec: 0.0,
             });
+        } else {
+            deferred.push((e.dag, e.peak_regs, e.provenance));
         }
     }
+    candidates.sort_unstable_by_key(|c| (c.dag.edge_hash, c.dag.op_count(), c.peak_regs));
     candidates.dedup_by(|a, b| {
         a.dag.edge_hash == b.dag.edge_hash && a.dag.op_count() == b.dag.op_count()
     });
+    candidates.sort_unstable_by_key(|c| (c.program.len(), c.peak_regs, c.dag.bit_sum()));
 
     let (inc_ops, inc_peak) = bkp_opt
         .as_ref()
         .map_or_else(|| (usize::MAX, 48u8), |(p, pk)| (p.len(), *pk));
+    Ok((candidates, deferred, bridges, inc_ops, inc_peak))
+}
+
+/// Loads deduplicated Tier-1A-ready candidates ordered best-first for `puzzle`.
+pub fn load_candidates_for_puzzle(
+    store: &Store,
+    puzzle: &Puzzle,
+    max_elites: usize,
+) -> Result<(
+    Vec<CandidateDag>,
+    Vec<slpebble_store::HypergraphBridge>,
+    usize,
+    u8,
+)> {
+    let (candidates, _, bridges, inc_ops, inc_peak) =
+        load_candidates_with_deferred(store, puzzle, max_elites)?;
     Ok((candidates, bridges, inc_ops, inc_peak))
 }
 
@@ -833,7 +861,8 @@ pub fn lns_store_partition(db_path: &Path, cfg: &LnsPartitionConfig) -> Result<L
     let results: Vec<LnsTaskOutput> = pool.install(|| {
         tasks
             .into_par_iter()
-            .map_init(LnsWorkspace::default, |ws, task| {
+            .enumerate()
+            .map_init(LnsWorkspace::default, |ws, (idx, task)| {
                 let before_ops = task
                     .candidates
                     .iter()
@@ -861,12 +890,16 @@ pub fn lns_store_partition(db_path: &Path, cfg: &LnsPartitionConfig) -> Result<L
 
                 let skip = task.family == Some(Family::Tiny) || before_ops <= task.hard_lb;
                 if !skip && !task.candidates.is_empty() {
+                    let local_cfg = MemeticConfig {
+                        seed: splitmix64(mcfg.seed ^ (idx as u64)),
+                        ..mcfg.clone()
+                    };
                     let mem = run_memetic(
                         &out_row.puzzle,
                         &task.candidates,
                         &task.bridges,
                         Some(&scanner),
-                        &mcfg,
+                        &local_cfg,
                         ws,
                     );
                     out_row.op_wins = mem.op_wins;

@@ -212,9 +212,12 @@ enum Commands {
         /// Deterministic PRNG seed.
         #[arg(long, default_value_t = 2026)]
         seed: u64,
-        /// Rolling CSV export trigger threshold (cumulative net instruction savings).
+        /// Rolling CSV export trigger threshold (used only when `--export-interval-secs <= 0`).
         #[arg(long, default_value_t = 5)]
         export_every_saved: usize,
+        /// Background rolling CSV export timer interval in seconds (`<= 0` disables background timer).
+        #[arg(long, default_value_t = 120.0)]
+        export_interval_secs: f64,
         /// Path to `puzzles.csv` enabling external verifier checks on rolling exports.
         #[arg(long)]
         puzzles: Option<PathBuf>,
@@ -607,6 +610,7 @@ fn main() -> Result<()> {
             cuda,
             seed,
             export_every_saved,
+            export_interval_secs,
             puzzles,
             export,
             verify_bin,
@@ -636,6 +640,7 @@ fn main() -> Result<()> {
                 use_cuda: cuda,
                 seed,
                 export_every_saved,
+                export_interval_secs,
                 puzzles_csv: puzzles,
                 export_path: export,
                 verify_bin,

@@ -1,12 +1,19 @@
 //! Layer 4 unit and property tests covering lower-bound admissibility, Gamma-Poisson bandit
 //! parameterization, delayed provenance credit attribution, preconditions, and within-family calibration.
 
+use std::fmt::Write as _;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
 use hashbrown::HashMap;
 use rand::{RngExt, SeedableRng};
 use rand_distr::{Distribution, Gamma};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use slpebble_core::{
-    Instruction, LinearProgram, Op, Puzzle, Reg, ValueDag, checked_apply, verify_program,
+    CandidateDag, Instruction, LinearProgram, Op, Puzzle, Reg, ValueDag, checked_apply,
+    lift_program_to_dag, verify_program,
 };
 use slpebble_orchestrator::bandit::{
     canonical_edge_key, record_dag_edge_origins, split_delayed_credit,
@@ -14,9 +21,12 @@ use slpebble_orchestrator::bandit::{
 use slpebble_orchestrator::bounds::{ClusterFeature, PuzzleFeatures};
 use slpebble_orchestrator::calibrate::CalibrateRow;
 use slpebble_orchestrator::{
-    ArmKind, ArmState, OPERATOR_VERSION, PuzzlePrecond, check_precondition, compute_hard_lb,
-    fit_within_family_artifact, predict_ach_floor,
+    ArmKind, ArmState, CampaignConfig, OPERATOR_VERSION, PuzzlePrecond, check_precondition,
+    compute_hard_lb, fit_within_family_artifact, load_candidates_for_puzzle, predict_ach_floor,
+    run_campaign,
 };
+use slpebble_pebble::schedule_tier1a;
+use slpebble_store::Store;
 
 #[test]
 fn compute_hard_lb_is_admissible_across_200_random_programs_and_special_cases() {
@@ -405,4 +415,256 @@ fn within_family_quantile_regression_is_isolated_across_families_and_monotone() 
         ],
     };
     assert!(predict_ach_floor(&art_base, &f_mixed, 30) >= 30.0);
+}
+
+fn unique_test_dir(tag: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("slpebble_l4_{tag}_{}_{}", std::process::id(), id));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn compute_hard_lb_hdmin_and_general_f2_bounds() {
+    // Upper bound safety on squaring chain S0={2}, T={4, 65536}.
+    let p_sq = Puzzle {
+        id: "sq_dmin".to_owned(),
+        starting_values: vec![2],
+        targets: vec![4, 65_536],
+        value_limit: 1_000_000,
+        registers: 48,
+    };
+    assert!(compute_hard_lb(&p_sq, 0) <= 4);
+
+    // h_dmin strictly tightens beyond h2 and old h3: S0={2}, T={65536, 65537}.
+    let p_hdmin = Puzzle {
+        id: "hdmin_tight".to_owned(),
+        starting_values: vec![2],
+        targets: vec![65_536, 65_537],
+        value_limit: 1_000_000,
+        registers: 48,
+    };
+    assert_eq!(compute_hard_lb(&p_hdmin, 0), 5);
+
+    // General F2 bound h1 + 2 for h1 >= 2: S0={3}, T={19, 23} -> h1=2, h2=2, h_dmin=3, F2 gives 4.
+    let p_f2 = Puzzle {
+        id: "f2_multi".to_owned(),
+        starting_values: vec![3],
+        targets: vec![19, 23],
+        value_limit: 1_000,
+        registers: 48,
+    };
+    assert_eq!(compute_hard_lb(&p_f2, 0), 4);
+}
+
+#[test]
+fn load_candidates_sorts_before_dedup_orders_best_first_and_keeps_bkp() {
+    let dir = unique_test_dir("load_cands");
+    let db_path = dir.join("test.db");
+    let mut store = Store::open(&db_path).unwrap();
+
+    let puzzle = Puzzle {
+        id: "p_load".to_owned(),
+        starting_values: vec![2, 3],
+        targets: vec![18],
+        value_limit: 1_000,
+        registers: 48,
+    };
+    store.upsert_puzzle(&puzzle, 1).unwrap();
+
+    // Non-canonical 3-op BKP containing a dead intermediate op (4 = 2 + 2) plus 6 = 2*3, 18 = 6*3.
+    let prog_bkp = LinearProgram::new(vec![
+        Instruction {
+            op: Op::Add,
+            a: Reg::new(0).unwrap(),
+            b: Reg::new(0).unwrap(),
+            dst: Reg::new(2).unwrap(),
+        },
+        Instruction {
+            op: Op::Mul,
+            a: Reg::new(0).unwrap(),
+            b: Reg::new(1).unwrap(),
+            dst: Reg::new(3).unwrap(),
+        },
+        Instruction {
+            op: Op::Mul,
+            a: Reg::new(3).unwrap(),
+            b: Reg::new(1).unwrap(),
+            dst: Reg::new(4).unwrap(),
+        },
+    ]);
+    verify_program(&puzzle, &prog_bkp).unwrap();
+    let dag_bkp = lift_program_to_dag(&puzzle, &prog_bkp).unwrap();
+    let bkp_cand = CandidateDag {
+        dag: dag_bkp.clone(),
+        program: prog_bkp.clone(),
+        peak_regs: 5,
+        provenance: "bkp_init".to_owned(),
+        discovery_cost_sec: 0.0,
+    };
+    assert!(store.promote_bkp(&puzzle, &bkp_cand).unwrap());
+
+    // Build a shorter 2-op elite so SQLite returns [e_short (2), e_dup_bkp (3)], while loader has
+    // [BKP (3, hash_bkp), e_short (2, hash_short), e_dup_bkp (3, hash_bkp)] before sort-before-dedup!
+    let (mut dag_short, map_s) = ValueDag::with_roots(&puzzle);
+    let n6 = dag_short.push_op(6, Op::Mul, map_s[&2], map_s[&3]);
+    let _n18 = dag_short.push_op(18, Op::Mul, n6, map_s[&3]);
+    let Ok(slpebble_pebble::PebbleResult::Feasible {
+        program: prog_short,
+        peak_regs: peak_short,
+    }) = schedule_tier1a(&puzzle, &dag_short)
+    else {
+        panic!("expected feasible short elite");
+    };
+    let short_cand = CandidateDag {
+        dag: dag_short,
+        program: prog_short.clone(),
+        peak_regs: peak_short,
+        provenance: "short".to_owned(),
+        discovery_cost_sec: 0.0,
+    };
+    let dup_cand = CandidateDag {
+        dag: dag_bkp,
+        program: prog_bkp,
+        peak_regs: 4,
+        provenance: "dup_bkp".to_owned(),
+        discovery_cost_sec: 0.0,
+    };
+    store.insert_elite(&puzzle.id, &short_cand, None).unwrap();
+    store.insert_elite(&puzzle.id, &dup_cand, None).unwrap();
+    // Wait until now: `promote_bkp` had len 3 and did NOT rewrite `dag_bkp`? Check sort-before-dedup:
+    let (cands, _bridges, inc_ops, _) = load_candidates_for_puzzle(&store, &puzzle, 8).unwrap();
+    assert_eq!(inc_ops, 3);
+    assert_eq!(
+        cands.len(),
+        2,
+        "duplicate (edge_hash, op_count) must collapse even when non-adjacent"
+    );
+    assert_eq!(cands[0].program.len(), prog_short.len());
+    assert_eq!(
+        cands[1].program.len(),
+        3,
+        "BKP must not be unguardedly canonicalized"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_campaign_stop_drain_and_background_export_staging_cleanup() {
+    let dir = unique_test_dir("campaign_bg");
+    let db_path = dir.join("camp.db");
+    let mut store = Store::open(&db_path).unwrap();
+
+    // 105 puzzles (= 7 * 15) exceeding scan_count=96 to exercise coprime_stride + cancel + bg export.
+    let mut csv_buf = String::from("id,starting_values,targets,value_limit\n");
+    for i in 0..105usize {
+        let id = format!("p_{i:03}");
+        let p = Puzzle {
+            id: id.clone(),
+            starting_values: vec![2, 3],
+            targets: vec![12],
+            value_limit: 500,
+            registers: 48,
+        };
+        store.upsert_puzzle(&p, 2).unwrap();
+        let (mut dag3, m3) = ValueDag::with_roots(&p);
+        let n4 = dag3.push_op(4, Op::Add, m3[&2], m3[&2]);
+        let n6b = dag3.push_op(6, Op::Add, n4, m3[&2]);
+        let _n12 = dag3.push_op(12, Op::Add, n6b, n6b);
+        let Ok(slpebble_pebble::PebbleResult::Feasible { program, peak_regs }) =
+            schedule_tier1a(&p, &dag3)
+        else {
+            panic!("feasible init");
+        };
+        store
+            .promote_bkp(
+                &p,
+                &CandidateDag {
+                    dag: dag3,
+                    program,
+                    peak_regs,
+                    provenance: "init".to_owned(),
+                    discovery_cost_sec: 0.0,
+                },
+            )
+            .unwrap();
+        let _ = writeln!(csv_buf, "{id},\"[2, 3]\",\"[12]\",500");
+    }
+    let puz_csv = dir.join("puzzles.csv");
+    fs::write(&puz_csv, csv_buf).unwrap();
+
+    // Part A: Failing external verifier cleans up all `.staging.*` files and leaves `export_path` absent.
+    let bad_export = dir.join("bad_sub.csv");
+    let cfg_bad = CampaignConfig {
+        practice: false,
+        duration_secs: 2.0,
+        fast_workers: 2,
+        heavy_workers: 0,
+        gpu_workers: 0,
+        solver_workers: 1,
+        max_elites: 4,
+        seed: 7,
+        export_interval_secs: 0.5,
+        puzzles_csv: Some(puz_csv.clone()),
+        export_path: Some(bad_export.clone()),
+        verify_bin: Some(PathBuf::from("/bin/false")),
+        ..CampaignConfig::default()
+    };
+    assert!(run_campaign(&db_path, &cfg_bad).is_err());
+    assert!(!bad_export.exists());
+    let bad_leftovers: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".staging."))
+        .collect();
+    assert!(
+        bad_leftovers.is_empty(),
+        "leftover staging files: {bad_leftovers:?}"
+    );
+
+    // Part B: Valid background export + stop_file triggers prompt drain and zero staging leftovers.
+    let good_export = dir.join("good_sub.csv");
+    let stop_file = dir.join("stop.now");
+    let stop_spawn = stop_file.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(850));
+        let _ = fs::write(stop_spawn, "stop\n");
+    });
+    let cfg_good = CampaignConfig {
+        practice: false,
+        duration_secs: 10.0,
+        fast_workers: 2,
+        heavy_workers: 0,
+        gpu_workers: 0,
+        solver_workers: 1,
+        max_elites: 4,
+        seed: 13,
+        export_interval_secs: 0.5,
+        export_path: Some(good_export.clone()),
+        stop_file: Some(stop_file),
+        ..CampaignConfig::default()
+    };
+    let t0 = Instant::now();
+    let summary = run_campaign(&db_path, &cfg_good).unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "campaign did not stop promptly"
+    );
+    assert!(good_export.exists());
+    assert!(summary.exports_completed >= 1);
+    let ro = Store::open_readonly(&db_path).unwrap();
+    assert_eq!(ro.integrity_check().unwrap(), "ok");
+    let good_leftovers: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".staging."))
+        .collect();
+    assert!(
+        good_leftovers.is_empty(),
+        "leftover staging files: {good_leftovers:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

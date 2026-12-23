@@ -11,20 +11,22 @@ pub use archive::{
     compute_cone_costs, sorted_distinct_op_values, sorted_value_jaccard,
 };
 pub use context::{
-    DagAnalysis, LnsWorkspace, MAX_MITM_POOL, build_subpool_frontiers, finalize_candidate,
-    find_one_step_in_context, materialize_from_scratch, synthesize_into_context,
+    DagAnalysis, LnsWorkspace, MAX_MITM_POOL, build_subpool_frontiers, ensure_scratch_subset,
+    finalize_candidate, find_one_step_in_context, materialize_from_scratch, select_subpool,
+    synthesize_into_context,
 };
 pub use egraph::{
     EgraphOutcome, LegalValAnalysis, SlpLang, build_guarded_rules, rewrite_subdag_egraph,
-    saturate_and_extract_expr,
+    rewrite_subdag_egraph_with, saturate_and_extract_expr,
 };
 pub use memetic::{
     MemeticConfig, MemeticOutcome, health_potential, op_index, run_lns_burst, run_memetic,
-    run_single_operator,
+    run_single_operator, run_single_operator_with,
 };
 pub use ops::{
-    LnsMoveOutcome, LnsOpKind, egraph_rewrite, hub_perturb, joint_cone_cut, prune_and_squeeze,
-    window_order_beam,
+    LnsMoveOutcome, LnsOpKind, egraph_rewrite, egraph_rewrite_with, hub_perturb, hub_perturb_with,
+    joint_cone_cut, joint_cone_cut_with, prune_and_squeeze, window_order_beam,
+    window_order_beam_with,
 };
 
 /// Touch Layer 3 crate dependency graph markers.

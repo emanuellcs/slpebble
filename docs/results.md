@@ -15,7 +15,8 @@ The total competition score is $`\sum_{p=1}^{1000} \lvert \text{program}_p \rver
 | Memetic LNS and OR-Tools recombination | 469,779 | 1,020,600 | 68.48% | 2 | 274 | 2,014 | 27,842 | Rust + Python pass |
 | Layer 4 adaptive bandit (600 s run) | 459,923 | 1,030,456 | 69.14% | 2 | 274 | 1,985 | 27,544 | Rust + Python pass |
 | Layer 0/1/2 bugfixes (`core`, `pebble`, `num`, MITM, constructive) | 379,073 | 1,111,306 | 74.57% | 2 | 219 | 1,985 | 27,544 | Rust + Python pass |
-| Backward Beam-Dictionary constructor (`slpebble construct`) | **156,804** | **1,333,575** | **89.48%** | **2** | **157** | **343** | **4,873** | Rust + Python pass |
+| Backward Beam-Dictionary constructor (`slpebble construct`) | 156,804 | 1,333,575 | 89.48% | 2 | 157 | 343 | 4,873 | Rust + Python pass |
+| Layer 3/4 hardening and 180 s OR-Tools soak (`slpebble run`) | **156,459** | **1,333,920** | **89.50%** | **2** | **157** | **342** | **4,869** | Rust + Python pass |
 
 Scored `slpebble construct` execution details after adding `beam_dict.rs`:
 
@@ -77,8 +78,8 @@ All benchmark suites (`cargo bench --workspace -- --test`) compile and pass clea
 ## 4. Containerized Native Verification (OR-Tools and CUDA)
 
 - **OR-Tools C++ and Python 3.12 (`docker/ortools.Dockerfile`):**
-  - `cargo test -p slpebble-cpsat --features ortools --release`: `10 passed, 0 failed`, `cargo clippy -p slpebble-cpsat --features ortools --all-targets -- -D warnings`: exit 0.
-  - `cargo build --release -p slpebble-orchestrator --features ortools -p slpebble-verify`: exit 0.
+  - `cargo test -p slpebble-cpsat --features ortools --release`: `15 passed, 0 failed` (`0.29 s`), `cargo clippy -p slpebble-cpsat --features ortools --all-targets -- -D warnings`: exit 0.
+  - `cargo build --release -p slpebble-orchestrator --features ortools`: exit 0.
   - `/opt/venv/bin/python /workspace/scripts/solve_exact.py`: verified stdin/stdout JSON CP-SAT solve (`status: Optimal`).
 - **CUDA PTX Compilation and Lint (`docker/cuda-check.Dockerfile`, CUDA 12.8.1, `nvcc` V12.8.93, Rust `1.100.1`):**
   - `cargo check -p slpebble-mitm-gpu --features cuda`: exit 0 (`build.rs` compiles `kernels/affine_scan.cu` to PTX via `nvcc --ptx -O3 -arch=compute_75`).
@@ -90,13 +91,13 @@ All benchmark suites (`cargo bench --workspace -- --test`) compile and pass clea
 
 ### 5.1 Tier A Lower Bounds and Within-Family Quantile Calibration
 
-Running `slpebble calibrate` across the persistent store outputs:
+Running `slpebble calibrate` after adding the $h_{d_{\min}}$ and general $F_2(S_0)$ bounds outputs:
 
 ```text
-CALIBRATE_SUMMARY total_puzzles=1200 practice_fit=200 scored_hard_lb=27892 scored_ach_floor=321962.1
+CALIBRATE_SUMMARY total_puzzles=1200 practice_fit=200 scored_hard_lb=28905 scored_ach_floor=334903.9
 ```
 
-Uncentered RMS scaling across six non-negative structural features trained strictly within each practice family ($\tau = 0.10$, $\lambda = 10^{-3}$, zero cross-family leakage) avoids small-cluster constant-offset inflation on `mixed` puzzles and yields `0` admissibility violations (`hard_lb <= bkp_ops` across all `1,200` puzzles):
+`scored_hard_lb` tightened from `27,892` to `28,905` (`+1,013`) and `practice_hard_lb` tightened from `5,479` to `5,669` (`+190`), with `0` admissibility violations (`hard_lb <= bkp_ops` across all `1,200` puzzles). Previous baseline pinball losses ($\tau = 0.10$, $\lambda = 10^{-3}$, uncentered RMS scaling within each practice family, zero cross-family leakage) were:
 
 | Family | Training Rows | Pinball Loss ($\tau = 0.10$) |
 | :--- | ---: | ---: |
@@ -139,21 +140,42 @@ Configuration inside `slpebble-ortools`: `6` fast workers (`Lns*`, `ConstructRes
 
 Sum across `arm_credit_sum`: `3440.0 + 2994.0 + 1905.09977827051 + 728.0 + 547.40022172949 + 235.5 + 6.0 = 9,856.0`, verifying exact conservation under 50/50 delayed edge-provenance splitting.
 
+### 5.4 Bounded 180 s Post-Hardening OR-Tools Soak
+
+Executed inside `slpebble-ortools` on a snapshot of the `156,804` archive (`6` fast workers, `2` heavy workers with `ortools` and `solver_workers = 2`, `1` GPU queue worker with CPU fallback, `max_elites = 10`, `--export-interval-secs 60.0`):
+
+- **Campaign Result:** `156,804 -> 156,459` (`-345` net instructions saved), `4,493` jobs completed, `284` jobs improved, `2,407` elites added, `135,928` bridges added, `3` verified rolling/final exports (zero leftover staging files), `elapsed_sec = 180.59` (`0.59 s` cancellation tail drain), `PRAGMA integrity_check == ok`.
+- **Per-Queue Dispatch:** `fast_cpu = 3,417`, `heavy_cpu = 311`, `gpu = 765`.
+
+| Bandit Arm | Queue | Jobs | Direct Wins | Attributed Credit ($\Delta L$) |
+| :--- | :--- | ---: | ---: | ---: |
+| `lns_prune` | `FastCpu` | 1,891 | 181 | 225.0 |
+| `lns_cone` | `FastCpu` | 713 | 42 | 45.0 |
+| `memetic_burst` | `HeavyCpu` | 212 | 23 | 26.0 |
+| `lns_window` | `FastCpu` | 175 | 15 | 20.0 |
+| `lns_hub` | `FastCpu` | 287 | 9 | 14.0 |
+| `lns_egraph` | `FastCpu` | 326 | 12 | 13.0 |
+| `affine_scan` | `Gpu` | 765 | 2 | 2.0 |
+| `recombine` | `HeavyCpu` | 99 | 0 | 0.0 |
+| `construct_reseed` | `FastCpu` | 25 | 0 | 0.0 |
+
+Sum across `arm_credit_sum`: `225.0 + 45.0 + 26.0 + 20.0 + 14.0 + 13.0 + 2.0 = 345.0`, matching `ops_saved = 345`.
+
 ## 6. Final Archive Status and Zero-Trust Dual Verification
 
-- **SQLite Archive (`submissions/slpebble.db`):** (`slpebble construct` updates only the `SCORED` partition while leaving `PRACTICE` at `103,535`; isolated practice benchmark totals appear in Section 2.)
+- **SQLite Archive (`submissions/slpebble.db`):** (`PRACTICE` remains at `103,535` ops with updated `hard_lb = 5,669`; isolated practice benchmark totals appear in Section 2.)
   - `PRAGMA integrity_check`: `ok`
-  - Stored rows: `bandit_stats = 366`, `elite_archive = 8,681`, `hypergraph_bridges = 216,391`
-  - `SCORED count=1000 solved=1000 total_ops=156804 hard_lb=27892 max_ops=343 max_bytes=4873 max_peak=48`
-  - `PRACTICE count=200 solved=200 total_ops=103535 hard_lb=5479 max_ops=1914 max_bytes=26359 max_peak=48`
+  - Stored rows: `bandit_stats = 4,674`, `elite_archive = 10,740`, `hypergraph_bridges = 352,319`
+  - `SCORED count=1000 solved=1000 total_ops=156459 hard_lb=28905 max_ops=342 max_bytes=4869 max_peak=48`
+  - `PRACTICE count=200 solved=200 total_ops=103535 hard_lb=5669 max_ops=1914 max_bytes=26359 max_peak=48`
 - **Standalone Rust Verifier (`./target/release/slpebble-verify`):**
 
 ```text
-VERIFIED rows=1000 total_score=156804 min=2 med=157 max=343 max_cell_bytes=4873
+VERIFIED rows=1000 total_score=156459 min=2 med=157 max=342 max_cell_bytes=4869
 ```
 
 - **Independent Pure-Python Arbitrary-Precision Verifier (`.venv/bin/python scripts/verify_submission.py`):**
 
 ```text
-PYTHON_VERIFIED rows=1000 total_score=156804 min=2 med=157 max=343 max_cell_bytes=4873
+PYTHON_VERIFIED rows=1000 total_score=156459 min=2 med=157 max=342 max_cell_bytes=4869
 ```

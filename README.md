@@ -14,10 +14,10 @@ Key components of the solver architecture include:
 
 | Benchmark | Reference Baseline | SLPebble Score | Net Saved | Reduction | Notes |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| Competition set (`1,000` scored puzzles) | `1,490,379` | `156,804` | `1,333,575` | `89.48%` | Min `2`, med `157`, max `343`, max cell `4,873` B, peak `48` regs |
+| Competition set (`1,000` scored puzzles) | `1,490,379` | `156,459` | `1,333,920` | `89.50%` | Min `2`, med `157`, max `342`, max cell `4,869` B, peak `48` regs |
 | Practice ablation (`200` labeled puzzles) | `253,063` | `32,109` | `220,954` | `87.31%` | Isolated Layer 1 construct (`32,090` in temp DB); `16 / 16` `tiny` optimal |
 
-Across the 1,000 competition puzzles, certified Tier A hard lower bounds sum to `27,892` (within-family 10th-percentile calibration at the `103,535`-op practice archive stood at `321,962.1`). Full stage-by-stage ablations, micro-benchmarks, calibration diagnostics, and campaign telemetry appear in [docs/results.md](docs/results.md).
+Across the 1,000 competition puzzles, certified Tier A hard lower bounds sum to `28,905` (with `5,669` across the 200 practice puzzles and within-family 10th-percentile calibration at `334,903.9` over the `103,535`-op retained practice archive). Full stage-by-stage ablations, micro-benchmarks, calibration diagnostics, and campaign telemetry appear in [docs/results.md](docs/results.md).
 
 ## Problem Formulation
 
@@ -124,7 +124,7 @@ All subcommands operate idempotently against a WAL-mode SQLite archive (such as 
 - `lns --db <db> [--practice] [--time-limit 0.6] [--recombine-time 0.4] [--backend <microlp|pumpkin|subprocess|ortools>] [--workers 8] [--seed 2026] [--export <submission.csv>]`: Runs three-wave memetic LNS bursts (`JointConeCut`, `HubPerturb`, `WindowOrderBeam`, value-guarded `egg` rewrites, `PruneAndSqueeze`) and archive harvesting.
 - `recombine --db <db> [--practice] [--backend <...>] [--time-limit 1.5] [--workers 4] [--solver-workers 2] [--max-elites 6] [--export <submission.csv>]`: Solves exact Union Hypergraph Steiner-DAG recombination over stored elites and mined bridges.
 - `calibrate --db <db> [--model-out <calibration.json>] [--workers 8]`: Computes Tier A certified hard lower bounds and fits Tier B within-family 10th-percentile quantile floors (`tau = 0.10`) over practice BKPs without cross-family pooling.
-- `run --db <db> [--hours <f64> | --seconds <f64>] [worker/backend/verifier flags]`: Runs the three-queue Thompson Sampling campaign (`FastCpu`, `HeavyCpu`, `Gpu`) with single-writer WAL persistence, periodic JSON telemetry, and verified rolling exports.
+- `run --db <db> [--hours <f64> | --seconds <f64>] [--export-interval-secs 120.0] [worker/backend/verifier flags]`: Runs the three-queue Thompson Sampling campaign (`FastCpu`, `HeavyCpu`, `Gpu`) with single-writer WAL persistence, read-only background timer exports, periodic JSON telemetry, cancellation flags, and verified rolling exports.
 - `export --db <db> --output <submission.csv> [--practice]`: Exports the current BKP partition atomically (`sync_all` + rename) to an RFC-4180 CSV file.
 - `stats --db <db>`: Prints aggregate counts, instruction totals, certified lower bounds, cell byte maxima, and peak register usage.
 
@@ -161,7 +161,7 @@ RUST_LOG=info,egg=warn ./target/release/slpebble run \
   --backend ortools \
   --cuda \
   --max-elites 12 \
-  --export-every-saved 10 \
+  --export-interval-secs 120.0 \
   --puzzles ../competition-data/puzzles.csv \
   --export submissions/submission.csv \
   --telemetry submissions/telemetry.json \

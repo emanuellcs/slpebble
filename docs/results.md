@@ -16,7 +16,8 @@ The total competition score is $`\sum_{p=1}^{1000} \lvert \text{program}_p \rver
 | Layer 4 adaptive bandit (600 s run) | 459,923 | 1,030,456 | 69.14% | 2 | 274 | 1,985 | 27,544 | Rust + Python pass |
 | Layer 0/1/2 bugfixes (`core`, `pebble`, `num`, MITM, constructive) | 379,073 | 1,111,306 | 74.57% | 2 | 219 | 1,985 | 27,544 | Rust + Python pass |
 | Backward Beam-Dictionary constructor (`slpebble construct`) | 156,804 | 1,333,575 | 89.48% | 2 | 157 | 343 | 4,873 | Rust + Python pass |
-| Layer 3/4 hardening and 180 s OR-Tools soak (`slpebble run`) | **156,459** | **1,333,920** | **89.50%** | **2** | **157** | **342** | **4,869** | Rust + Python pass |
+| Layer 3/4 hardening and 180 s OR-Tools soak (`slpebble run`) | 156,459 | 1,333,920 | 89.50% | 2 | 157 | 342 | 4,869 | Rust + Python pass |
+| Value-set `triwalk` annealing and `mc_split` crossover (`slpebble triwalk`) | **155,061** | **1,335,318** | **89.60%** | **2** | **154** | **342** | **4,869** | Rust + Python pass |
 
 Scored `slpebble construct` execution details after adding `beam_dict.rs`:
 
@@ -161,21 +162,41 @@ Executed inside `slpebble-ortools` on a snapshot of the `156,804` archive (`6` f
 
 Sum across `arm_credit_sum`: `225.0 + 45.0 + 26.0 + 20.0 + 14.0 + 13.0 + 2.0 = 345.0`, matching `ops_saved = 345`.
 
+### 5.5 Isolated `triwalk` and `mc_split` Ablations
+
+Evaluated on isolated snapshots of the `156,459` / `103,535` archive (`--workers 8 --seed 2026`, `p_up` decaying geometrically from `0.02` to `0.0005`):
+
+- **Practice Partition (`--practice --time-limit 0.5`, `19.88 s`):** `103,535 -> 76,963` (`-26,572` ops saved, `155 / 184` active wins, `40` `mc_split` wins, `1,087` elites added, `68,425` steps, `7,638` accepted, `35` uphill, `sched_lt150 = 210 / 210` (`100.00%`), `sched_ge150 = 856 / 948` (`90.30%`), `max_peak = 48`):
+
+| Family | Tier | Count | Wins | Win % | Hard LB | Before Ops | After Ops | Saved | Max Peak |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `independent` | `hard` | 42 | 30 | 71.43% | 1,358 | 44,970 | 31,768 | 13,202 | 48 |
+| `independent` | `medium` | 3 | 2 | 66.67% | 39 | 239 | 233 | 6 | 38 |
+| `mixed` | `hard` | 44 | 37 | 84.09% | 1,407 | 35,925 | 26,182 | 9,743 | 48 |
+| `mixed` | `medium` | 4 | 3 | 75.00% | 49 | 169 | 163 | 6 | 15 |
+| `multiplicative` | `hard` | 38 | 38 | 100.00% | 1,213 | 5,788 | 5,054 | 734 | 48 |
+| `multiplicative` | `medium` | 2 | 1 | 50.00% | 27 | 58 | 57 | 1 | 10 |
+| `shared` | `hard` | 46 | 39 | 84.78% | 1,472 | 16,192 | 13,326 | 2,866 | 48 |
+| `shared` | `medium` | 5 | 5 | 100.00% | 60 | 144 | 130 | 14 | 11 |
+| `tiny` | `easy` | 16 | 0 | 0.00% | 44 | 50 | 50 | 0 | 3 |
+
+- **Scored Partition (`--time-limit 1.8`, `288.19 s`):** `156,459 -> 155,061` (`-1,398` ops saved, `535 / 986` active wins, `17` `mc_split` wins, `5,074` elites added, `1,161,498` steps, `49,818` accepted, `242` uphill, `sched_lt150 = 1,840 / 1,840` (`100.00%`), `sched_ge150 = 682 / 919` (`74.21%`), `max_peak = 48`). On `< 150`-op puzzles every schedule check succeeded within 48 registers, whereas `25.79%` of `>= 150`-op checks encountered the 48-register wall, motivating register-aware annealing.
+
 ## 6. Final Archive Status and Zero-Trust Dual Verification
 
-- **SQLite Archive (`submissions/slpebble.db`):** (`PRACTICE` remains at `103,535` ops with updated `hard_lb = 5,669`; isolated practice benchmark totals appear in Section 2.)
+- **SQLite Archive (`submissions/slpebble.db`):** (`PRACTICE` remains at `103,535` ops with updated `hard_lb = 5,669`; isolated practice benchmark totals appear in Sections 2 and 5.5.)
   - `PRAGMA integrity_check`: `ok`
-  - Stored rows: `bandit_stats = 4,674`, `elite_archive = 10,740`, `hypergraph_bridges = 352,319`
-  - `SCORED count=1000 solved=1000 total_ops=156459 hard_lb=28905 max_ops=342 max_bytes=4869 max_peak=48`
+  - Stored rows: `bandit_stats = 4,674`, `elite_archive = 15,814`, `hypergraph_bridges = 352,319`
+  - `SCORED count=1000 solved=1000 total_ops=155061 hard_lb=28905 max_ops=342 max_bytes=4869 max_peak=48`
   - `PRACTICE count=200 solved=200 total_ops=103535 hard_lb=5669 max_ops=1914 max_bytes=26359 max_peak=48`
 - **Standalone Rust Verifier (`./target/release/slpebble-verify`):**
 
 ```text
-VERIFIED rows=1000 total_score=156459 min=2 med=157 max=342 max_cell_bytes=4869
+VERIFIED rows=1000 total_score=155061 min=2 med=154 max=342 max_cell_bytes=4869
 ```
 
 - **Independent Pure-Python Arbitrary-Precision Verifier (`.venv/bin/python scripts/verify_submission.py`):**
 
 ```text
-PYTHON_VERIFIED rows=1000 total_score=156459 min=2 med=157 max=342 max_cell_bytes=4869
+PYTHON_VERIFIED rows=1000 total_score=155061 min=2 med=154 max=342 max_cell_bytes=4869
 ```

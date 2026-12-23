@@ -306,4 +306,11 @@ fn elite_conflict_update_pruning_and_schema_migration() {
     assert_eq!(store.insert_bridges(&puzzle.id, &bridges).unwrap(), 2);
     assert_eq!(store.prune_bridges(1).unwrap(), 1);
     assert_eq!(store.load_bridges(&puzzle.id).unwrap()[0].result_val, 5);
+
+    let ro = Store::open_readonly(&db_path).unwrap();
+    let ro_stats = ro.stats(Some(false)).unwrap();
+    assert_eq!(ro_stats.total_ops, 4);
+    let ro_csv = dir.path().join("ro_export.csv");
+    assert_eq!(ro.export_submission_csv(&ro_csv, false).unwrap().rows, 1);
+    assert!(ro_csv.exists());
 }

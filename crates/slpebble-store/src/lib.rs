@@ -8,7 +8,7 @@ use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use slpebble_core::{
     CandidateDag, DesignTier, Family, LinearProgram, Op, PracticePuzzle, Puzzle, ValueDag,
     VerifyError,
@@ -279,6 +279,16 @@ impl Store {
                  COMMIT;",
             )?;
         }
+        Ok(Self { conn })
+    }
+
+    /// Opens an existing WAL-mode SQLite database read-only without running schema migrations.
+    pub fn open_readonly(path: &Path) -> Result<Self, StoreError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
         Ok(Self { conn })
     }
 

@@ -140,11 +140,11 @@ pub fn extract_features(puzzle: &Puzzle, profile: &PuzzleProfile) -> PuzzleFeatu
 }
 
 /// Computes a Tier A mathematically certified lower bound on valid program length for `puzzle`,
-/// taking `max(existing_lb, h1, h2, h3)` where:
+/// taking `max(existing_lb, h1, h2, h3, h_dmin)` where:
 /// - `h1`: count of distinct required targets absent from `starting_values`;
 /// - `h2`: minimum steps needed to reach `max(targets)` under repeated squaring/doubling capped by `value_limit`;
-/// - `h3`: disjoint-`F1(S0)` step penalty (`h1 + 1` whenever no required target is 1-step reachable from `S0`,
-///   and `3` when `|req| == 1` is also unreachable from `F1(S0) x (S0 U {self})`).
+/// - `h_dmin`: `h1 + (d_min - 1)` where `d_min` (floored at `1`) is steps to reach `min(req)`;
+/// - `h3`: disjoint-`F1(S0)` / `F2(S0)` step penalties (`h1 + 1` or `h1 + 2` for any `h1 >= 1`).
 #[must_use]
 pub fn compute_hard_lb(puzzle: &Puzzle, existing_lb: usize) -> usize {
     let req = puzzle.required_targets();
@@ -154,9 +154,10 @@ pub fn compute_hard_lb(puzzle: &Puzzle, existing_lb: usize) -> usize {
 
     let h1 = req.len();
 
-    // Squaring-growth envelope from max(starting_values) toward max(req).
+    // Squaring-growth envelopes from max(starting_values) toward max(req) and min(req).
     let max_start = puzzle.starting_values.iter().copied().max().unwrap_or(1) as u128;
     let max_req = *req.last().unwrap_or(&1) as u128;
+    let min_req = req[0] as u128;
     let limit = puzzle.value_limit as u128;
     let mut horizon = max_start;
     let mut h2 = 0usize;
@@ -169,6 +170,19 @@ pub fn compute_hard_lb(puzzle: &Puzzle, existing_lb: usize) -> usize {
             break;
         }
     }
+
+    let mut horizon_min = max_start;
+    let mut d_min = 0usize;
+    while horizon_min < min_req && d_min < 128 {
+        let sq = horizon_min.saturating_mul(horizon_min);
+        let dbl = horizon_min.saturating_mul(2);
+        horizon_min = sq.max(dbl).min(limit);
+        d_min += 1;
+        if horizon_min == limit {
+            break;
+        }
+    }
+    let h_dmin = h1.saturating_add(d_min.max(1) - 1);
 
     // Enumerate distinct starting values and their 1-step F1(S0) closure.
     let mut starts = puzzle.starting_values.clone();
@@ -202,18 +216,23 @@ pub fn compute_hard_lb(puzzle: &Puzzle, existing_lb: usize) -> usize {
     let any_f1_target = req.iter().any(|t| f1_set.contains(t));
     let mut h3 = if any_f1_target { h1 } else { h1 + 1 };
 
-    // When only one target exists and step 1 cannot hit it, a 2-step program must combine some
-    // step-1 value `x in F1(S0)` with either `x` itself or an element of `S0`.
-    if h1 == 1 && !any_f1_target {
-        let target = req[0];
+    // When T_req is disjoint from F1(S0), check F2(S0) reachability across all h1 >= 1:
+    // if T_req is also disjoint from F2(S0), steps 1 and 2 cannot hit any target (L >= h1 + 2).
+    if !any_f1_target {
         let mut reachable_in_2 = false;
         'search2: for &x in &f1_set {
             for &b in std::iter::once(&x).chain(starts.iter()) {
                 for op in [Op::Add, Op::Mul, Op::Sub, Op::Div] {
-                    if checked_apply(op, x, b, puzzle.value_limit) == Some(target)
-                        || (!op.is_commutative()
-                            && x != b
-                            && checked_apply(op, b, x, puzzle.value_limit) == Some(target))
+                    if let Some(v) = checked_apply(op, x, b, puzzle.value_limit)
+                        && req.binary_search(&v).is_ok()
+                    {
+                        reachable_in_2 = true;
+                        break 'search2;
+                    }
+                    if !op.is_commutative()
+                        && x != b
+                        && let Some(v) = checked_apply(op, b, x, puzzle.value_limit)
+                        && req.binary_search(&v).is_ok()
                     {
                         reachable_in_2 = true;
                         break 'search2;
@@ -222,9 +241,9 @@ pub fn compute_hard_lb(puzzle: &Puzzle, existing_lb: usize) -> usize {
             }
         }
         if !reachable_in_2 {
-            h3 = h3.max(3);
+            h3 = h3.max(h1 + 2);
         }
     }
 
-    existing_lb.max(h1).max(h2).max(h3)
+    existing_lb.max(h1).max(h2).max(h3).max(h_dmin)
 }

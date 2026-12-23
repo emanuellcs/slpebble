@@ -109,6 +109,8 @@ pub struct UnionHypergraph {
     pub edges: Vec<HEdge>,
     /// Required target node indices (`is_target == true`).
     pub target_nodes: Vec<usize>,
+    /// True when edge mining, node cap, or bridge discovery truncated the search space.
+    pub truncated: bool,
     /// Fast map from integer value to node index.
     val_to_node: HashMap<u64, usize>,
     /// Fast map from canonical [`EdgeKey`] to compacted edge index.
@@ -136,6 +138,8 @@ struct RawBuilder<'a> {
     edges: Vec<RawEdge>,
     val_to_idx: HashMap<u64, usize>,
     seen_edges: HashSet<EdgeKey>,
+    overlap_freq: HashMap<u64, usize>,
+    truncated: bool,
 }
 
 impl<'a> RawBuilder<'a> {
@@ -146,6 +150,8 @@ impl<'a> RawBuilder<'a> {
             edges: Vec::with_capacity(512),
             val_to_idx: HashMap::with_capacity(256),
             seen_edges: HashSet::with_capacity(512),
+            overlap_freq: HashMap::with_capacity(256),
+            truncated: false,
         };
         for (idx, &val) in puzzle.starting_values.iter().enumerate() {
             if !raw.val_to_idx.contains_key(&val)
@@ -269,7 +275,11 @@ impl UnionHypergraph {
         let mut raw = RawBuilder::new(puzzle, extra_roots, target_subset);
 
         for dag in dags {
+            let mut seen_in_dag: HashSet<u64> = HashSet::with_capacity(dag.nodes.len());
             for node in &dag.nodes {
+                if seen_in_dag.insert(node.val) {
+                    *raw.overlap_freq.entry(node.val).or_insert(0) += 1;
+                }
                 if let NodeKind::Op { op, left, right } = node.kind {
                     let lv = dag.nodes[left.index()].val;
                     let rv = dag.nodes[right.index()].val;
@@ -296,15 +306,19 @@ impl UnionHypergraph {
         }
 
         let initial_nodes = raw.nodes.len();
-        if initial_nodes <= cfg.max_mine_nodes && cfg.max_mined_edges > 0 {
-            mine_cross_edges(&mut raw, cfg.max_mined_edges, cfg.include_reverse_edges);
+        if cfg.max_mined_edges > 0 {
+            if initial_nodes <= cfg.max_mine_nodes {
+                mine_cross_edges(&mut raw, cfg.max_mined_edges, cfg.include_reverse_edges);
+            } else {
+                raw.truncated = true;
+            }
         }
-        if cfg.enable_bridges
-            && cfg.max_bridge_nodes > 0
-            && raw.nodes.len() <= 2_000
-            && raw.nodes.len() >= 2
-        {
-            mine_one_node_bridges(&mut raw, cfg.max_bridge_nodes);
+        if cfg.enable_bridges && cfg.max_bridge_nodes > 0 && raw.nodes.len() >= 2 {
+            if raw.nodes.len() <= 2_000 {
+                mine_one_node_bridges(&mut raw, cfg.max_bridge_nodes);
+            } else {
+                raw.truncated = true;
+            }
         }
 
         compact_pruned(raw)
@@ -331,7 +345,7 @@ impl UnionHypergraph {
                 let lv = dag.nodes[left.index()].val;
                 let rv = dag.nodes[right.index()].val;
                 if lv == node.val || rv == node.val {
-                    return None;
+                    continue;
                 }
                 let key = EdgeKey::new(op, lv, rv, node.val);
                 let &e_idx = self.edge_lookup.get(&key)?;
@@ -389,25 +403,46 @@ impl UnionHypergraph {
 
 /// Mines pairwise cross-candidate edges without costly integer factorization using sorted early-exit loops.
 fn mine_cross_edges(raw: &mut RawBuilder<'_>, max_mined: usize, include_reverse: bool) {
-    let mut vals: Vec<u64> = raw.nodes.iter().map(|n| n.val).collect();
+    let mut ranked: Vec<(bool, bool, usize, u64)> = raw
+        .nodes
+        .iter()
+        .map(|n| {
+            let freq = raw.overlap_freq.get(&n.val).copied().unwrap_or(0);
+            (n.is_target, n.is_root, freq, n.val)
+        })
+        .collect();
+    ranked.sort_unstable();
+    ranked.dedup_by_key(|item| item.3);
+    if ranked.len() > 2_500 {
+        ranked.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| b.3.cmp(&a.3))
+        });
+        ranked.truncate(2_500);
+        raw.truncated = true;
+    }
+    let mut vals: Vec<u64> = ranked.into_iter().map(|item| item.3).collect();
     vals.sort_unstable();
-    vals.dedup();
-    let n = vals.len();
+    let pair_cap = vals.len();
     let vl = raw.puzzle.value_limit;
     let vl128 = u128::from(vl);
-    let mut added = 0usize;
-    let pair_cap = n.min(2_500);
-    let mut checks = 0usize;
     let max_checks = 2_000_000usize;
+    let add_cap = max_mined.div_ceil(2);
+    let add_check_cap = max_checks / 2;
+    let mut add_added = 0usize;
+    let mut add_checks = 0usize;
 
-    // 1. Sorted Add / Sub loop with early break when `a + b > value_limit`.
-    for ia in 0..pair_cap {
+    // 1. Sorted Add / Sub loop with dedicated budget and early break when `a + b > value_limit`.
+    'add_loop: for ia in 0..pair_cap {
         let a = vals[ia];
         for &b in &vals[ia..pair_cap] {
-            if added >= max_mined || checks >= max_checks {
-                return;
+            if add_added >= add_cap || add_checks >= add_check_cap {
+                raw.truncated = true;
+                break 'add_loop;
             }
-            checks += 1;
+            add_checks += 1;
             let Some(s) = a.checked_add(b) else {
                 break;
             };
@@ -416,25 +451,29 @@ fn mine_cross_edges(raw: &mut RawBuilder<'_>, max_mined: usize, include_reverse:
             }
             if raw.val_to_idx.contains_key(&s) {
                 if raw.try_add_edge(Op::Add, a, b, s, "mined_add") {
-                    added += 1;
+                    add_added += 1;
                 }
-                if include_reverse && added < max_mined {
+                if include_reverse && add_added < add_cap {
                     if raw.try_add_edge(Op::Sub, s, a, b, "mined_sub") {
-                        added += 1;
+                        add_added += 1;
                     }
-                    if added < max_mined
+                    if add_added < add_cap
                         && a != b
                         && raw.try_add_edge(Op::Sub, s, b, a, "mined_sub")
                     {
-                        added += 1;
+                        add_added += 1;
                     }
                 }
             }
         }
     }
 
-    // 2. Sorted Mul / exact Div inverse loop with early break when `a * b > value_limit`.
-    for ia in 0..pair_cap {
+    // 2. Sorted Mul / exact Div inverse loop inheriting any unused Add/Sub budget.
+    let mul_cap = max_mined.saturating_sub(add_added);
+    let mul_check_cap = max_checks.saturating_sub(add_checks);
+    let mut mul_added = 0usize;
+    let mut mul_checks = 0usize;
+    'mul_loop: for ia in 0..pair_cap {
         let a = vals[ia];
         if a <= 1 {
             continue;
@@ -444,10 +483,11 @@ fn mine_cross_edges(raw: &mut RawBuilder<'_>, max_mined: usize, include_reverse:
             break;
         }
         for &b in &vals[ia..pair_cap] {
-            if added >= max_mined || checks >= max_checks {
-                return;
+            if mul_added >= mul_cap || mul_checks >= mul_check_cap {
+                raw.truncated = true;
+                break 'mul_loop;
             }
-            checks += 1;
+            mul_checks += 1;
             let p128 = a128 * u128::from(b);
             if p128 > vl128 {
                 break;
@@ -455,17 +495,17 @@ fn mine_cross_edges(raw: &mut RawBuilder<'_>, max_mined: usize, include_reverse:
             let p = p128 as u64;
             if raw.val_to_idx.contains_key(&p) {
                 if raw.try_add_edge(Op::Mul, a, b, p, "mined_mul") {
-                    added += 1;
+                    mul_added += 1;
                 }
-                if include_reverse && added < max_mined {
+                if include_reverse && mul_added < mul_cap {
                     if raw.try_add_edge(Op::Div, p, a, b, "mined_div") {
-                        added += 1;
+                        mul_added += 1;
                     }
-                    if added < max_mined
+                    if mul_added < mul_cap
                         && a != b
                         && raw.try_add_edge(Op::Div, p, b, a, "mined_div")
                     {
-                        added += 1;
+                        mul_added += 1;
                     }
                 }
             }
@@ -473,27 +513,50 @@ fn mine_cross_edges(raw: &mut RawBuilder<'_>, max_mined: usize, include_reverse:
     }
 }
 
+type BridgeConsumer = (Op, u64, u64, u64);
+type BridgeVotes = (usize, Vec<BridgeConsumer>);
+
 struct BridgeHit {
     votes: usize,
     z: u64,
     prod_op: Op,
     pa: u64,
     pb: u64,
-    consumers: Vec<(Op, u64, u64, u64)>,
+    consumers: Vec<BridgeConsumer>,
+}
+
+fn op_sort_key(op: Op) -> u8 {
+    match op {
+        Op::Add => 0,
+        Op::Sub => 1,
+        Op::Mul => 2,
+        Op::Div => 3,
+    }
 }
 
 fn mine_one_node_bridges(raw: &mut RawBuilder<'_>, max_bridges: usize) {
     let vl = raw.puzzle.value_limit;
     let is_tight = raw.puzzle.is_tight();
 
-    let mut non_roots: Vec<u64> = raw
+    let mut non_roots: Vec<(bool, usize, u64)> = raw
         .nodes
         .iter()
         .filter(|n| !n.is_root)
-        .map(|n| n.val)
+        .map(|n| {
+            let freq = raw.overlap_freq.get(&n.val).copied().unwrap_or(0);
+            (n.is_target, freq, n.val)
+        })
         .collect();
-    non_roots.sort_unstable();
-    non_roots.dedup();
+    non_roots.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    let mut seen_nr: HashSet<u64> = HashSet::with_capacity(non_roots.len());
+    non_roots.retain(|item| seen_nr.insert(item.2));
+    if non_roots.len() > 160 {
+        raw.truncated = true;
+    }
 
     let mut seeds: Vec<u64> = raw
         .nodes
@@ -504,14 +567,14 @@ fn mine_one_node_bridges(raw: &mut RawBuilder<'_>, max_bridges: usize) {
     seeds.extend(
         non_roots
             .iter()
-            .copied()
+            .map(|item| item.2)
             .take(160usize.saturating_sub(seeds.len())),
     );
     seeds.sort_unstable();
     seeds.dedup();
 
     let mut b1_votes: HashMap<u64, Vec<(Op, u64, u64, u64)>> = HashMap::new();
-    for &w in non_roots.iter().take(160) {
+    for &(_, _, w) in non_roots.iter().take(160) {
         let slack_w = vl.saturating_sub(w);
         for &p in &seeds {
             let mut push_cand = |op: Op, lv: u64, rv: u64, z: u64| {
@@ -533,7 +596,7 @@ fn mine_one_node_bridges(raw: &mut RawBuilder<'_>, max_bridges: usize) {
                 let z = p - w;
                 push_cand(Op::Sub, p, z, z);
             }
-            if p > 1 && w % p == 0 {
+            if p > 1 && w.is_multiple_of(p) {
                 let z = w / p;
                 push_cand(Op::Mul, z, p, z);
             }
@@ -544,11 +607,26 @@ fn mine_one_node_bridges(raw: &mut RawBuilder<'_>, max_bridges: usize) {
             {
                 push_cand(Op::Div, z, p, z);
             }
+            if w > 1 && p > w && p.is_multiple_of(w) {
+                let z = p / w;
+                push_cand(Op::Div, p, z, z);
+            }
         }
     }
 
     if b1_votes.is_empty() {
         return;
+    }
+    let mut b1_deduped: HashMap<u64, BridgeVotes> = HashMap::with_capacity(b1_votes.len());
+    for (z, mut consumers) in b1_votes {
+        consumers.sort_unstable_by_key(|&(op, lv, rv, cw)| (op_sort_key(op), lv, rv, cw));
+        consumers.dedup_by_key(|c| (op_sort_key(c.0), c.1, c.2, c.3));
+        let mut distinct_w: Vec<u64> = consumers.iter().map(|c| c.3).collect();
+        distinct_w.sort_unstable();
+        distinct_w.dedup();
+        if distinct_w.len() >= 2 {
+            b1_deduped.insert(z, (distinct_w.len(), consumers));
+        }
     }
 
     let mut bridge_hits: Vec<BridgeHit> = Vec::new();
@@ -556,11 +634,10 @@ fn mine_one_node_bridges(raw: &mut RawBuilder<'_>, max_bridges: usize) {
         for &b in &seeds[ia..] {
             for op in ALL_OPS {
                 if let Some(z) = checked_apply(op, a, b, vl)
-                    && let Some(consumers) = b1_votes.get(&z)
-                    && consumers.len() >= 2
+                    && let Some((votes, consumers)) = b1_deduped.get(&z)
                 {
                     bridge_hits.push(BridgeHit {
-                        votes: consumers.len(),
+                        votes: *votes,
                         z,
                         prod_op: op,
                         pa: a,
@@ -571,11 +648,10 @@ fn mine_one_node_bridges(raw: &mut RawBuilder<'_>, max_bridges: usize) {
                 if a != b
                     && matches!(op, Op::Sub | Op::Div)
                     && let Some(z) = checked_apply(op, b, a, vl)
-                    && let Some(consumers) = b1_votes.get(&z)
-                    && consumers.len() >= 2
+                    && let Some((votes, consumers)) = b1_deduped.get(&z)
                 {
                     bridge_hits.push(BridgeHit {
-                        votes: consumers.len(),
+                        votes: *votes,
                         z,
                         prod_op: op,
                         pa: b,
@@ -609,6 +685,7 @@ fn mine_one_node_bridges(raw: &mut RawBuilder<'_>, max_bridges: usize) {
 
 fn compact_pruned(raw: RawBuilder<'_>) -> UnionHypergraph {
     let raw_n = raw.nodes.len();
+    let truncated = raw.truncated;
     let mut in_edges_raw: Vec<Vec<usize>> = vec![Vec::new(); raw_n];
     let mut out_edges_raw: Vec<Vec<usize>> = vec![Vec::new(); raw_n];
     for (ei, e) in raw.edges.iter().enumerate() {
@@ -759,6 +836,7 @@ fn compact_pruned(raw: RawBuilder<'_>) -> UnionHypergraph {
         nodes,
         edges,
         target_nodes,
+        truncated,
         val_to_node,
         edge_lookup,
     }

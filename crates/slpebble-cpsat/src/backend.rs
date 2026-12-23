@@ -90,7 +90,10 @@ impl ExactModel {
             if let Some(last) = coalesced.last_mut()
                 && last.0 == v
             {
-                last.1 += c;
+                last.1 = last
+                    .1
+                    .checked_add(c)
+                    .expect("exact model constraint coefficient overflow");
             } else {
                 coalesced.push((v, c));
             }
@@ -123,7 +126,10 @@ impl ExactModel {
         let mut map: HashMap<usize, i64> = HashMap::new();
         for (v, c) in terms {
             if c != 0 {
-                *map.entry(v).or_insert(0) += c;
+                let entry = map.entry(v).or_insert(0);
+                *entry = entry
+                    .checked_add(c)
+                    .expect("exact model objective coefficient overflow");
             }
         }
         let mut obj: Vec<(usize, i64)> = map.into_iter().filter(|&(_, c)| c != 0).collect();
@@ -320,18 +326,23 @@ impl ExactSolverBackend for MicrolpBackend {
         let warm_start = if model.hints.is_empty() {
             None
         } else {
-            let mut hint_map = HashMap::with_capacity(model.vars.len());
+            let mut hint_map = HashMap::with_capacity(model.hints.len());
             for &(v, val) in &model.hints {
-                hint_map.insert(v, val);
-            }
-            if hint_map.len() == model.vars.len() {
-                let mut hw = Vec::with_capacity(model.vars.len());
-                for (i, &lv) in lp_vars.iter().enumerate() {
-                    hw.push((lv, hint_map[&i] as f64));
+                if v < lp_vars.len() {
+                    hint_map.insert(v, val);
                 }
-                Some(hw)
-            } else {
+            }
+            if hint_map.is_empty() {
                 None
+            } else {
+                let mut entries: Vec<(usize, i64)> = hint_map.into_iter().collect();
+                entries.sort_unstable_by_key(|&(v, _)| v);
+                Some(
+                    entries
+                        .into_iter()
+                        .map(|(v, val)| (lp_vars[v], val as f64))
+                        .collect(),
+                )
             }
         };
 
@@ -360,7 +371,11 @@ impl ExactSolverBackend for MicrolpBackend {
                     Ok(SolveOutput {
                         status,
                         values,
-                        best_bound: Some(sol.objective()),
+                        best_bound: if status == SolveStatus::Optimal {
+                            Some(sol.objective())
+                        } else {
+                            None
+                        },
                     })
                 }
                 Err(_) => Ok(SolveOutput {
@@ -576,7 +591,6 @@ impl ExactSolverBackend for PumpkinBackend {
                     .iter()
                     .map(|&pv| i64::from(sol.get_integer_value(pv)))
                     .collect();
-                let obj = f64::from(sol.get_integer_value(obj_var));
                 if !model.verify_solution(&values) {
                     return Ok(SolveOutput {
                         status: SolveStatus::Unknown,
@@ -587,7 +601,7 @@ impl ExactSolverBackend for PumpkinBackend {
                 Ok(SolveOutput {
                     status: SolveStatus::Feasible,
                     values,
-                    best_bound: Some(obj),
+                    best_bound: None,
                 })
             }
             OptimisationResult::Unsatisfiable => Ok(SolveOutput {
@@ -688,6 +702,23 @@ impl ExactSolverBackend for OrToolsBackend {
         }
 
         for c in &model.constraints {
+            if c.terms.is_empty() {
+                let mut ok = true;
+                if c.lb != i64::MIN && 0 < c.lb {
+                    ok = false;
+                }
+                if c.ub != i64::MAX && 0 > c.ub {
+                    ok = false;
+                }
+                if !ok {
+                    return Ok(SolveOutput {
+                        status: SolveStatus::Infeasible,
+                        values: Vec::new(),
+                        best_bound: None,
+                    });
+                }
+                continue;
+            }
             let vars: Vec<IntVar> = c.terms.iter().map(|&(v, _)| cp_vars[v]).collect();
             let coeffs: Vec<i64> = c.terms.iter().map(|&(_, coef)| coef).collect();
             let expr = LinearExpr::weighted_sum(&vars, &coeffs);
@@ -708,11 +739,21 @@ impl ExactSolverBackend for OrToolsBackend {
             cp.minimize(LinearExpr::weighted_sum(&vars, &coeffs));
         }
 
-        for &(v, val) in &model.hints {
-            cp.add_hint(cp_vars[v], val);
+        if !model.hints.is_empty() {
+            let mut hint_map = HashMap::with_capacity(model.hints.len());
+            for &(v, val) in &model.hints {
+                if v < cp_vars.len() {
+                    hint_map.insert(v, val);
+                }
+            }
+            let mut entries: Vec<(usize, i64)> = hint_map.into_iter().collect();
+            entries.sort_unstable_by_key(|&(v, _)| v);
+            for (v, val) in entries {
+                cp.add_hint(cp_vars[v], val);
+            }
         }
 
-        let seed_i32 = i32::try_from(cfg.seed).unwrap_or(42);
+        let seed_i32 = (cfg.seed & 0x7FFF_FFFF).cast_signed();
         let params = SatParameters::default()
             .with_max_time(cfg.time_limit_secs.max(0.01))
             .with_num_workers(i32::try_from(cfg.num_workers.max(1)).unwrap_or(1))
@@ -737,6 +778,13 @@ impl ExactSolverBackend for OrToolsBackend {
         }
 
         let values: Vec<i64> = cp_vars.iter().map(|&v| resp.value(v)).collect();
+        if !model.verify_solution(&values) {
+            return Ok(SolveOutput {
+                status: SolveStatus::Unknown,
+                values: Vec::new(),
+                best_bound: None,
+            });
+        }
         Ok(SolveOutput {
             status,
             values,

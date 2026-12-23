@@ -14,10 +14,12 @@ use slpebble_store::HypergraphBridge;
 
 use crate::archive::EliteArchive;
 use crate::context::LnsWorkspace;
+use crate::mc_split::mc_split_archive;
 use crate::ops::{
     LnsOpKind, egraph_rewrite_with, hub_perturb_with, joint_cone_cut_with, prune_and_squeeze,
     window_order_beam_with,
 };
+use crate::triwalk::{TriwalkConfig, run_triwalk};
 
 /// Structural health tie-breaking potential Phi(G) for zero-delta Simulated Annealing walks.
 ///
@@ -86,6 +88,12 @@ pub struct MemeticConfig {
     pub seed: u64,
     /// Maximum discovered bridges retained per puzzle run.
     pub max_bridges: usize,
+    /// Enable value-set triple annealing (`triwalk`) share inside Wave 1.
+    pub enable_triwalk: bool,
+    /// Enable polynomial min-s-t-cut lineage crossover (`mc_split`) prior to Wave 2.
+    pub enable_mc_split: bool,
+    /// Fraction of Wave 1 time dedicated to `triwalk` when `enable_triwalk` is set.
+    pub triwalk_frac: f64,
     /// Optional external hard wall-clock deadline overriding wave budgets.
     pub deadline: Option<Instant>,
     /// Optional cooperative cancellation signal checked across SA bursts and waves.
@@ -106,6 +114,9 @@ impl Default for MemeticConfig {
             sa_t_min: 0.01,
             seed: 2026,
             max_bridges: 256,
+            enable_triwalk: true,
+            enable_mc_split: true,
+            triwalk_frac: 0.35,
             deadline: None,
             cancel: None,
         }
@@ -458,8 +469,17 @@ pub fn run_memetic(
     };
     let clamp_deadline = |dl: Instant| cfg.deadline.map_or(dl, |ext| dl.min(ext));
 
-    let wave1_deadline = clamp_deadline(Instant::now() + wave1_dur);
-    let per_seed_dur = wave1_dur / u32::try_from(seed_indices.len()).unwrap_or(1);
+    let tw_frac = cfg.triwalk_frac.clamp(0.0, 0.8);
+    let run_tw = cfg.enable_triwalk && tw_frac > 0.0 && wave1_dur >= Duration::from_millis(80);
+    let sa_dur = if run_tw {
+        Duration::from_secs_f64((wave1_dur.as_secs_f64() * (1.0 - tw_frac)).max(0.02))
+    } else {
+        wave1_dur
+    };
+    let tw_dur = wave1_dur.saturating_sub(sa_dur);
+
+    let wave1_deadline = clamp_deadline(Instant::now() + sa_dur);
+    let per_seed_dur = sa_dur / u32::try_from(seed_indices.len()).unwrap_or(1);
     for &si in &seed_indices {
         let now = Instant::now();
         if now >= wave1_deadline || is_cancelled() {
@@ -480,6 +500,37 @@ pub fn run_memetic(
         );
         for c in br.discovered {
             let _ = archive.insert(c);
+        }
+    }
+
+    if run_tw && !tw_dur.is_zero() && !is_cancelled() {
+        let tw_start = archive.best().expect("archive non-empty").clone();
+        let tw_cfg = TriwalkConfig {
+            time_limit_secs: tw_dur.as_secs_f64(),
+            seed: slpebble_core::zobrist::splitmix64(cfg.seed ^ 0x5452_4957),
+            deadline: Some(clamp_deadline(Instant::now() + tw_dur)),
+            cancel: cfg.cancel.clone(),
+            ..TriwalkConfig::default()
+        };
+        let tw = run_triwalk(puzzle, &tw_start, None, &tw_cfg, ws);
+        moves_attempted += tw.steps_attempted;
+        moves_accepted += tw.moves_accepted;
+        for c in tw.elites {
+            let _ = archive.insert(c);
+        }
+        let _ = archive.insert(tw.best);
+    }
+
+    // Min-s-t-cut lineage crossover prior to Wave 2 CP-SAT.
+    if cfg.enable_mc_split && archive.len() >= 2 && !is_cancelled() {
+        let before_mc_ops = archive.best().map_or(usize::MAX, |b| b.program.len());
+        let snap_mc = archive.snapshot();
+        let mc_elites = snap_mc.diverse_subset(cfg.max_recombine_elites.max(6));
+        for child in mc_split_archive(puzzle, &mc_elites, 6) {
+            let child_ops = child.program.len();
+            if archive.insert(child) && child_ops < before_mc_ops {
+                recombine_wins += 1;
+            }
         }
     }
 

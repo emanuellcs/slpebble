@@ -23,7 +23,9 @@ use slpebble_core::{
     load_practice_puzzles_csv, load_puzzles_csv, load_submission_csv, verify_program,
 };
 use slpebble_cpsat::{BackendChoice, RecombineConfig, recombine_candidates};
-use slpebble_lns::{LnsWorkspace, MemeticConfig, run_memetic};
+use slpebble_lns::{
+    LnsWorkspace, MemeticConfig, TriwalkConfig, mc_split_archive, run_memetic, run_triwalk,
+};
 use slpebble_mitm_gpu::CpuAffineScanner;
 use slpebble_pebble::{
     PebbleResult, canonicalize_pebble_safe, schedule_tier1a, schedule_tier1a_unchecked,
@@ -1004,6 +1006,317 @@ pub fn lns_store_partition(db_path: &Path, cfg: &LnsPartitionConfig) -> Result<L
         elites_inserted,
         moves_attempted,
         moves_accepted,
+        total_hard_lb,
+        before_total_ops,
+        after_total_ops,
+        max_peak_regs,
+        by_family_tier,
+        elapsed_sec: start.elapsed().as_secs_f64(),
+    })
+}
+
+/// Configuration for running `triwalk` (+ optional `mc_split`) across a stored DB partition.
+#[derive(Clone, Debug)]
+pub struct TriwalkPartitionConfig {
+    /// Target `practice` partition (`is_practice = 1`) when true, else scored (`is_practice = 0`).
+    pub practice: bool,
+    /// Per-puzzle `triwalk` wall-clock budget in seconds.
+    pub time_limit_secs: f64,
+    /// Parallel Rayon worker threads.
+    pub workers: usize,
+    /// Maximum stored elites loaded per puzzle (also used for `mc_split`).
+    pub max_elites: usize,
+    /// Deterministic base PRNG seed.
+    pub seed: u64,
+    /// Initial geometric uphill acceptance probability.
+    pub p_up_start: f64,
+    /// Final geometric uphill acceptance probability.
+    pub p_up_end: f64,
+    /// Run `mc_split` lineage crossover before `triwalk` when multiple elites exist.
+    pub enable_mc_split: bool,
+    /// Skip puzzles whose incumbent op count is strictly below `min_ops`.
+    pub min_ops: usize,
+}
+
+impl Default for TriwalkPartitionConfig {
+    fn default() -> Self {
+        Self {
+            practice: false,
+            time_limit_secs: 0.8,
+            workers: 8,
+            max_elites: 8,
+            seed: 2026,
+            p_up_start: 0.02,
+            p_up_end: 0.0005,
+            enable_mc_split: true,
+            min_ops: 0,
+        }
+    }
+}
+
+/// Aggregated metrics returned by [`triwalk_store_partition`].
+#[derive(Clone, Debug)]
+pub struct TriwalkRunSummary {
+    /// Total puzzles in the partition.
+    pub puzzles: usize,
+    /// Puzzles actually run through `triwalk` / `mc_split`.
+    pub active_puzzles: usize,
+    /// Strict op-count wins promoted into `bkp`.
+    pub wins: usize,
+    /// Strict wins produced directly by `mc_split` crossover.
+    pub mc_split_wins: usize,
+    /// Distinct elites newly stored in `elite_archive`.
+    pub elites_inserted: usize,
+    /// Total annealing move proposals attempted.
+    pub steps_attempted: usize,
+    /// Total annealing moves accepted.
+    pub moves_accepted: usize,
+    /// Accepted `+1` op uphill transitions.
+    pub uphill_accepted: usize,
+    /// Total 48-register schedule checks across `< 150`-op incumbents.
+    pub checks_lt150: usize,
+    /// Feasible 48-register schedule checks across `< 150`-op incumbents.
+    pub feasible_lt150: usize,
+    /// Total 48-register schedule checks across `>= 150`-op incumbents.
+    pub checks_ge150: usize,
+    /// Feasible 48-register schedule checks across `>= 150`-op incumbents.
+    pub feasible_ge150: usize,
+    /// Sum of certified Tier A lower bounds.
+    pub total_hard_lb: usize,
+    /// Total ops across the partition before `triwalk`.
+    pub before_total_ops: usize,
+    /// Total ops across the partition after `triwalk`.
+    pub after_total_ops: usize,
+    /// Maximum register peak observed after promotion.
+    pub max_peak_regs: u8,
+    /// Per-(family, tier) breakdown (populated for practice metadata).
+    pub by_family_tier: BTreeMap<(&'static str, &'static str), LnsCellStats>,
+    /// Elapsed wall-clock seconds.
+    pub elapsed_sec: f64,
+}
+
+struct TriwalkTaskOutput {
+    puzzle: Puzzle,
+    family: Option<Family>,
+    design_tier: Option<DesignTier>,
+    hard_lb: usize,
+    before_ops: usize,
+    after_ops: usize,
+    peak_regs: u8,
+    active: bool,
+    improved: bool,
+    mc_split_won: bool,
+    best: Option<CandidateDag>,
+    elites: Vec<CandidateDag>,
+    steps_attempted: usize,
+    moves_accepted: usize,
+    uphill_accepted: usize,
+    schedule_checks: usize,
+    schedule_feasible: usize,
+}
+
+/// Runs `triwalk` (and optional `mc_split` crossover) in parallel over a stored DB partition.
+pub fn triwalk_store_partition(
+    db_path: &Path,
+    cfg: &TriwalkPartitionConfig,
+) -> Result<TriwalkRunSummary> {
+    let start = Instant::now();
+    let mut store =
+        Store::open(db_path).with_context(|| format!("open db {}", db_path.display()))?;
+    let tasks = load_partition_tasks(&store, cfg.practice, cfg.max_elites.max(2))?;
+
+    let total_tasks = tasks.len();
+    let done_cnt = AtomicUsize::new(0);
+    let win_cnt = AtomicUsize::new(0);
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(cfg.workers.max(1))
+        .build()
+        .context("build triwalk rayon pool")?;
+
+    let results: Vec<TriwalkTaskOutput> = pool.install(|| {
+        tasks
+            .into_par_iter()
+            .enumerate()
+            .map_init(LnsWorkspace::default, |ws, (idx, task)| {
+                let before_ops = task
+                    .candidates
+                    .iter()
+                    .map(|c| c.program.len())
+                    .min()
+                    .unwrap_or(task.incumbent_ops)
+                    .min(task.incumbent_ops);
+                let mut out = TriwalkTaskOutput {
+                    puzzle: task.puzzle,
+                    family: task.family,
+                    design_tier: task.design_tier,
+                    hard_lb: task.hard_lb,
+                    before_ops,
+                    after_ops: before_ops,
+                    peak_regs: task.incumbent_peak,
+                    active: false,
+                    improved: false,
+                    mc_split_won: false,
+                    best: None,
+                    elites: Vec::new(),
+                    steps_attempted: 0,
+                    moves_accepted: 0,
+                    uphill_accepted: 0,
+                    schedule_checks: 0,
+                    schedule_feasible: 0,
+                };
+
+                let skip = task.family == Some(Family::Tiny)
+                    || before_ops <= task.hard_lb
+                    || before_ops < cfg.min_ops
+                    || task.candidates.is_empty();
+                if !skip {
+                    out.active = true;
+                    let mut start_cand = task
+                        .candidates
+                        .iter()
+                        .min_by_key(|c| (c.program.len(), c.peak_regs, c.dag.bit_sum()))
+                        .expect("non-empty candidates")
+                        .clone();
+                    let mut extra_elites = Vec::new();
+                    if cfg.enable_mc_split && task.candidates.len() >= 2 {
+                        for child in mc_split_archive(&out.puzzle, &task.candidates, 6) {
+                            if (child.program.len(), child.peak_regs, child.dag.bit_sum())
+                                < (
+                                    start_cand.program.len(),
+                                    start_cand.peak_regs,
+                                    start_cand.dag.bit_sum(),
+                                )
+                            {
+                                if child.program.len() < before_ops {
+                                    out.mc_split_won = true;
+                                }
+                                start_cand = child.clone();
+                            }
+                            extra_elites.push(child);
+                        }
+                    }
+
+                    let tw_cfg = TriwalkConfig {
+                        time_limit_secs: cfg.time_limit_secs,
+                        p_up_start: cfg.p_up_start,
+                        p_up_end: cfg.p_up_end,
+                        seed: splitmix64(cfg.seed ^ (idx as u64)),
+                        ..TriwalkConfig::default()
+                    };
+                    let tw = run_triwalk(&out.puzzle, &start_cand, None, &tw_cfg, ws);
+                    out.steps_attempted = tw.steps_attempted;
+                    out.moves_accepted = tw.moves_accepted;
+                    out.uphill_accepted = tw.uphill_accepted;
+                    out.schedule_checks = tw.schedule_checks;
+                    out.schedule_feasible = tw.schedule_feasible;
+                    out.elites.extend(extra_elites);
+                    out.elites.extend(tw.elites);
+
+                    let new_ops = tw.best.program.len();
+                    if new_ops < before_ops
+                        || (new_ops == before_ops && tw.best.peak_regs < task.incumbent_peak)
+                    {
+                        out.after_ops = new_ops;
+                        out.peak_regs = tw.best.peak_regs;
+                        out.improved = new_ops < before_ops;
+                        out.best = Some(tw.best);
+                        if out.improved {
+                            win_cnt.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+
+                let done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                if done.is_multiple_of(50) || done == total_tasks {
+                    let wins = win_cnt.load(Ordering::Relaxed);
+                    eprintln!(
+                        "[triwalk] progress {done}/{total_tasks} wins={wins} elapsed={:.1}s",
+                        start.elapsed().as_secs_f64()
+                    );
+                }
+                out
+            })
+            .collect()
+    });
+
+    let mut active_puzzles = 0usize;
+    let mut wins = 0usize;
+    let mut mc_split_wins = 0usize;
+    let mut elites_inserted = 0usize;
+    let mut steps_attempted = 0usize;
+    let mut moves_accepted = 0usize;
+    let mut uphill_accepted = 0usize;
+    let mut checks_lt150 = 0usize;
+    let mut feasible_lt150 = 0usize;
+    let mut checks_ge150 = 0usize;
+    let mut feasible_ge150 = 0usize;
+    let mut total_hard_lb = 0usize;
+    let mut before_total_ops = 0usize;
+    let mut after_total_ops = 0usize;
+    let mut max_peak_regs = 0u8;
+    let mut by_family_tier: BTreeMap<(&'static str, &'static str), LnsCellStats> = BTreeMap::new();
+
+    for row in results {
+        total_hard_lb += row.hard_lb;
+        before_total_ops += row.before_ops;
+        after_total_ops += row.after_ops;
+        max_peak_regs = max_peak_regs.max(row.peak_regs);
+        if row.active {
+            active_puzzles += 1;
+        }
+        steps_attempted += row.steps_attempted;
+        moves_accepted += row.moves_accepted;
+        uphill_accepted += row.uphill_accepted;
+        if row.before_ops < 150 {
+            checks_lt150 += row.schedule_checks;
+            feasible_lt150 += row.schedule_feasible;
+        } else {
+            checks_ge150 += row.schedule_checks;
+            feasible_ge150 += row.schedule_feasible;
+        }
+        if row.mc_split_won {
+            mc_split_wins += 1;
+        }
+        if row.improved {
+            wins += 1;
+        }
+        if let Some(ref best) = row.best {
+            let _ = store.promote_bkp(&row.puzzle, best)?;
+        }
+        for e in &row.elites {
+            if store.insert_elite(&row.puzzle.id, e, None)? {
+                elites_inserted += 1;
+            }
+        }
+        if let (Some(fam), Some(tier)) = (row.family, row.design_tier) {
+            let cell = by_family_tier
+                .entry((fam.as_str(), tier.as_str()))
+                .or_default();
+            cell.count += 1;
+            if row.improved {
+                cell.wins += 1;
+            }
+            cell.hard_lb_sum += row.hard_lb;
+            cell.before_ops_sum += row.before_ops;
+            cell.after_ops_sum += row.after_ops;
+            cell.max_peak_regs = cell.max_peak_regs.max(row.peak_regs);
+        }
+    }
+
+    Ok(TriwalkRunSummary {
+        puzzles: total_tasks,
+        active_puzzles,
+        wins,
+        mc_split_wins,
+        elites_inserted,
+        steps_attempted,
+        moves_accepted,
+        uphill_accepted,
+        checks_lt150,
+        feasible_lt150,
+        checks_ge150,
+        feasible_ge150,
         total_hard_lb,
         before_total_ops,
         after_total_ops,

@@ -7,9 +7,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use slpebble_construct::ConstructConfig;
 use slpebble_cpsat::{BackendChoice, ortools_enabled};
 use slpebble_orchestrator::{
-    CampaignConfig, LnsPartitionConfig, RecombinePartitionConfig, benchmark_practice_with,
-    calibrate_store, construct_scored_into_store_with, core_layer, lift_baseline_into_store,
-    lns_store_partition, recombine_store_partition, run_campaign,
+    CampaignConfig, LnsPartitionConfig, RecombinePartitionConfig, TriwalkPartitionConfig,
+    benchmark_practice_with, calibrate_store, construct_scored_into_store_with, core_layer,
+    lift_baseline_into_store, lns_store_partition, recombine_store_partition, run_campaign,
+    triwalk_store_partition,
 };
 use slpebble_store::Store;
 
@@ -144,6 +145,42 @@ enum Commands {
         #[arg(long, default_value_t = 2026)]
         seed: u64,
         /// Optional path to export `submission.csv` after scored LNS.
+        #[arg(long)]
+        export: Option<PathBuf>,
+    },
+    /// Run value-set triple annealing (`triwalk`) and optional `mc_split` crossover over stored archives.
+    Triwalk {
+        /// SQLite WAL database path.
+        #[arg(long)]
+        db: PathBuf,
+        /// Run over the practice partition (`is_practice = 1`) instead of scored puzzles.
+        #[arg(long, default_value_t = false)]
+        practice: bool,
+        /// Per-puzzle `triwalk` wall-clock time budget in seconds.
+        #[arg(long, default_value_t = 0.8)]
+        time_limit: f64,
+        /// Parallel puzzle worker count.
+        #[arg(long, default_value_t = 8)]
+        workers: usize,
+        /// Maximum elites loaded per puzzle (used for `mc_split`).
+        #[arg(long, default_value_t = 8)]
+        max_elites: usize,
+        /// Deterministic PRNG seed.
+        #[arg(long, default_value_t = 2026)]
+        seed: u64,
+        /// Initial geometric uphill acceptance probability.
+        #[arg(long, default_value_t = 0.02)]
+        p_up_start: f64,
+        /// Final geometric uphill acceptance probability.
+        #[arg(long, default_value_t = 0.0005)]
+        p_up_end: f64,
+        /// Disable `mc_split` lineage crossover before `triwalk`.
+        #[arg(long, default_value_t = false)]
+        no_mc_split: bool,
+        /// Skip puzzles with incumbent op count strictly below `min_ops`.
+        #[arg(long, default_value_t = 0)]
+        min_ops: usize,
+        /// Optional path to export `submission.csv` after scored `triwalk`.
         #[arg(long)]
         export: Option<PathBuf>,
     },
@@ -520,6 +557,91 @@ fn main() -> Result<()> {
                 summary.elites_inserted,
                 summary.moves_accepted,
                 summary.moves_attempted,
+                summary.before_total_ops,
+                summary.after_total_ops,
+                summary
+                    .before_total_ops
+                    .saturating_sub(summary.after_total_ops),
+                summary.total_hard_lb,
+                summary.max_peak_regs,
+                summary.elapsed_sec
+            );
+            if practice {
+                println!(
+                    "family,tier,count,wins,win_pct,hard_lb,before_ops,after_ops,saved,max_peak"
+                );
+                for ((fam, tier), cell) in &summary.by_family_tier {
+                    let pct = if cell.count > 0 {
+                        100.0 * (cell.wins as f64) / (cell.count as f64)
+                    } else {
+                        0.0
+                    };
+                    println!(
+                        "{},{},{},{},{:.2},{},{},{},{},{}",
+                        fam,
+                        tier,
+                        cell.count,
+                        cell.wins,
+                        pct,
+                        cell.hard_lb_sum,
+                        cell.before_ops_sum,
+                        cell.after_ops_sum,
+                        cell.before_ops_sum.saturating_sub(cell.after_ops_sum),
+                        cell.max_peak_regs
+                    );
+                }
+            }
+            if let Some(out_path) = export {
+                let store = Store::open(&db)?;
+                let exp = store.export_submission_csv(&out_path, practice)?;
+                println!(
+                    "EXPORTED rows={} total_ops={} max_cell_bytes={} path={}",
+                    exp.rows,
+                    exp.total_ops,
+                    exp.max_cell_bytes,
+                    out_path.display()
+                );
+            }
+        }
+        Commands::Triwalk {
+            db,
+            practice,
+            time_limit,
+            workers,
+            max_elites,
+            seed,
+            p_up_start,
+            p_up_end,
+            no_mc_split,
+            min_ops,
+            export,
+        } => {
+            let cfg = TriwalkPartitionConfig {
+                practice,
+                time_limit_secs: time_limit,
+                workers,
+                max_elites,
+                seed,
+                p_up_start,
+                p_up_end,
+                enable_mc_split: !no_mc_split,
+                min_ops,
+            };
+            let summary = triwalk_store_partition(&db, &cfg)?;
+            println!(
+                "TRIWALK_SUMMARY puzzles={} active={} wins={} mc_split_wins={} elites_added={} steps={} accepted={} uphill={} sched_lt150={}/{} sched_ge150={}/{} before={} after={} saved={} hard_lb={} max_peak={} elapsed_sec={:.2}",
+                summary.puzzles,
+                summary.active_puzzles,
+                summary.wins,
+                summary.mc_split_wins,
+                summary.elites_inserted,
+                summary.steps_attempted,
+                summary.moves_accepted,
+                summary.uphill_accepted,
+                summary.feasible_lt150,
+                summary.checks_lt150,
+                summary.feasible_ge150,
+                summary.checks_ge150,
                 summary.before_total_ops,
                 summary.after_total_ops,
                 summary

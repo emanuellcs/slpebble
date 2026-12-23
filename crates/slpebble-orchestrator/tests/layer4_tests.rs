@@ -21,9 +21,9 @@ use slpebble_orchestrator::bandit::{
 use slpebble_orchestrator::bounds::{ClusterFeature, PuzzleFeatures};
 use slpebble_orchestrator::calibrate::CalibrateRow;
 use slpebble_orchestrator::{
-    ArmKind, ArmState, CampaignConfig, OPERATOR_VERSION, PuzzlePrecond, check_precondition,
-    compute_hard_lb, fit_within_family_artifact, load_candidates_for_puzzle, predict_ach_floor,
-    run_campaign,
+    ArmKind, ArmState, CampaignConfig, OPERATOR_VERSION, PuzzlePrecond, TriwalkPartitionConfig,
+    check_precondition, compute_hard_lb, fit_within_family_artifact, load_candidates_for_puzzle,
+    predict_ach_floor, run_campaign, triwalk_store_partition,
 };
 use slpebble_pebble::schedule_tier1a;
 use slpebble_store::Store;
@@ -664,6 +664,94 @@ fn run_campaign_stop_drain_and_background_export_staging_cleanup() {
     assert!(
         good_leftovers.is_empty(),
         "leftover staging files: {good_leftovers:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn triwalk_store_partition_improves_and_promotes_deterministically() {
+    let dir = unique_test_dir("triwalk_store");
+    let puzzle = Puzzle {
+        id: "tw_p1".to_owned(),
+        starting_values: vec![2, 3, 5, 7],
+        targets: vec![20, 42],
+        value_limit: 500,
+        registers: 48,
+    };
+
+    let build_from_steps = |steps: &[(Op, u64, u64, u64)]| -> CandidateDag {
+        let (mut dag, mut map) = ValueDag::with_roots(&puzzle);
+        for &(op, l, r, out) in steps {
+            let id = dag.push_op(out, op, map[&l], map[&r]);
+            map.entry(out).or_insert(id);
+        }
+        dag.recompute_hashes();
+        let Ok(slpebble_pebble::PebbleResult::Feasible { program, peak_regs }) =
+            schedule_tier1a(&puzzle, &dag)
+        else {
+            panic!("feasible");
+        };
+        CandidateDag {
+            dag,
+            program,
+            peak_regs,
+            provenance: "seed".to_owned(),
+            discovery_cost_sec: 0.0,
+        }
+    };
+
+    let pa = build_from_steps(&[
+        (Op::Mul, 2, 5, 10),
+        (Op::Mul, 10, 2, 20),
+        (Op::Add, 2, 2, 4),
+        (Op::Add, 4, 4, 8),
+        (Op::Add, 8, 8, 16),
+        (Op::Add, 16, 16, 32),
+        (Op::Add, 32, 7, 39),
+        (Op::Add, 39, 3, 42),
+    ]);
+    let pb = build_from_steps(&[
+        (Op::Mul, 2, 3, 6),
+        (Op::Mul, 6, 7, 42),
+        (Op::Mul, 3, 3, 9),
+        (Op::Add, 9, 3, 12),
+        (Op::Add, 12, 3, 15),
+        (Op::Add, 15, 2, 17),
+        (Op::Add, 17, 3, 20),
+    ]);
+
+    let db1 = dir.join("run1.db");
+    let db2 = dir.join("run2.db");
+    for db_p in [&db1, &db2] {
+        let mut store = Store::open(db_p).unwrap();
+        store.upsert_puzzle(&puzzle, 2).unwrap();
+        assert!(store.promote_bkp(&puzzle, &pa).unwrap());
+        assert!(store.insert_elite(&puzzle.id, &pb, None).unwrap());
+    }
+
+    let cfg = TriwalkPartitionConfig {
+        practice: false,
+        time_limit_secs: 0.25,
+        workers: 1,
+        max_elites: 8,
+        seed: 2026,
+        enable_mc_split: true,
+        min_ops: 0,
+        ..TriwalkPartitionConfig::default()
+    };
+    let s1 = triwalk_store_partition(&db1, &cfg).unwrap();
+    let s2 = triwalk_store_partition(&db2, &cfg).unwrap();
+    assert_eq!(s1.wins, 1);
+    assert!(s1.mc_split_wins >= 1);
+    assert!(s1.after_total_ops <= 4);
+    assert_eq!(s1.after_total_ops, s2.after_total_ops);
+    assert_eq!(
+        Store::open_readonly(&db1)
+            .unwrap()
+            .integrity_check()
+            .unwrap(),
+        "ok"
     );
 
     let _ = fs::remove_dir_all(&dir);

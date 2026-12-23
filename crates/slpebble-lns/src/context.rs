@@ -46,7 +46,6 @@ pub fn finalize_candidate(
     if program.len() > MAX_INSTRUCTIONS {
         return None;
     }
-    program.to_json_string().ok()?;
     verify_program(puzzle, &program).ok()?;
 
     Some(CandidateDag {
@@ -80,6 +79,12 @@ pub struct DagAnalysis {
     pub req_targets: Vec<u64>,
     /// Chosen representative node index for each required target value.
     pub target_node_by_val: HashMap<u64, usize, U64BuildHasher>,
+    /// Ancestor op count (`Op` nodes only) per node index.
+    pub anc_ops: Vec<usize>,
+    /// Packed `op_words`-per-node ancestor op bitsets.
+    pub op_bits: Vec<u64>,
+    /// Number of `u64` words per node row in `op_bits`.
+    pub op_words: usize,
 }
 
 impl DagAnalysis {
@@ -147,6 +152,9 @@ impl DagAnalysis {
             is_root,
             req_targets,
             target_node_by_val,
+            anc_ops,
+            op_bits,
+            op_words: words,
         }
     }
 
@@ -352,14 +360,14 @@ fn push_subpool_val(
     }
 }
 
-/// Selects a compact, scale-diverse sub-pool (`<= 36` entries) from `ctx_vals` and populates `ws.scratch`.
-pub fn build_subpool_frontiers(
+/// Selects a compact, scale-diverse sub-pool (`<= 36` entries) from `ctx_vals`.
+#[must_use]
+pub fn select_subpool(
     puzzle: &Puzzle,
     ctx_vals: &[u64],
     out_deg_by_val: &HashMap<u64, usize, U64BuildHasher>,
     goal_targets: &[u64],
-    ws: &mut LnsWorkspace,
-) {
+) -> Vec<u64> {
     let mut subpool = Vec::with_capacity(MAX_MITM_POOL);
     let mut chosen: HashSet<u64, U64BuildHasher> =
         HashSet::with_capacity_and_hasher(MAX_MITM_POOL * 2, U64BuildHasher::default());
@@ -430,7 +438,32 @@ pub fn build_subpool_frontiers(
         push_subpool_val(v, &mut subpool, &ctx_set, &mut chosen);
     }
 
+    subpool
+}
+
+/// Selects a compact, scale-diverse sub-pool (`<= 36` entries) from `ctx_vals` and populates `ws.scratch`.
+pub fn build_subpool_frontiers(
+    puzzle: &Puzzle,
+    ctx_vals: &[u64],
+    out_deg_by_val: &HashMap<u64, usize, U64BuildHasher>,
+    goal_targets: &[u64],
+    ws: &mut LnsWorkspace,
+) {
+    let subpool = select_subpool(puzzle, ctx_vals, out_deg_by_val, goal_targets);
     build_frontiers(&subpool, puzzle.value_limit, &mut ws.scratch);
+}
+
+/// Ensures `ws.scratch.sorted_pool` contains only values present in `ctx_set`, rebuilding from
+/// `fallback_subpool` when a prior sibling search refreshed `ws.scratch` with disjoint intermediates.
+pub fn ensure_scratch_subset(
+    puzzle: &Puzzle,
+    ctx_set: &HashSet<u64, U64BuildHasher>,
+    fallback_subpool: &[u64],
+    ws: &mut LnsWorkspace,
+) {
+    if !ws.scratch.sorted_pool.iter().all(|v| ctx_set.contains(v)) {
+        build_frontiers(fallback_subpool, puzzle.value_limit, &mut ws.scratch);
+    }
 }
 
 /// Reconstructs the depth `1..=2` derivation of `val` from `FrontierScratch`.
@@ -625,16 +658,14 @@ fn synthesize_readonly(
         for &a in anchors.iter().take(10) {
             let q = goal / a;
             let r = goal % a;
+            let q_budget = if r == 0 {
+                max_steps.saturating_sub(1)
+            } else {
+                max_steps.saturating_sub(2)
+            };
             if q >= 2
-                && let Some(mut q_steps) = synthesize_readonly(
-                    puzzle,
-                    ctx_set,
-                    ctx_vals,
-                    q,
-                    ws,
-                    max_steps.saturating_sub(2),
-                    0,
-                )
+                && let Some(mut q_steps) =
+                    synthesize_readonly(puzzle, ctx_set, ctx_vals, q, ws, q_budget, 0)
                 && let Some(prod) = checked_apply(Op::Mul, a, q, limit)
             {
                 q_steps.push(PathStep {

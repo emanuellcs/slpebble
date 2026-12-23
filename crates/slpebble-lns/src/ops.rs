@@ -1,23 +1,26 @@
 //! Five orthogonal non-descendant LNS operators over canonical Value-DAGs.
 
+use std::time::{Duration, Instant};
+
 use hashbrown::{HashMap, HashSet};
 use rand::RngExt;
 use rand_xoshiro::Xoshiro256PlusPlus;
-use slpebble_core::{CandidateDag, NodeKind, Puzzle, ValueDag, checked_apply};
+use slpebble_core::{CandidateDag, NodeKind, Op, Puzzle, ValueDag, checked_apply, verify_program};
 use slpebble_mitm_cpu::{
-    AffineScanner, MitmConfig, PathStep, U64BuildHasher, ValLoc, b1_single, search_batch,
+    AffineScanner, MitmConfig, PathStep, U64BuildHasher, ValLoc, b1_single, build_frontiers,
+    search_batch,
 };
 use slpebble_pebble::{
     DEFAULT_BEAM_WIDTH, PebbleResult, schedule_tier1a_unchecked, schedule_tier1b,
 };
 use slpebble_store::HypergraphBridge;
 
-use crate::archive::compute_cone_costs;
 use crate::context::{
-    DagAnalysis, LnsWorkspace, build_subpool_frontiers, finalize_candidate,
-    find_one_step_in_context, materialize_from_scratch, synthesize_into_context,
+    DagAnalysis, LnsWorkspace, build_subpool_frontiers, ensure_scratch_subset, finalize_candidate,
+    find_one_step_in_context, materialize_from_scratch, select_subpool, synthesize_into_context,
 };
-use crate::egraph::rewrite_subdag_egraph;
+use crate::egraph::rewrite_subdag_egraph_with;
+use crate::memetic::health_potential;
 
 /// Discrete Large Neighborhood Search operator identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -59,12 +62,47 @@ pub struct LnsMoveOutcome {
     pub op: LnsOpKind,
 }
 
+fn is_better_cand(cand: &CandidateDag, best: &CandidateDag, req_targets: &[u64]) -> bool {
+    (cand.program.len(), cand.peak_regs, cand.dag.bit_sum())
+        .cmp(&(best.program.len(), best.peak_regs, best.dag.bit_sum()))
+        .then_with(|| {
+            health_potential(&cand.dag, cand.peak_regs, req_targets).total_cmp(&health_potential(
+                &best.dag,
+                best.peak_regs,
+                req_targets,
+            ))
+        })
+        .is_lt()
+}
+
+type SeedSig = Vec<(u8, u64, u64, u64)>;
+
+fn step_op_code(op: Op) -> u8 {
+    match op {
+        Op::Add => 0,
+        Op::Sub => 1,
+        Op::Mul => 2,
+        Op::Div => 3,
+    }
+}
+
 /// Operator 1: Destroys `k in 1..=6` target exclusive cones (`K`) and rebuilds jointly into `I(K)`.
 pub fn joint_cone_cut(
     puzzle: &Puzzle,
     dag: &ValueDag,
     rng: &mut Xoshiro256PlusPlus,
     ws: &mut LnsWorkspace,
+) -> LnsMoveOutcome {
+    joint_cone_cut_with(puzzle, dag, rng, ws, false)
+}
+
+/// Operator 1 with optional `+1` instruction uphill acceptance for SA exploration.
+pub fn joint_cone_cut_with(
+    puzzle: &Puzzle,
+    dag: &ValueDag,
+    rng: &mut Xoshiro256PlusPlus,
+    ws: &mut LnsWorkspace,
+    allow_uphill: bool,
 ) -> LnsMoveOutcome {
     let mut out = LnsMoveOutcome {
         candidate: None,
@@ -77,7 +115,14 @@ pub fn joint_cone_cut(
     }
 
     let analysis = DagAnalysis::analyze(puzzle, dag);
-    let cone_costs = compute_cone_costs(&req, dag);
+    let cone_costs: Vec<u16> = req
+        .iter()
+        .map(|t| {
+            analysis.target_node_by_val.get(t).map_or(u16::MAX, |&idx| {
+                u16::try_from(analysis.anc_ops[idx]).unwrap_or(u16::MAX)
+            })
+        })
+        .collect();
 
     let k = if req.len() <= 2 {
         req.len()
@@ -87,53 +132,67 @@ pub fn joint_cone_cut(
 
     let seed_idx = rng.random_range(0..req.len());
     let seed_val = req[seed_idx];
-    let mut ranked_targets: Vec<(usize, u16, u64)> = req
+    let seed_node = analysis.target_node_by_val.get(&seed_val).copied();
+    let words = analysis.op_words;
+    let mut ranked_targets: Vec<(u32, u16, u16, u64)> = req
         .iter()
         .enumerate()
         .map(|(i, &val)| {
-            let bit_dist =
-                (val.ilog2().cast_signed() - seed_val.ilog2().cast_signed()).unsigned_abs() as u16;
-            let bias = bit_dist
-                .saturating_mul(2)
-                .saturating_sub(cone_costs[i].min(10));
-            (i, bias, val)
+            let overlap = if val == seed_val {
+                u32::MAX
+            } else if let (Some(sn), Some(&tn)) = (seed_node, analysis.target_node_by_val.get(&val))
+            {
+                let sb = sn * words;
+                let tb = tn * words;
+                (0..words)
+                    .map(|w| (analysis.op_bits[sb + w] & analysis.op_bits[tb + w]).count_ones())
+                    .sum()
+            } else {
+                0
+            };
+            let bit_dist = val.ilog2().abs_diff(seed_val.ilog2()) as u16;
+            (overlap, bit_dist, cone_costs[i], val)
         })
         .collect();
-    ranked_targets.sort_by_key(|x| (x.1, u16::MAX - cone_costs[x.0]));
+    ranked_targets.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
     if rng.random_bool(0.3) {
         let pick_pool = ranked_targets.len().min(k * 3);
         let mut chosen = Vec::with_capacity(k);
         chosen.push(seed_val);
         while chosen.len() < k {
-            let c = ranked_targets[rng.random_range(0..pick_pool)].2;
+            let c = ranked_targets[rng.random_range(0..pick_pool)].3;
             if !chosen.contains(&c) {
                 chosen.push(c);
             }
         }
-        ranked_targets = chosen.into_iter().map(|v| (0, 0, v)).collect();
+        ranked_targets = chosen.into_iter().map(|v| (0, 0, 0, v)).collect();
     } else {
         ranked_targets.truncate(k);
     }
 
-    let cut_targets: Vec<u64> = ranked_targets.iter().map(|x| x.2).collect();
+    let cut_targets: Vec<u64> = ranked_targets.iter().map(|x| x.3).collect();
     let (keep_mask, cut_ops, missing) = analysis.exclusive_cone_keep(dag, &cut_targets);
     if missing.is_empty() || cut_ops == 0 {
         return out;
     }
 
     let (ctx_vals, out_deg_by_val, _) = analysis.extract_context(puzzle, dag, &keep_mask);
-    build_subpool_frontiers(puzzle, &ctx_vals, &out_deg_by_val, &missing, ws);
+    let base_subpool = select_subpool(puzzle, &ctx_vals, &out_deg_by_val, &missing);
 
-    // Harvest Primitive D bridges on multi-target cuts from the compact subpool.
-    let subpool = ws.scratch.sorted_pool.clone();
-    if missing.len() >= 2 && !subpool.is_empty() {
+    // Harvest Primitive D bridges on multi-target cuts from the compact subpool cleanly once.
+    if missing.len() >= 2 && !base_subpool.is_empty() {
         let batch_cfg = MitmConfig {
             enable_bridges: true,
             max_bridges: 12,
             ..MitmConfig::fast_repair()
         };
         let batch = search_batch(
-            &subpool,
+            &base_subpool,
             &missing,
             puzzle.value_limit,
             &batch_cfg,
@@ -150,6 +209,8 @@ pub fn joint_cone_cut(
                 });
             }
         }
+    } else {
+        build_frontiers(&base_subpool, puzzle.value_limit, &mut ws.scratch);
     }
 
     let mut orderings = Vec::with_capacity(3);
@@ -169,9 +230,16 @@ pub fn joint_cone_cut(
 
     let mut best_cand: Option<CandidateDag> = None;
     let base_ops = dag.op_count();
+    let max_cand_ops = base_ops + usize::from(allow_uphill);
+    let budget_total = cut_ops + usize::from(allow_uphill);
     let mut tried_bridge = false;
+    let mut scratch_is_base = true;
 
     for ord in &orderings {
+        if !scratch_is_base {
+            build_frontiers(&base_subpool, puzzle.value_limit, &mut ws.scratch);
+            scratch_is_base = true;
+        }
         let mut ctx_set: HashSet<u64, U64BuildHasher> = ctx_vals.iter().copied().collect();
         let mut avail = ctx_vals.clone();
         let mut steps = Vec::new();
@@ -199,8 +267,7 @@ pub fn joint_cone_cut(
             }
         }
 
-        let budget_total = cut_ops + 1;
-        for &t in ord {
+        for (step_idx, &t) in ord.iter().enumerate() {
             if steps.len() > budget_total {
                 all_ok = false;
                 break;
@@ -212,7 +279,18 @@ pub fn joint_cone_cut(
             if let Some(sub) =
                 synthesize_into_context(puzzle, &mut ctx_set, &mut avail, t, ws, rem_budget)
             {
+                let added = sub.len();
                 steps.extend(sub);
+                if added >= 2 && step_idx + 1 < ord.len() {
+                    build_subpool_frontiers(
+                        puzzle,
+                        &avail,
+                        &out_deg_by_val,
+                        &ord[step_idx + 1..],
+                        ws,
+                    );
+                    scratch_is_base = false;
+                }
             } else if !restore_original_cone_steps(
                 dag,
                 &analysis,
@@ -232,10 +310,10 @@ pub fn joint_cone_cut(
             && let Some(new_dag) = analysis.splice_steps(puzzle, dag, &keep_mask, &steps)
             && let Some(cand) =
                 finalize_candidate(puzzle, new_dag, LnsOpKind::JointConeCut.as_str(), 0.0)
-            && cand.program.len() <= base_ops
+            && cand.program.len() <= max_cand_ops
             && best_cand
                 .as_ref()
-                .is_none_or(|b| cand.program.len() < b.program.len())
+                .is_none_or(|b| is_better_cand(&cand, b, &req))
         {
             best_cand = Some(cand);
         }
@@ -254,6 +332,18 @@ pub fn hub_perturb(
     rng: &mut Xoshiro256PlusPlus,
     ws: &mut LnsWorkspace,
 ) -> LnsMoveOutcome {
+    hub_perturb_with(puzzle, dag, scanner, rng, ws, false)
+}
+
+/// Operator 2 with optional `+1` instruction uphill acceptance for SA exploration.
+pub fn hub_perturb_with(
+    puzzle: &Puzzle,
+    dag: &ValueDag,
+    scanner: Option<&dyn AffineScanner>,
+    rng: &mut Xoshiro256PlusPlus,
+    ws: &mut LnsWorkspace,
+    allow_uphill: bool,
+) -> LnsMoveOutcome {
     let mut out = LnsMoveOutcome {
         candidate: None,
         bridges: Vec::new(),
@@ -264,29 +354,38 @@ pub fn hub_perturb(
     }
 
     let analysis = DagAnalysis::analyze(puzzle, dag);
-    let mut hub_candidates: Vec<(usize, usize)> = Vec::new();
+    let mut raw_hubs: Vec<(usize, usize)> = Vec::new();
     for (idx, _node) in dag.nodes.iter().enumerate() {
         if !analysis.is_root[idx] && analysis.out_deg[idx] >= 2 {
-            hub_candidates.push((idx, analysis.out_deg[idx]));
+            raw_hubs.push((idx, analysis.out_deg[idx]));
         }
     }
-    if hub_candidates.is_empty() {
+    if raw_hubs.is_empty() {
         return out;
     }
-    hub_candidates.sort_by_key(|a| std::cmp::Reverse(a.1));
-    let pool_n = hub_candidates.len().min(8);
-    let (hub_idx, _) = hub_candidates[rng.random_range(0..pool_n)];
-    let hub_val = dag.nodes[hub_idx].val;
+    raw_hubs.sort_by_key(|a| std::cmp::Reverse(a.1));
 
-    let desc_mask = analysis.descendants(&[hub_idx]);
-    let cut_ops = desc_mask
-        .iter()
-        .enumerate()
-        .filter(|&(i, &d)| d && !analysis.is_root[i])
-        .count();
-    if cut_ops == 0 || cut_ops > 140 {
+    let mut filtered_hubs: Vec<(usize, Vec<bool>, usize)> = Vec::new();
+    for &(idx, _) in raw_hubs.iter().take(24) {
+        let desc_mask = analysis.descendants(&[idx]);
+        let cut_ops = desc_mask
+            .iter()
+            .enumerate()
+            .filter(|&(i, &d)| d && !analysis.is_root[i])
+            .count();
+        if (1..=140).contains(&cut_ops) {
+            filtered_hubs.push((idx, desc_mask, cut_ops));
+            if filtered_hubs.len() >= 8 {
+                break;
+            }
+        }
+    }
+    if filtered_hubs.is_empty() {
         return out;
     }
+    let pick_idx = rng.random_range(0..filtered_hubs.len());
+    let (hub_idx, desc_mask, cut_ops) = filtered_hubs.swap_remove(pick_idx);
+    let hub_val = dag.nodes[hub_idx].val;
 
     let keep_mask: Vec<bool> = desc_mask.iter().map(|&d| !d).collect();
     let (ctx_vals, out_deg_by_val, _) = analysis.extract_context(puzzle, dag, &keep_mask);
@@ -302,7 +401,8 @@ pub fn hub_perturb(
         return out;
     }
 
-    build_subpool_frontiers(puzzle, &ctx_vals, &out_deg_by_val, &missing, ws);
+    let base_subpool = select_subpool(puzzle, &ctx_vals, &out_deg_by_val, &missing);
+    build_frontiers(&base_subpool, puzzle.value_limit, &mut ws.scratch);
 
     let mut alt_hubs: Vec<(i32, Vec<PathStep>)> = Vec::new();
     // Candidate 0: direct rebuild with no extra injected hub.
@@ -367,12 +467,55 @@ pub fn hub_perturb(
         }
     }
 
+    // Deduplicate and prioritize alternative hub seeds by score descending (retaining direct empty seed).
+    let mut dedup_hubs: HashMap<SeedSig, (i32, Vec<PathStep>)> =
+        HashMap::with_capacity(alt_hubs.len());
+    for (score, seed_steps) in alt_hubs {
+        let mut sig: SeedSig = seed_steps
+            .iter()
+            .map(|s| (step_op_code(s.op), s.left, s.right, s.out))
+            .collect();
+        sig.sort_unstable();
+        dedup_hubs
+            .entry(sig)
+            .and_modify(|prev| {
+                if score > prev.0 {
+                    *prev = (score, seed_steps.clone());
+                }
+            })
+            .or_insert((score, seed_steps));
+    }
+    let mut ranked_alt_hubs: Vec<(i32, Vec<PathStep>)> = dedup_hubs.into_values().collect();
+    ranked_alt_hubs.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.len().cmp(&b.1.len()))
+            .then_with(|| {
+                a.1.first()
+                    .map_or(0, |s| s.out)
+                    .cmp(&b.1.first().map_or(0, |s| s.out))
+            })
+    });
+    if ranked_alt_hubs.len() > 6 {
+        ranked_alt_hubs.truncate(6);
+    }
+
     let base_ops = dag.op_count();
+    let max_cand_ops = base_ops + usize::from(allow_uphill);
+    let budget_total = cut_ops + usize::from(allow_uphill);
     let mut best_cand: Option<CandidateDag> = None;
     let mut sorted_missing = missing;
     sorted_missing.sort_unstable();
+    let mut scratch_is_base = true;
+    let alt_deadline = Instant::now() + Duration::from_millis(150);
 
-    for (_, seed_steps) in alt_hubs {
+    for (alt_idx, (_, seed_steps)) in ranked_alt_hubs.into_iter().enumerate() {
+        if alt_idx > 0 && Instant::now() >= alt_deadline {
+            break;
+        }
+        if !scratch_is_base {
+            build_frontiers(&base_subpool, puzzle.value_limit, &mut ws.scratch);
+            scratch_is_base = true;
+        }
         let mut ctx_set = ctx_lookup.clone();
         let mut avail = ctx_vals.clone();
         let mut steps = Vec::new();
@@ -392,9 +535,8 @@ pub fn hub_perturb(
             }
         }
 
-        let budget_total = cut_ops + 1;
         let mut ok = true;
-        for &t in &sorted_missing {
+        for (step_idx, &t) in sorted_missing.iter().enumerate() {
             if steps.len() > budget_total {
                 ok = false;
                 break;
@@ -405,7 +547,18 @@ pub fn hub_perturb(
             let rem = budget_total - steps.len();
             if let Some(sub) = synthesize_into_context(puzzle, &mut ctx_set, &mut avail, t, ws, rem)
             {
+                let added = sub.len();
                 steps.extend(sub);
+                if added >= 2 && step_idx + 1 < sorted_missing.len() {
+                    build_subpool_frontiers(
+                        puzzle,
+                        &avail,
+                        &out_deg_by_val,
+                        &sorted_missing[step_idx + 1..],
+                        ws,
+                    );
+                    scratch_is_base = false;
+                }
             } else if !restore_original_cone_steps(
                 dag,
                 &analysis,
@@ -425,10 +578,10 @@ pub fn hub_perturb(
             && let Some(new_dag) = analysis.splice_steps(puzzle, dag, &keep_mask, &steps)
             && let Some(cand) =
                 finalize_candidate(puzzle, new_dag, LnsOpKind::HubPerturb.as_str(), 0.0)
-            && cand.program.len() <= base_ops
+            && cand.program.len() <= max_cand_ops
             && best_cand
                 .as_ref()
-                .is_none_or(|b| cand.program.len() < b.program.len())
+                .is_none_or(|b| is_better_cand(&cand, b, &analysis.req_targets))
         {
             best_cand = Some(cand);
         }
@@ -456,6 +609,17 @@ pub fn window_order_beam(
     dag: &ValueDag,
     rng: &mut Xoshiro256PlusPlus,
     ws: &mut LnsWorkspace,
+) -> LnsMoveOutcome {
+    window_order_beam_with(puzzle, dag, rng, ws, false)
+}
+
+/// Operator 3 with optional `+1` instruction uphill acceptance for SA exploration.
+pub fn window_order_beam_with(
+    puzzle: &Puzzle,
+    dag: &ValueDag,
+    rng: &mut Xoshiro256PlusPlus,
+    ws: &mut LnsWorkspace,
+    allow_uphill: bool,
 ) -> LnsMoveOutcome {
     let mut out = LnsMoveOutcome {
         candidate: None,
@@ -498,11 +662,13 @@ pub fn window_order_beam(
     }
 
     let (ctx_vals, out_deg_by_val, _) = analysis.extract_context(puzzle, dag, &keep_mask);
-    build_subpool_frontiers(puzzle, &ctx_vals, &out_deg_by_val, &missing, ws);
+    let base_subpool = select_subpool(puzzle, &ctx_vals, &out_deg_by_val, &missing);
+    build_frontiers(&base_subpool, puzzle.value_limit, &mut ws.scratch);
 
     let m = missing.len();
-    let max_budget = cut_ops + 1;
+    let max_budget = cut_ops + usize::from(allow_uphill);
     let init_set: HashSet<u64, U64BuildHasher> = ctx_vals.iter().copied().collect();
+    let base_avail_len = ctx_vals.len();
     let mut beam = vec![BeamNode {
         steps: Vec::new(),
         bit_sum: 0,
@@ -510,10 +676,30 @@ pub fn window_order_beam(
         ctx_set: init_set,
         avail: ctx_vals,
     }];
+    let mut scratch_refreshes = 0usize;
 
     for _step in 0..m {
         let mut next_beam: Vec<BeamNode> = Vec::new();
         for state in &beam {
+            ensure_scratch_subset(puzzle, &state.ctx_set, &base_subpool, ws);
+            if scratch_refreshes < 6 && state.avail.len() >= base_avail_len + 3 {
+                let rem_targets: Vec<u64> = missing
+                    .iter()
+                    .enumerate()
+                    .filter(|&(ti, _)| (state.done_mask & (1u16 << ti)) == 0)
+                    .map(|(_, &tv)| tv)
+                    .collect();
+                if !rem_targets.is_empty() {
+                    build_subpool_frontiers(
+                        puzzle,
+                        &state.avail,
+                        &out_deg_by_val,
+                        &rem_targets,
+                        ws,
+                    );
+                    scratch_refreshes += 1;
+                }
+            }
             for (ti, &t_val) in missing.iter().enumerate() {
                 if (state.done_mask & (1u16 << ti)) != 0 {
                     continue;
@@ -557,9 +743,9 @@ pub fn window_order_beam(
         }
         next_beam.sort_by_key(|b| (b.steps.len(), b.bit_sum, b.done_mask));
         let mut kept: Vec<BeamNode> = Vec::with_capacity(BEAM_WIDTH);
-        let mut seen_masks: HashSet<(u16, usize)> = HashSet::with_capacity(BEAM_WIDTH * 2);
+        let mut seen_masks: HashSet<u16> = HashSet::with_capacity(BEAM_WIDTH * 2);
         for node in next_beam {
-            if seen_masks.insert((node.done_mask, node.steps.len())) {
+            if seen_masks.insert(node.done_mask) {
                 kept.push(node);
                 if kept.len() >= BEAM_WIDTH {
                     break;
@@ -570,6 +756,7 @@ pub fn window_order_beam(
     }
 
     let base_ops = dag.op_count();
+    let max_cand_ops = base_ops + usize::from(allow_uphill);
     let mut best_cand: Option<CandidateDag> = None;
     for state in beam {
         if state.done_mask.count_ones() as usize != m {
@@ -578,10 +765,10 @@ pub fn window_order_beam(
         if let Some(new_dag) = analysis.splice_steps(puzzle, dag, &keep_mask, &state.steps)
             && let Some(cand) =
                 finalize_candidate(puzzle, new_dag, LnsOpKind::WindowOrderBeam.as_str(), 0.0)
-            && cand.program.len() <= base_ops
+            && cand.program.len() <= max_cand_ops
             && best_cand
                 .as_ref()
-                .is_none_or(|b| cand.program.len() < b.program.len())
+                .is_none_or(|b| is_better_cand(&cand, b, &req))
         {
             best_cand = Some(cand);
         }
@@ -596,6 +783,16 @@ pub fn egraph_rewrite(
     puzzle: &Puzzle,
     dag: &ValueDag,
     rng: &mut Xoshiro256PlusPlus,
+) -> LnsMoveOutcome {
+    egraph_rewrite_with(puzzle, dag, rng, false)
+}
+
+/// Operator 4 with optional `+1` instruction uphill acceptance for SA exploration.
+pub fn egraph_rewrite_with(
+    puzzle: &Puzzle,
+    dag: &ValueDag,
+    rng: &mut Xoshiro256PlusPlus,
+    allow_uphill: bool,
 ) -> LnsMoveOutcome {
     let req = puzzle.required_targets();
     if req.is_empty() || dag.op_count() == 0 {
@@ -613,7 +810,7 @@ pub fn egraph_rewrite(
         req[start..start + count].to_vec()
     };
 
-    let eg = rewrite_subdag_egraph(puzzle, dag, &subset, false);
+    let eg = rewrite_subdag_egraph_with(puzzle, dag, &subset, false, allow_uphill);
     LnsMoveOutcome {
         candidate: eg.candidate,
         bridges: eg.bridges,
@@ -635,8 +832,9 @@ pub fn prune_and_squeeze(puzzle: &Puzzle, orig_dag: &ValueDag) -> LnsMoveOutcome
 
     let mut cur_dag = orig_dag.clone();
     let mut changed = false;
+    let mut fusions = 0usize;
 
-    for _pass in 0..3 {
+    while fusions < 32 {
         let analysis = DagAnalysis::analyze(puzzle, &cur_dag);
         let req_set: HashSet<u64, U64BuildHasher> = analysis.req_targets.iter().copied().collect();
 
@@ -648,7 +846,7 @@ pub fn prune_and_squeeze(puzzle: &Puzzle, orig_dag: &ValueDag) -> LnsMoveOutcome
         }
 
         let mut improved_pass = false;
-        for v_idx in 0..cur_dag.nodes.len() {
+        'scan: for v_idx in 0..cur_dag.nodes.len() {
             let NodeKind::Op { left, right, .. } = cur_dag.nodes[v_idx].kind else {
                 continue;
             };
@@ -674,7 +872,6 @@ pub fn prune_and_squeeze(puzzle: &Puzzle, orig_dag: &ValueDag) -> LnsMoveOutcome
             // non-descendant context `I({p, v}) = V \ Desc({v}) \ {p}`, then re-toposort.
             let desc_v = analysis.descendants(&[v_idx]);
             for &p_idx in &single_parents {
-                let mut ctx_nodes = Vec::with_capacity(cur_dag.nodes.len());
                 let mut ctx_vals =
                     Vec::with_capacity(cur_dag.nodes.len() + puzzle.starting_values.len());
                 let mut ctx_set: HashSet<u64, U64BuildHasher> = HashSet::with_capacity_and_hasher(
@@ -682,11 +879,8 @@ pub fn prune_and_squeeze(puzzle: &Puzzle, orig_dag: &ValueDag) -> LnsMoveOutcome
                     U64BuildHasher::default(),
                 );
                 for (idx, node) in cur_dag.nodes.iter().enumerate() {
-                    if !desc_v[idx] && idx != p_idx {
-                        ctx_nodes.push(idx);
-                        if ctx_set.insert(node.val) {
-                            ctx_vals.push(node.val);
-                        }
+                    if !desc_v[idx] && idx != p_idx && ctx_set.insert(node.val) {
+                        ctx_vals.push(node.val);
                     }
                 }
                 for &sv in &puzzle.starting_values {
@@ -711,12 +905,10 @@ pub fn prune_and_squeeze(puzzle: &Puzzle, orig_dag: &ValueDag) -> LnsMoveOutcome
                     cur_dag = cand.dag.clone();
                     out.candidate = Some(cand);
                     changed = true;
+                    fusions += 1;
                     improved_pass = true;
-                    break;
+                    break 'scan;
                 }
-            }
-            if improved_pass {
-                break;
             }
         }
         if !improved_pass {
@@ -724,30 +916,31 @@ pub fn prune_and_squeeze(puzzle: &Puzzle, orig_dag: &ValueDag) -> LnsMoveOutcome
         }
     }
 
-    // Attempt Tier 1B beam scheduling only when register peak is near 48.
+    // Attempt Tier 1B beam scheduling only when register peak is near 48 against canonicalized DAG.
     let orig_peak = schedule_tier1a_unchecked(orig_dag).map_or(u8::MAX, |r| r.peak_regs());
     let cur_peak = if changed {
         out.candidate.as_ref().map_or(u8::MAX, |c| c.peak_regs)
     } else {
         orig_peak
     };
-    if cur_peak >= 44 {
-        let cand_ref = out.candidate.as_ref().map_or(&cur_dag, |c| &c.dag);
-        if let Ok(PebbleResult::Feasible { program, peak_regs }) =
-            schedule_tier1b(puzzle, cand_ref, DEFAULT_BEAM_WIDTH)
-            && peak_regs < cur_peak
-            && let Some(mut best) = finalize_candidate(
+    if cur_peak >= 44
+        && let Some(mut best) = out.candidate.clone().or_else(|| {
+            finalize_candidate(
                 puzzle,
-                cand_ref.clone(),
+                cur_dag.clone(),
                 LnsOpKind::PruneAndSqueeze.as_str(),
                 0.0,
             )
-            && best.program.len() == program.len()
-        {
-            best.program = program;
-            best.peak_regs = peak_regs;
-            out.candidate = Some(best);
-        }
+        })
+        && let Ok(PebbleResult::Feasible { program, peak_regs }) =
+            schedule_tier1b(puzzle, &best.dag, DEFAULT_BEAM_WIDTH)
+        && peak_regs < best.peak_regs.min(cur_peak)
+        && program.len() == best.program.len()
+        && verify_program(puzzle, &program).is_ok()
+    {
+        best.program = program;
+        best.peak_regs = peak_regs;
+        out.candidate = Some(best);
     }
 
     out

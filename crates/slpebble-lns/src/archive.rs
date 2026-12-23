@@ -26,6 +26,7 @@ pub struct EliteEntry {
     pub sorted_vals: Vec<u64>,
     /// Transitive ancestor op count per index in `puzzle.required_targets()`.
     pub cone_costs: Vec<u16>,
+    entry_id: u64,
 }
 
 /// Immutable read-only archive snapshot safely shareable across parallel workers.
@@ -124,6 +125,7 @@ pub struct EliteArchive {
     jaccard_threshold: f64,
     entries: Vec<EliteEntry>,
     generation: u64,
+    next_entry_id: u64,
 }
 
 impl EliteArchive {
@@ -137,6 +139,7 @@ impl EliteArchive {
             jaccard_threshold: jaccard_threshold.clamp(0.1, 0.99),
             entries: Vec::new(),
             generation: 0,
+            next_entry_id: 1,
         }
     }
 
@@ -227,14 +230,19 @@ impl EliteArchive {
             .map(|e| sorted_value_jaccard(&sorted_vals, &e.sorted_vals))
             .fold(0.0_f64, f64::max);
 
-        if self.entries.len() >= self.capacity
-            && !improves_best
-            && !improves_cone
-            && max_jaccard >= self.jaccard_threshold
-        {
-            return false;
+        if self.entries.len() >= self.capacity {
+            let best_ops = self.entries[0].op_count;
+            let jaccard_ceil = best_ops + best_ops.div_ceil(4) + 8;
+            let cone_ceil = best_ops + best_ops.div_ceil(2) + 8;
+            let allow_by_cone = improves_cone && op_count <= cone_ceil;
+            let allow_by_jacc = max_jaccard < self.jaccard_threshold && op_count <= jaccard_ceil;
+            if !improves_best && !allow_by_cone && !allow_by_jacc {
+                return false;
+            }
         }
 
+        let new_id = self.next_entry_id;
+        self.next_entry_id += 1;
         self.entries.push(EliteEntry {
             cand,
             op_count,
@@ -242,25 +250,30 @@ impl EliteArchive {
             bit_sum,
             sorted_vals,
             cone_costs,
+            entry_id: new_id,
         });
 
         self.entries
             .sort_by_key(|e| (e.op_count, e.peak_regs, e.bit_sum, e.cand.dag.edge_hash));
 
-        if self.entries.len() > self.capacity {
-            self.evict_one();
+        if self.entries.len() > self.capacity && self.evict_one() == Some(new_id) {
+            return false;
         }
         self.generation += 1;
         true
     }
 
-    fn evict_one(&mut self) {
+    fn evict_one(&mut self) -> Option<u64> {
         if self.entries.len() <= 1 {
-            return;
+            return None;
         }
         let n = self.entries.len();
         let mut protected = vec![false; n];
         protected[0] = true;
+        let mut protected_cnt = 1usize;
+        let best_ops = self.entries[0].op_count;
+        let immunity_ceil = best_ops + (best_ops * 7).div_ceil(20) + 8;
+        let max_protected = self.capacity.saturating_sub(1).max(1);
 
         for ti in 0..self.req_targets.len() {
             let min_c = self
@@ -275,8 +288,13 @@ impl EliteArchive {
                     champs.push(idx);
                 }
             }
-            if champs.len() == 1 {
+            if champs.len() == 1
+                && !protected[champs[0]]
+                && self.entries[champs[0]].op_count <= immunity_ceil
+                && protected_cnt < max_protected
+            {
                 protected[champs[0]] = true;
+                protected_cnt += 1;
             }
         }
 
@@ -304,9 +322,7 @@ impl EliteArchive {
             }
         }
 
-        if let Some(idx) = victim {
-            self.entries.remove(idx);
-        }
+        victim.map(|idx| self.entries.remove(idx).entry_id)
     }
 }
 
@@ -354,8 +370,11 @@ pub fn sorted_value_jaccard(a: &[u64], b: &[u64]) -> f64 {
 /// Computes exact op-ancestor cone sizes for every value in `req_targets`.
 #[must_use]
 pub fn compute_cone_costs(req_targets: &[u64], dag: &ValueDag) -> Vec<u16> {
-    if req_targets.is_empty() || dag.nodes.is_empty() {
-        return vec![0; req_targets.len()];
+    if req_targets.is_empty() {
+        return Vec::new();
+    }
+    if dag.nodes.is_empty() {
+        return vec![u16::MAX; req_targets.len()];
     }
     let n = dag.nodes.len();
     let words = n.div_ceil(64);

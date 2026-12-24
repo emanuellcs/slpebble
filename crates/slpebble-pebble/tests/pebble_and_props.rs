@@ -6,8 +6,9 @@ use slpebble_core::{
 };
 use slpebble_pebble::{
     CompressedDag, DEFAULT_BEAM_WIDTH, DEFAULT_MAX_SPLITS, PebbleResult, canonicalize_pebble_safe,
-    color_schedule, eval_order, eval_order_trace, find_exact_min_peak_bnb,
-    rematerialize_bottleneck, schedule_tier1a, schedule_tier1b, schedule_tier2a,
+    color_schedule, eval_order, eval_order_trace, eval_tier1a_best_unchecked,
+    eval_tier1a_or_1b_best_unchecked, find_exact_min_peak_bnb, rematerialize_bottleneck,
+    schedule_tier1a, schedule_tier1b, schedule_tier2a,
 };
 
 fn reg(i: u8) -> Reg {
@@ -585,5 +586,151 @@ fn compressed_dag_uses_sethi_ullman_order() {
     assert_eq!(
         peak, 6,
         "heavier subtree first must yield minimal tree demand"
+    );
+}
+
+#[test]
+fn tier2b_uses_general_2op_root_split_and_excludes_bottleneck_consumed_nodes() {
+    // 48 roots: r0 = 1_000_307 has strictly a 2-op live recipe (r1 * r2 + r3) with no 1-op recipe
+    // (100, 10_003, 7, 1_000_307 share no pairwise 1-op relation, including self-ops).
+    // All remaining roots r4..r47 are large spaced values so only r0..r3 are cleanly rematerializable.
+    let mut starts = vec![1_000_307u64, 100, 10_003, 7];
+    for i in 0..44u64 {
+        starts.push(1_000_000_000 + 10_000 * (i * i + i + 3));
+    }
+    assert_eq!(starts.len(), 48);
+
+    let mut dag = ValueDag::new();
+    let roots: Vec<NodeId> = (0..48u8)
+        .map(|i| dag.push_root(starts[i as usize], reg(i)))
+        .collect();
+
+    // First op creates peak = 49 (all 48 roots still referenced after this step).
+    // Consume r4 at step 1 and r5 at step 2 so both die immediately after the bottleneck window
+    // without offering a 1-op recipe for r5; each of r0..r3 has strictly a 2-op recipe from the other 3.
+    let mut cur_val = starts[4] + starts[5];
+    let mut cur = dag.push_op(cur_val, Op::Add, roots[4], roots[5]);
+    cur_val += starts[4];
+    cur = dag.push_op(cur_val, Op::Add, cur, roots[4]);
+    cur_val += starts[5];
+    cur = dag.push_op(cur_val, Op::Add, cur, roots[5]);
+    for i in 6..48usize {
+        cur_val += starts[i];
+        cur = dag.push_op(cur_val, Op::Add, cur, roots[i]);
+    }
+    // Consume r0, r1, r2, r3 only after the bottleneck window ends.
+    for i in [0usize, 1, 2, 3] {
+        cur_val += starts[i];
+        cur = dag.push_op(cur_val, Op::Add, cur, roots[i]);
+    }
+    dag.recompute_hashes();
+
+    let puzzle = Puzzle {
+        id: "tier2b_root_2op".to_owned(),
+        starting_values: starts,
+        targets: vec![cur_val],
+        value_limit: 500_000_000_000,
+        registers: 48,
+    };
+    verify_dag(&puzzle, &dag).unwrap();
+    assert!(matches!(
+        schedule_tier1a(&puzzle, &dag).unwrap(),
+        PebbleResult::Infeasible { peak_regs: 49, .. }
+    ));
+
+    let (mut split_dag, res) =
+        rematerialize_bottleneck(&puzzle, &dag, None, DEFAULT_MAX_SPLITS).unwrap();
+    match res {
+        PebbleResult::Rematerialized {
+            program,
+            peak_regs,
+            extra_ops,
+        } => {
+            assert!(peak_regs <= 48);
+            assert_eq!(extra_ops, 2);
+            verify_program(&puzzle, &program).unwrap();
+        }
+        other => panic!("expected Rematerialized, got {other:?}"),
+    }
+    verify_dag(&puzzle, &split_dag).unwrap();
+    let guard_res = canonicalize_pebble_safe(&puzzle, &mut split_dag).unwrap();
+    assert!(guard_res.is_feasible());
+}
+
+#[test]
+fn tier2b_backtracks_across_multi_split_50_reg_bottleneck() {
+    // 47 roots (r0..r46) + v1 = r0/r0 + v2 = v1+v1 both needed again at the end force peak = 50.
+    // Values are spaced multiples of 100 so v1 and v2 are rematerialized across depth 2 (50 -> 49 -> 48).
+    let starts: Vec<u64> = (0..47u64).map(|i| 100_000 + i * 100).collect();
+    let mut dag = ValueDag::new();
+    let roots: Vec<NodeId> = (0..47u8)
+        .map(|i| dag.push_root(starts[i as usize], reg(i)))
+        .collect();
+
+    let v1 = dag.push_op(1, Op::Div, roots[0], roots[0]);
+    let v2 = dag.push_op(2, Op::Add, v1, v1);
+    let mut cur_val = 4u64;
+    let mut cur = dag.push_op(cur_val, Op::Add, v2, v2);
+    for i in 0..47usize {
+        cur_val += starts[i];
+        cur = dag.push_op(cur_val, Op::Add, cur, roots[i]);
+    }
+    cur_val += 1;
+    cur = dag.push_op(cur_val, Op::Add, cur, v1);
+    cur_val += 2;
+    cur = dag.push_op(cur_val, Op::Add, cur, v2);
+    cur_val += starts[46];
+    dag.push_op(cur_val, Op::Add, cur, roots[46]);
+    dag.recompute_hashes();
+
+    let puzzle = Puzzle {
+        id: "tier2b_depth2_50reg".to_owned(),
+        starting_values: starts,
+        targets: vec![cur_val],
+        value_limit: 20_000_000_000,
+        registers: 48,
+    };
+    verify_dag(&puzzle, &dag).unwrap();
+    assert!(matches!(
+        schedule_tier1a(&puzzle, &dag).unwrap(),
+        PebbleResult::Infeasible { peak_regs: 50, .. }
+    ));
+
+    let (split_dag, res) =
+        rematerialize_bottleneck(&puzzle, &dag, None, DEFAULT_MAX_SPLITS).unwrap();
+    match res {
+        PebbleResult::Rematerialized {
+            program,
+            peak_regs,
+            extra_ops,
+        } => {
+            assert!(peak_regs <= 48);
+            assert!(extra_ops >= 2);
+            verify_program(&puzzle, &program).unwrap();
+        }
+        other => panic!("expected depth-2 Rematerialized, got {other:?}"),
+    }
+    verify_dag(&puzzle, &split_dag).unwrap();
+}
+
+#[test]
+fn eval_tier1a_and_1b_best_unchecked_matches_eval_order_trace() {
+    let (_, dag48) = build_48_live_puzzle(false, false);
+    let (o1a_ok, e1a_ok) = eval_tier1a_best_unchecked(&dag48).unwrap();
+    assert_eq!(e1a_ok, eval_order_trace(&dag48, &o1a_ok, false));
+    assert!(e1a_ok.peak <= 48);
+    assert_eq!(e1a_ok.reg_cost(), 0);
+
+    let (_, dag49) = build_48_live_puzzle(true, false);
+    let (o1a, e1a) = eval_tier1a_best_unchecked(&dag49).unwrap();
+    assert_eq!(e1a, eval_order_trace(&dag49, &o1a, false));
+    assert!(e1a.peak >= 49);
+    assert!(e1a.reg_cost() > 0);
+
+    let (o1ab, e1ab) = eval_tier1a_or_1b_best_unchecked(&dag49, 16).unwrap();
+    assert_eq!(e1ab, eval_order_trace(&dag49, &o1ab, false));
+    assert!(
+        (e1ab.peak, e1ab.overflow_steps, e1ab.reg_cost())
+            <= (e1a.peak, e1a.overflow_steps, e1a.reg_cost())
     );
 }

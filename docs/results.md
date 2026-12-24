@@ -19,7 +19,8 @@ The total competition score is $`\sum_{p=1}^{1000} \lvert \text{program}_p \rver
 | Layer 3/4 hardening and 180 s OR-Tools soak (`slpebble run`) | 156,459 | 1,333,920 | 89.50% | 2 | 157 | 342 | 4,869 | Rust + Python pass |
 | Value-set `triwalk` annealing and `mc_split` crossover (`slpebble triwalk`) | 155,061 | 1,335,318 | 89.60% | 2 | 154 | 342 | 4,869 | Rust + Python pass |
 | Deep-rebuild `triwalk` (`(2,2)` lateral split + Horner chains, cooldown-gated) | 154,804 | 1,335,575 | 89.61% | 2 | 154 | 342 | 4,869 | Rust + Python pass |
-| Bonoron-pruned OR-Tools recombination + `AddCumulative` oracle (`slpebble recombine`) | **154,784** | **1,335,595** | **89.61%** | **2** | **154** | **342** | **4,869** | Rust + Python pass |
+| Bonoron-pruned OR-Tools recombination + `AddCumulative` oracle (`slpebble recombine`) | 154,784 | 1,335,595 | 89.61% | 2 | 154 | 342 | 4,869 | Rust + Python pass |
+| Register-aware `triwalk` and upgraded Tier 2B rematerialization (`slpebble triwalk`) | **154,561** | **1,335,818** | **89.63%** | **2** | **154** | **342** | **4,837** | Rust + Python pass |
 
 Scored `slpebble construct` execution details after adding `beam_dict.rs`:
 
@@ -68,7 +69,7 @@ Observations across practice ablations:
 
 | Crate | Benchmark | Median (95% CI) | Target / Scope |
 | :--- | :--- | :--- | :--- |
-| `slpebble-pebble` | `tier1a_schedule_300_ops` | `27.541 us` (`[27.368 us, 27.740 us]`) | Under `50 us` target (300-node DAG) |
+| `slpebble-pebble` | `tier1a_schedule_300_ops` | `11.647 us` (`[11.523 us, 11.678 us]`) | Under `50 us` target (300-node DAG; `-52.45%` vs `27.541 us` baseline) |
 | `slpebble-num` | `factor_1000_semiprimes_near_1e18` | `280.38 ms` (`[278.74 ms, 282.11 ms]`) | Balanced `30x30`-bit semiprimes near $10^{18}$ |
 | `slpebble-num` | `factor_1000_random_60bit` | `17.738 ms` (`[17.649 ms, 17.832 ms]`) | Uniform 60-bit (`[2.5e17, 1e18]`) |
 | `slpebble-mitm-cpu` | `build_frontiers_p44` | `4.9863 ms` (`[4.9688 ms, 5.0000 ms]`) | Under `15 ms` target ($\lvert P \rvert = 44$) |
@@ -204,21 +205,35 @@ Executed inside `slpebble-ortools` (`--backend ortools --workers 4 --solver-work
 - **Practice Partition (`--practice --time-limit 1.5`, `22.82 s`):** `103,535 -> 103,215` (`-320` ops saved, `19 / 184` non-tiny wins: `6` Stage 1, `2` Stage 2, `11` Stage 3 cluster, `0` cycle exhausted, `avg_nodes = 1,027.5`, `avg_edges = 4,266.9`, `max_peak = 48`).
 - **Scored Partition (`--time-limit 1.2`, `84.88 s`):** `154,804 -> 154,784` (`-20` ops saved, `11` wins: `6` Stage 1, `1` Stage 2, `4` Stage 3 cluster, `0` cycle exhausted, `avg_nodes = 453.1`, `avg_edges = 1,468.6`, `max_peak = 48`).
 
+### 5.8 Register-Aware `triwalk` and Upgraded Tier 2B Ablation and Scored Evaluation
+
+Evaluated on isolated snapshots (`--workers 8 --seed 2028`) with exact RBW `spanning_candidates`, 3-slot `E1Pool`, general 1/2-op delayed-placement backtracking Tier 2B rematerialization, `OrderEval` + Bonoron `reg_cost`, temporary `49..=51` register excursions (`max_overflow = 3`, `lambda_reg = 0.03`), and bottleneck-repair targeting:
+
+- **Practice Ablation (`--practice --time-limit 0.8`, baseline `103,535`):**
+
+| Configuration | After Ops | Saved | Wins (`184`) | `sched_lt150` | `sched_ge150` | Steps | Excursions / Repairs | Tier 2B Rescues | Elapsed |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `--no-reg-aware` | 76,401 | 27,134 | 161 | `259 / 259` (`100.00%`) | `1,085 / 1,160` (`93.53%`) | 92,833 | `0 / 0` | 59 | `26.62 s` |
+| Default (`reg_aware = true`) | **75,952** | **27,583** | **171** | `298 / 298` (`100.00%`) | **`1,244 / 1,253` (`99.28%`)** | 91,740 | `8 / 11` | **14** | **`23.30 s`** |
+
+  Per-family highlights for `reg_aware = true` versus `--no-reg-aware`: `independent/hard` improved `31,989 -> 31,530` (`31 -> 39` wins, `92.86%`), `shared/hard` improved `13,060 -> 12,981` (`42` wins), `mixed/hard` moved `25,709 -> 25,787` (`38 -> 40` wins), and `multiplicative/hard` moved `5,014 -> 5,025` (`38 / 38` wins, `max_peak = 47`). Throughput rose `+12.9%` (`3,487 -> 3,937 steps/s`) because `reg_cost` pruned high-overflow states early and lowered Tier 2B rescues from `59` to `14`.
+- **Scored Partition (`--time-limit 1.8`, `245.90 s`):** `154,784 -> 154,561` (`-223` ops saved, `152 / 986` active wins, `1` `mc_split` win, `2,903` elites added, `1,346,465` steps, `46,617` accepted, `417` uphill, `sched_lt150 = 1,477 / 1,477` (`100.00%`), `sched_ge150 = 686 / 733` (`93.59%`, up `+41.44` percentage points from `52.15%`), `excursions = 1`, `repairs = 61`, `tier2b_rescues = 40`, `max_peak = 48`).
+
 ## 6. Final Archive Status and Zero-Trust Dual Verification
 
-- **SQLite Archive (`submissions/slpebble.db`):** (`PRACTICE` remains at `103,535` ops with updated `hard_lb = 5,669`; isolated practice benchmark totals appear in Sections 2, 5.5, 5.6, and 5.7.)
+- **SQLite Archive (`submissions/slpebble.db`):** (`PRACTICE` remains at `103,535` ops with updated `hard_lb = 5,669`; isolated practice benchmark totals appear in Sections 2, 5.5, 5.6, 5.7, and 5.8.)
   - `PRAGMA integrity_check`: `ok`
-  - Stored rows: `bandit_stats = 4,674`, `elite_archive = 18,655`, `hypergraph_bridges = 352,319`
-  - `SCORED count=1000 solved=1000 total_ops=154784 hard_lb=28905 max_ops=342 max_bytes=4869 max_peak=48`
+  - Stored rows: `bandit_stats = 4,674`, `elite_archive = 21,557`, `hypergraph_bridges = 352,319`
+  - `SCORED count=1000 solved=1000 total_ops=154561 hard_lb=28905 max_ops=342 max_bytes=4837 max_peak=48`
   - `PRACTICE count=200 solved=200 total_ops=103535 hard_lb=5669 max_ops=1914 max_bytes=26359 max_peak=48`
 - **Standalone Rust Verifier (`./target/release/slpebble-verify`):**
 
 ```text
-VERIFIED rows=1000 total_score=154784 min=2 med=154 max=342 max_cell_bytes=4869
+VERIFIED rows=1000 total_score=154561 min=2 med=154 max=342 max_cell_bytes=4837
 ```
 
 - **Independent Pure-Python Arbitrary-Precision Verifier (`.venv/bin/python scripts/verify_submission.py`):**
 
 ```text
-PYTHON_VERIFIED rows=1000 total_score=154784 min=2 med=154 max=342 max_cell_bytes=4869
+PYTHON_VERIFIED rows=1000 total_score=154561 min=2 med=154 max=342 max_cell_bytes=4837
 ```

@@ -14,10 +14,10 @@ Key components of the solver architecture include:
 
 | Benchmark | Reference Baseline | SLPebble Score | Net Saved | Reduction | Notes |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| Competition set (`1,000` scored puzzles) | `1,490,379` | `154,421` | `1,335,958` | `89.64%` | Min `2`, med `154`, max `342`, max cell `4,837` B, peak `48` regs |
-| Practice ablation (`200` labeled puzzles) | `253,063` | `32,109` | `220,954` | `87.31%` | Isolated Layer 1 construct (`32,090` in temp DB); `16 / 16` `tiny` optimal |
+| Competition set (`1,000` scored puzzles) | `1,490,379` | `153,782` | `1,336,597` | `89.68%` | Min `2`, med `153`, max `340`, max cell `4,789` B, peak `48` regs |
+| Practice ablation (`200` labeled puzzles) | `253,063` | `31,619` | `221,444` | `87.51%` | Pre-seeded construct `31,865` + `triwalk` polish; `16 / 16` `tiny` optimal |
 
-Across the 1,000 competition puzzles, certified Tier A hard lower bounds sum to `28,905` (with `5,669` across the 200 practice puzzles and within-family 10th-percentile calibration at `334,903.9` over the `103,535`-op retained practice archive). Full stage-by-stage ablations, micro-benchmarks, calibration diagnostics, and campaign telemetry appear in [docs/results.md](docs/results.md).
+Across the 1,000 competition puzzles, certified Tier A hard lower bounds sum to `28,905` (with `5,669` across the 200 practice puzzles and within-family 10th-percentile calibration at `149,836.6` over the `31,619`-op upgraded practice archive; `720 / 1,000` scored puzzles lie above their calibrated floor). Full stage-by-stage ablations, micro-benchmarks, calibration diagnostics, and campaign telemetry appear in [docs/results.md](docs/results.md).
 
 ## Problem Formulation
 
@@ -162,6 +162,7 @@ RUST_LOG=info,egg=warn ./target/release/slpebble run \
   --gpu-workers 1 \
   --backend ortools \
   --cuda \
+  --lineage-frac 0.20 \
   --max-elites 12 \
   --export-interval-secs 120.0 \
   --puzzles ../competition-data/puzzles.csv \

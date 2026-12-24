@@ -1919,6 +1919,8 @@ dependencies = [
  "rand_xoshiro",
  "slpebble-core",
  "slpebble-mitm-cpu",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

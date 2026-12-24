@@ -1,10 +1,11 @@
-//! Criterion benchmark for 60-bit Granlund-Montgomery blocked-Bloom CPU affine scanning.
+//! Criterion benchmark for 60-bit Granlund-Montgomery blocked-Bloom CPU affine scanning and
+//! deep-rebuild (`(2,2)` lateral split and Horner chain) engines.
 
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use slpebble_mitm_cpu::AffineScanner;
-use slpebble_mitm_gpu::CpuAffineScanner;
+use slpebble_mitm_gpu::{CpuAffineScanner, CpuDeepRebuilder, DeepRebuildConfig};
 
 fn bench_affine_scan(c: &mut Criterion) {
     let value_limit = 1_000_000_000_000_000_000u64;
@@ -36,6 +37,45 @@ fn bench_affine_scan(c: &mut Criterion) {
                 black_box(&targets),
                 black_box(value_limit),
                 16,
+            )
+        });
+    });
+
+    let v_keep: Vec<u64> = vec![
+        2,
+        3,
+        5,
+        7,
+        11,
+        17,
+        29,
+        47,
+        97,
+        199,
+        503,
+        1_009,
+        4_099,
+        17_389,
+        97_001,
+        512_009,
+        1_000_003,
+        12_345_679,
+        98_765_431,
+        411_222_333,
+        9_876_543_211,
+        50_000_003_009,
+        1_234_567_890_123,
+        42_000_000_000_001,
+    ];
+    let deep_target = 98_765_431u64 * 1_009 + 199;
+    let rebuilder = CpuDeepRebuilder::new(DeepRebuildConfig::fast_cpu());
+    c.bench_function("cpu_deep_rebuild_fast_v24", |b| {
+        b.iter(|| {
+            rebuilder.rebuild(
+                black_box(&v_keep),
+                black_box(deep_target),
+                black_box(value_limit),
+                5,
             )
         });
     });

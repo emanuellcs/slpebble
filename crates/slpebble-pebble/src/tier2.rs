@@ -1,21 +1,28 @@
 //! Tier 2A compressed-DAG exact branch-and-bound / oracle scheduling and Tier 2B bottleneck rematerialization.
 
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use slpebble_core::{
-    MAX_REGS, Node, NodeId, NodeKind, Op, Puzzle, ValueDag, checked_apply, verify_dag,
+    MAX_INSTRUCTIONS, MAX_REGS, Node, NodeId, NodeKind, Op, Puzzle, ValueDag, checked_apply,
+    verify_dag,
 };
 use smallvec::SmallVec;
 
-use crate::color::{color_schedule, eval_order, eval_order_trace};
+use crate::color::{OrderEval, color_schedule, eval_order, eval_order_trace};
 use crate::tier1a::{DagMeta, schedule_tier1a_unchecked};
 use crate::tier1b::{
-    DEFAULT_BEAM_WIDTH, PebbleSearchState, beam_min_peak_order, schedule_tier1a_or_1b_unchecked,
+    DEFAULT_BEAM_WIDTH, PebbleSearchState, eval_tier1a_or_1b_best_unchecked,
+    schedule_tier1a_or_1b_unchecked,
 };
 use crate::types::{ExactOrderOracle, PebbleError, PebbleResult};
 
 const ALL_OPS: [Op; 4] = [Op::Add, Op::Sub, Op::Mul, Op::Div];
 /// Default maximum iterative node splits permitted in Tier 2B rematerialization.
 pub const DEFAULT_MAX_SPLITS: u8 = 8;
+const TIER2B_FRONTIER_WIDTH: usize = 3;
+const TIER2B_TOP_K: usize = 4;
+const TIER2B_MAX_TOTAL_EVALS: usize = 24;
+const TIER2B_E1_NODE_CAP: usize = 192;
+const TIER2B_MID_LIVE_CAP: usize = 64;
 
 /// A contracted operation chain/subtree super-node inside [`CompressedDag`].
 #[derive(Clone, Debug)]
@@ -405,7 +412,7 @@ pub(crate) fn schedule_tier2a_unchecked(
     schedule_tier1a_unchecked(dag)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum Recipe {
     OneOp {
         op: Op,
@@ -417,13 +424,14 @@ enum Recipe {
         a1: usize,
         b1: usize,
         op2: Op,
-        use_first_as_left: bool,
-        other: usize,
+        /// `None` means self-op `v1 op2 v1`; `Some((other, true))` means `v1 op2 other`;
+        /// `Some((other, false))` means `other op2 v1`.
+        second: Option<(usize, bool)>,
     },
 }
 
 impl Recipe {
-    fn cost(&self) -> usize {
+    fn cost(self) -> usize {
         match self {
             Self::OneOp { .. } => 1,
             Self::TwoOps { .. } => 2,
@@ -431,251 +439,384 @@ impl Recipe {
     }
 }
 
-fn find_remat_recipe(
-    puzzle: &Puzzle,
-    dag: &ValueDag,
-    node_idx: usize,
-    after_t2_live: &[usize],
-    last_use_step: &[usize],
-) -> Option<Recipe> {
-    let target_val = dag.nodes[node_idx].val;
-    let vl = puzzle.value_limit;
-
-    // Cost +1a: synthesize `1 = x / x` using the live value surviving furthest past `t2`.
-    if target_val == 1
-        && let Some(&x) = after_t2_live.iter().max_by_key(|&&n| last_use_step[n])
-    {
-        return Some(Recipe::OneOp {
-            op: Op::Div,
-            a: x,
-            b: x,
-        });
-    }
-
-    // Cost +1b: original operation parents already survive past `t2`.
-    if let NodeKind::Op { op, left, right } = dag.nodes[node_idx].kind {
-        let l = left.index();
-        let r = right.index();
-        if after_t2_live.binary_search(&l).is_ok() && after_t2_live.binary_search(&r).is_ok() {
-            return Some(Recipe::OneOp { op, a: l, b: r });
-        }
-    }
-
-    // Cost +1c: any direct 1-step synthesis from `after_t2_live`.
-    for (ia, &a) in after_t2_live.iter().enumerate() {
-        let va = dag.nodes[a].val;
-        for &b in &after_t2_live[ia..] {
-            let vb = dag.nodes[b].val;
-            for op in ALL_OPS {
-                if checked_apply(op, va, vb, vl) == Some(target_val) {
-                    return Some(Recipe::OneOp { op, a, b });
-                }
-                if a != b
-                    && matches!(op, Op::Sub | Op::Div)
-                    && checked_apply(op, vb, va, vl) == Some(target_val)
-                {
-                    return Some(Recipe::OneOp { op, a: b, b: a });
-                }
-            }
-        }
-    }
-
-    // Cost +2: reconstruct one missing parent in 1 step from `after_t2_live`, then apply parent op.
-    if let NodeKind::Op { op, left, right } = dag.nodes[node_idx].kind {
-        let l = left.index();
-        let r = right.index();
-        let l_live = after_t2_live.binary_search(&l).is_ok();
-        let r_live = after_t2_live.binary_search(&r).is_ok();
-        if l_live && !r_live {
-            if let Some(Recipe::OneOp {
-                op: op1,
-                a: a1,
-                b: b1,
-            }) = find_one_step_from_live(dag, r, vl, after_t2_live, last_use_step)
-            {
-                return Some(Recipe::TwoOps {
-                    op1,
-                    a1,
-                    b1,
-                    op2: op,
-                    use_first_as_left: false,
-                    other: l,
-                });
-            }
-        } else if r_live
-            && !l_live
-            && let Some(Recipe::OneOp {
-                op: op1,
-                a: a1,
-                b: b1,
-            }) = find_one_step_from_live(dag, l, vl, after_t2_live, last_use_step)
-        {
-            return Some(Recipe::TwoOps {
-                op1,
-                a1,
-                b1,
-                op2: op,
-                use_first_as_left: true,
-                other: r,
-            });
-        }
-    }
-
-    None
+#[derive(Clone, Copy)]
+struct E1Entry {
+    op: Op,
+    a: usize,
+    b: usize,
+    min_last_use: usize,
 }
 
-fn find_one_step_from_live(
-    dag: &ValueDag,
-    node_idx: usize,
-    vl: u64,
-    after_t2_live: &[usize],
-    last_use_step: &[usize],
-) -> Option<Recipe> {
-    let target_val = dag.nodes[node_idx].val;
-    if target_val == 1
-        && let Some(&x) = after_t2_live.iter().max_by_key(|&&n| last_use_step[n])
-    {
-        return Some(Recipe::OneOp {
-            op: Op::Div,
-            a: x,
-            b: x,
-        });
-    }
-    if let NodeKind::Op { op, left, right } = dag.nodes[node_idx].kind {
-        let l = left.index();
-        let r = right.index();
-        if after_t2_live.binary_search(&l).is_ok() && after_t2_live.binary_search(&r).is_ok() {
-            return Some(Recipe::OneOp { op, a: l, b: r });
-        }
-    }
-    for (ia, &a) in after_t2_live.iter().enumerate() {
-        let va = dag.nodes[a].val;
-        for &b in &after_t2_live[ia..] {
-            let vb = dag.nodes[b].val;
-            for op in ALL_OPS {
-                if checked_apply(op, va, vb, vl) == Some(target_val) {
-                    return Some(Recipe::OneOp { op, a, b });
-                }
-                if a != b
-                    && matches!(op, Op::Sub | Op::Div)
-                    && checked_apply(op, vb, va, vl) == Some(target_val)
+/// Exact 3-slot 1-op cache guaranteeing single-node exclusion completeness and maximum `min_last_use`.
+#[derive(Clone, Copy, Default)]
+struct E1Slot {
+    first: Option<E1Entry>,
+    avoid_a: Option<E1Entry>,
+    avoid_b: Option<E1Entry>,
+}
+
+impl E1Slot {
+    #[inline]
+    fn insert(&mut self, cand: E1Entry) {
+        let Some(f) = self.first else {
+            self.first = Some(cand);
+            return;
+        };
+        if cand.min_last_use > f.min_last_use {
+            let old_a = self.avoid_a;
+            let old_b = self.avoid_b;
+            let mut next_avoid_a = None;
+            let mut next_avoid_b = None;
+            for old in [Some(f), old_a, old_b].into_iter().flatten() {
+                if old.a != cand.a
+                    && old.b != cand.a
+                    && next_avoid_a.is_none_or(|cur: E1Entry| old.min_last_use > cur.min_last_use)
                 {
-                    return Some(Recipe::OneOp { op, a: b, b: a });
+                    next_avoid_a = Some(old);
                 }
+                if old.a != cand.b
+                    && old.b != cand.b
+                    && next_avoid_b.is_none_or(|cur: E1Entry| old.min_last_use > cur.min_last_use)
+                {
+                    next_avoid_b = Some(old);
+                }
+            }
+            self.first = Some(cand);
+            self.avoid_a = next_avoid_a;
+            self.avoid_b = next_avoid_b;
+        } else {
+            if cand.a != f.a
+                && cand.b != f.a
+                && self
+                    .avoid_a
+                    .is_none_or(|cur| cand.min_last_use > cur.min_last_use)
+            {
+                self.avoid_a = Some(cand);
+            }
+            if cand.a != f.b
+                && cand.b != f.b
+                && self
+                    .avoid_b
+                    .is_none_or(|cur| cand.min_last_use > cur.min_last_use)
+            {
+                self.avoid_b = Some(cand);
             }
         }
     }
-    None
+
+    #[inline]
+    fn find_excluding(&self, excluded: usize) -> Option<E1Entry> {
+        let f = self.first?;
+        if f.a != excluded && f.b != excluded {
+            return Some(f);
+        }
+        let mut best: Option<E1Entry> = None;
+        for opt in [self.avoid_a, self.avoid_b] {
+            if let Some(e) = opt
+                && e.a != excluded
+                && e.b != excluded
+                && best.is_none_or(|b| e.min_last_use > b.min_last_use)
+            {
+                best = Some(e);
+            }
+        }
+        best
+    }
+}
+
+struct E1Pool {
+    map: HashMap<u64, E1Slot>,
+}
+
+impl E1Pool {
+    fn build(dag: &ValueDag, post_t2_desc: &[usize], last_use_step: &[usize], vl: u64) -> Self {
+        let slice = &post_t2_desc[..post_t2_desc.len().min(TIER2B_E1_NODE_CAP)];
+        let mut map: HashMap<u64, E1Slot> = HashMap::with_capacity(slice.len().saturating_mul(8));
+
+        // Insert 1 = x / x for the two longest-surviving values so single-node exclusion stays exact.
+        for &x in slice.iter().take(2) {
+            map.entry(1).or_default().insert(E1Entry {
+                op: Op::Div,
+                a: x,
+                b: x,
+                min_last_use: last_use_step[x],
+            });
+        }
+
+        for (ia, &a) in slice.iter().enumerate() {
+            let va = dag.nodes[a].val;
+            let la = last_use_step[a];
+            for &b in &slice[ia..] {
+                let vb = dag.nodes[b].val;
+                let min_lu = la.min(last_use_step[b]);
+                for op in ALL_OPS {
+                    if let Some(out) = checked_apply(op, va, vb, vl) {
+                        map.entry(out).or_default().insert(E1Entry {
+                            op,
+                            a,
+                            b,
+                            min_last_use: min_lu,
+                        });
+                    }
+                    if a != b
+                        && matches!(op, Op::Sub | Op::Div)
+                        && let Some(out) = checked_apply(op, vb, va, vl)
+                    {
+                        map.entry(out).or_default().insert(E1Entry {
+                            op,
+                            a: b,
+                            b: a,
+                            min_last_use: min_lu,
+                        });
+                    }
+                }
+            }
+        }
+        Self { map }
+    }
+
+    #[inline]
+    fn find_excluding(&self, val: u64, excluded: usize) -> Option<E1Entry> {
+        self.map.get(&val)?.find_excluding(excluded)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct SplitScore(usize, u8, u8, usize, usize);
+struct RecipeRank(u8, u8, usize);
 
-fn apply_bottleneck_split(
+#[allow(clippy::too_many_arguments)]
+fn find_remat_recipe_general(
+    puzzle: &Puzzle,
+    dag: &ValueDag,
+    node_idx: usize,
+    u_step: usize,
+    post_t2_desc: &[usize],
+    mid_live: &[usize],
+    e1_pool: &E1Pool,
+    last_use_step: &[usize],
+) -> Option<(Recipe, usize)> {
+    let target_val = dag.nodes[node_idx].val;
+    let vl = puzzle.value_limit;
+    let vl128 = u128::from(vl);
+
+    // Step 1: check all 1-op recipes (preferring place_step == u_step to avoid lifetime extension).
+    let mut best_one: Option<(RecipeRank, Recipe, usize)> = None;
+    let consider_one = |best: &mut Option<(RecipeRank, Recipe, usize)>,
+                        op: Op,
+                        a: usize,
+                        b: usize,
+                        min_lu: usize| {
+        if a == node_idx || b == node_idx {
+            return;
+        }
+        let place_step = u_step.min(min_lu);
+        let zero_ext = u8::from(place_step < u_step);
+        let rank = RecipeRank(1, zero_ext, usize::MAX - place_step);
+        if best.as_ref().is_none_or(|&(br, _, _)| rank < br) {
+            *best = Some((rank, Recipe::OneOp { op, a, b }, place_step));
+        }
+    };
+
+    if let Some(e) = e1_pool.find_excluding(target_val, node_idx) {
+        consider_one(&mut best_one, e.op, e.a, e.b, e.min_last_use);
+    }
+
+    // Check original Op parents explicitly in case `post_t2_desc` exceeded `TIER2B_E1_NODE_CAP`.
+    if let NodeKind::Op { op, left, right } = dag.nodes[node_idx].kind {
+        let l = left.index();
+        let r = right.index();
+        if l != node_idx && r != node_idx && post_t2_desc.contains(&l) && post_t2_desc.contains(&r)
+        {
+            consider_one(
+                &mut best_one,
+                op,
+                l,
+                r,
+                last_use_step[l].min(last_use_step[r]),
+            );
+        }
+    }
+
+    if best_one.as_ref().is_none_or(|&(br, _, _)| br.1 > 0) && !mid_live.is_empty() {
+        let live_at_u: Vec<usize> = post_t2_desc
+            .iter()
+            .copied()
+            .filter(|&n| n != node_idx && last_use_step[n] >= u_step)
+            .collect();
+        for (im, &m) in mid_live.iter().enumerate() {
+            let vm = dag.nodes[m].val;
+            for &m2 in &mid_live[im..] {
+                let vm2 = dag.nodes[m2].val;
+                for op in ALL_OPS {
+                    if checked_apply(op, vm, vm2, vl) == Some(target_val) {
+                        consider_one(&mut best_one, op, m, m2, u_step);
+                    }
+                    if m != m2
+                        && matches!(op, Op::Sub | Op::Div)
+                        && checked_apply(op, vm2, vm, vl) == Some(target_val)
+                    {
+                        consider_one(&mut best_one, op, m2, m, u_step);
+                    }
+                }
+            }
+            for &p in &live_at_u {
+                let vp = dag.nodes[p].val;
+                for op in ALL_OPS {
+                    if checked_apply(op, vm, vp, vl) == Some(target_val) {
+                        consider_one(&mut best_one, op, m, p, u_step);
+                    }
+                    if matches!(op, Op::Sub | Op::Div)
+                        && checked_apply(op, vp, vm, vl) == Some(target_val)
+                    {
+                        consider_one(&mut best_one, op, p, m, u_step);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((_, recipe, place_step)) = best_one {
+        return Some((recipe, place_step));
+    }
+
+    // Step 2: general 2-op synthesis via backward 1-op inversion `v1 in B_1(target_val, live)`.
+    let mut best_two: Option<(RecipeRank, Recipe, usize)> = None;
+    let try_v1 = |best: &mut Option<(RecipeRank, Recipe, usize)>,
+                  v1: u64,
+                  op2: Op,
+                  second: Option<(usize, bool)>,
+                  other_lu: usize| {
+        if v1 == 0 || v1 > vl {
+            return;
+        }
+        let Some(e1) = e1_pool.find_excluding(v1, node_idx) else {
+            return;
+        };
+        let min_lu = e1.min_last_use.min(other_lu);
+        let place_step = u_step.min(min_lu);
+        let zero_ext = u8::from(place_step < u_step);
+        let rank = RecipeRank(2, zero_ext, usize::MAX - place_step);
+        if best.as_ref().is_none_or(|&(br, _, _)| rank < br) {
+            *best = Some((
+                rank,
+                Recipe::TwoOps {
+                    op1: e1.op,
+                    a1: e1.a,
+                    b1: e1.b,
+                    op2,
+                    second,
+                },
+                place_step,
+            ));
+        }
+    };
+
+    // Self-op inverses: target = v1 + v1 and target = v1 * v1.
+    if target_val.is_multiple_of(2) {
+        let half = target_val / 2;
+        if checked_apply(Op::Add, half, half, vl) == Some(target_val) {
+            try_v1(&mut best_two, half, Op::Add, None, usize::MAX);
+        }
+    }
+    if target_val >= 4 {
+        let root = target_val.isqrt();
+        if root * root == target_val && checked_apply(Op::Mul, root, root, vl) == Some(target_val) {
+            try_v1(&mut best_two, root, Op::Mul, None, usize::MAX);
+        }
+    }
+
+    let check_other =
+        |best: &mut Option<(RecipeRank, Recipe, usize)>, other: usize, other_lu: usize| {
+            let vo = dag.nodes[other].val;
+            // target = v1 + vo => v1 = target - vo
+            if target_val > vo {
+                try_v1(
+                    best,
+                    target_val - vo,
+                    Op::Add,
+                    Some((other, true)),
+                    other_lu,
+                );
+            }
+            // target = v1 - vo => v1 = target + vo
+            if let Some(v1) = target_val.checked_add(vo)
+                && v1 <= vl
+            {
+                try_v1(best, v1, Op::Sub, Some((other, true)), other_lu);
+            }
+            // target = vo - v1 => v1 = vo - target
+            if vo > target_val {
+                try_v1(
+                    best,
+                    vo - target_val,
+                    Op::Sub,
+                    Some((other, false)),
+                    other_lu,
+                );
+            }
+            // target = v1 * vo => v1 = target / vo
+            if vo >= 2 && target_val.is_multiple_of(vo) {
+                try_v1(
+                    best,
+                    target_val / vo,
+                    Op::Mul,
+                    Some((other, true)),
+                    other_lu,
+                );
+            }
+            // target = v1 / vo => v1 = target * vo
+            if vo >= 2
+                && let Some(p128) = u128::from(target_val).checked_mul(u128::from(vo))
+                && p128 <= vl128
+                && let Ok(v1) = u64::try_from(p128)
+            {
+                try_v1(best, v1, Op::Div, Some((other, true)), other_lu);
+            }
+            // target = vo / v1 => v1 = vo / target
+            if target_val >= 2 && vo > target_val && vo.is_multiple_of(target_val) {
+                try_v1(
+                    best,
+                    vo / target_val,
+                    Op::Div,
+                    Some((other, false)),
+                    other_lu,
+                );
+            }
+        };
+
+    for &other in post_t2_desc {
+        if other == node_idx {
+            continue;
+        }
+        check_other(&mut best_two, other, last_use_step[other]);
+        if best_two.as_ref().is_some_and(|&(br, _, _)| br.1 == 0) && last_use_step[other] < u_step {
+            break;
+        }
+    }
+    if best_two.as_ref().is_none_or(|&(br, _, _)| br.1 > 0) {
+        for &m in mid_live {
+            check_other(&mut best_two, m, u_step);
+            if best_two.as_ref().is_some_and(|&(br, _, _)| br.1 == 0) {
+                break;
+            }
+        }
+    }
+
+    best_two.map(|(_, recipe, place_step)| (recipe, place_step))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SplitScore(u8, usize, u8, usize, u8, usize);
+
+fn materialize_split_dag(
     puzzle: &Puzzle,
     dag: &ValueDag,
     order: &[NodeId],
-    worst_step: usize,
+    split_v: usize,
+    recipe: Recipe,
+    place_step: usize,
 ) -> Option<ValueDag> {
     let n = dag.nodes.len();
-    let m = order.len();
-    if m == 0 {
-        return None;
-    }
-
-    let mut step_of = vec![0usize; n];
-    for (step, &nid) in order.iter().enumerate() {
-        step_of[nid.index()] = step;
-    }
-
-    let r_step = eval_order_trace(dag, order, true).r_step;
-
-    let mut t1 = worst_step.min(m - 1);
-    while t1 > 0 && r_step[t1 - 1] > MAX_REGS {
-        t1 -= 1;
-    }
-    let mut t2 = worst_step.min(m - 1);
-    while t2 + 1 < m && r_step[t2 + 1] > MAX_REGS {
-        t2 += 1;
-    }
-
-    // Track earliest/latest consumer steps and spanning counts across `[t1, t2]`.
-    let mut last_use_step = vec![usize::MAX; n];
-    let mut uses_le_t2 = vec![0usize; n];
-    let mut uses_gt_t2 = vec![0usize; n];
-    for (step, &nid) in order.iter().enumerate() {
-        let NodeKind::Op { left, right, .. } = dag.nodes[nid.index()].kind else {
-            continue;
-        };
-        for dep in [left.index(), right.index()] {
-            if last_use_step[dep] == usize::MAX || step > last_use_step[dep] {
-                last_use_step[dep] = step;
-            }
-            if step <= t2 {
-                uses_le_t2[dep] += 1;
-            } else {
-                uses_gt_t2[dep] += 1;
-            }
-        }
-    }
-
-    let mut spanning_candidates: Vec<usize> = Vec::new();
-    let mut post_t2_pool: Vec<usize> = Vec::new();
-    for (idx, node) in dag.nodes.iter().enumerate() {
-        let def_before_t1 = match node.kind {
-            NodeKind::Root { .. } => true,
-            NodeKind::Op { .. } => step_of[idx] < t1,
-        };
-        let def_le_t2 = match node.kind {
-            NodeKind::Root { .. } => true,
-            NodeKind::Op { .. } => step_of[idx] <= t2,
-        };
-        if def_le_t2 && uses_gt_t2[idx] > 0 {
-            post_t2_pool.push(idx);
-        }
-        if def_before_t1 && uses_gt_t2[idx] > 0 {
-            spanning_candidates.push(idx);
-        }
-    }
-    post_t2_pool.sort_unstable();
-
-    let mut best_choice: Option<(SplitScore, usize, Recipe)> = None;
-    for v in spanning_candidates {
-        let pos = post_t2_pool.binary_search(&v);
-        let mut live_without_v = post_t2_pool.clone();
-        if let Ok(p) = pos {
-            live_without_v.remove(p);
-        }
-        if live_without_v.is_empty() {
-            continue;
-        }
-        if let Some(recipe) = find_remat_recipe(puzzle, dag, v, &live_without_v, &last_use_step) {
-            let cost = recipe.cost();
-            let is_root = matches!(dag.nodes[v].kind, NodeKind::Root { .. });
-            // Favor splitting Ops with consumers both inside and beyond `[t1, t2]`.
-            let net_extra =
-                if !is_root && uses_le_t2[v] == 0 && !puzzle.targets.contains(&dag.nodes[v].val) {
-                    cost.saturating_sub(1)
-                } else {
-                    cost
-                };
-            let key = SplitScore(
-                net_extra,
-                u8::from(is_root),
-                u8::from(uses_le_t2[v] == 0),
-                cost,
-                uses_gt_t2[v],
-            );
-            if best_choice.as_ref().is_none_or(|&(bk, _, _)| key < bk) {
-                best_choice = Some((key, v, recipe));
-            }
-        }
-    }
-
-    let (_, split_v, recipe) = best_choice?;
-
-    // Rebuild DAG in validated topological order:
-    // [roots, order[0..=t2], recipe_nodes, order[t2+1..] (with `split_v -> remat_id`)].
     let mut new_dag = ValueDag::new();
     let mut id_map = vec![NodeId(0); n];
 
@@ -685,7 +826,7 @@ fn apply_bottleneck_split(
         }
     }
 
-    for &nid in &order[..=t2] {
+    for &nid in &order[..place_step] {
         let idx = nid.index();
         let NodeKind::Op { op, left, right } = dag.nodes[idx].kind else {
             continue;
@@ -707,8 +848,7 @@ fn apply_bottleneck_split(
             a1,
             b1,
             op2,
-            use_first_as_left,
-            other,
+            second,
         } => {
             let na = id_map[a1];
             let nb = id_map[b1];
@@ -719,22 +859,20 @@ fn apply_bottleneck_split(
                 puzzle.value_limit,
             )?;
             let id1 = new_dag.push_op(v1, op1, na, nb);
-            let noth = id_map[other];
-            let (l2, r2, vl, vr) = if use_first_as_left {
-                (id1, noth, v1, dag.nodes[other].val)
-            } else {
-                (noth, id1, dag.nodes[other].val, v1)
+            let (l2, r2, vl, vr) = match second {
+                None => (id1, id1, v1, v1),
+                Some((other, true)) => (id1, id_map[other], v1, dag.nodes[other].val),
+                Some((other, false)) => (id_map[other], id1, dag.nodes[other].val, v1),
             };
             let v2 = checked_apply(op2, vl, vr, puzzle.value_limit)?;
             new_dag.push_op(v2, op2, l2, r2)
         }
     };
 
-    // Divert post-`t2` consumers of `split_v` to `remat_id`.
     let mut post_map = id_map;
     post_map[split_v] = remat_id;
 
-    for &nid in &order[(t2 + 1)..] {
+    for &nid in &order[place_step..] {
         let idx = nid.index();
         let NodeKind::Op { op, left, right } = dag.nodes[idx].kind else {
             continue;
@@ -756,9 +894,187 @@ fn apply_bottleneck_split(
     }
 
     new_dag.multi_instance = true;
-    // Target-rooted DCE skips GVN/CSE because `multi_instance == true`, cleaning unused early splits.
     new_dag.canonicalize(puzzle).ok()?;
+    if new_dag.op_count() > MAX_INSTRUCTIONS || verify_dag(puzzle, &new_dag).is_err() {
+        return None;
+    }
     Some(new_dag)
+}
+
+fn generate_bottleneck_splits(
+    puzzle: &Puzzle,
+    dag: &ValueDag,
+    order: &[NodeId],
+    worst_step: usize,
+    top_k: usize,
+) -> Vec<ValueDag> {
+    let n = dag.nodes.len();
+    let m = order.len();
+    if m == 0 || top_k == 0 {
+        return Vec::new();
+    }
+
+    let mut step_of = vec![0usize; n];
+    for (step, &nid) in order.iter().enumerate() {
+        step_of[nid.index()] = step;
+    }
+
+    let r_step = eval_order_trace(dag, order, true).r_step;
+    let ws = worst_step.min(m - 1);
+    let mut t1 = ws;
+    while t1 > 0 && r_step[t1 - 1] > MAX_REGS {
+        t1 -= 1;
+    }
+    let mut t2 = ws;
+    while t2 + 1 < m && r_step[t2 + 1] > MAX_REGS {
+        t2 += 1;
+    }
+
+    let mut last_use_step = vec![usize::MAX; n];
+    let mut first_use_gt_t2 = vec![usize::MAX; n];
+    let mut uses_before_t1 = vec![0usize; n];
+    let mut uses_in_t1_to_ws = vec![0usize; n];
+    let mut uses_at_ws = vec![0usize; n];
+    let mut uses_after_ws_to_t2 = vec![0usize; n];
+    let mut uses_after_t2 = vec![0usize; n];
+    for (step, &nid) in order.iter().enumerate() {
+        let NodeKind::Op { left, right, .. } = dag.nodes[nid.index()].kind else {
+            continue;
+        };
+        let l = left.index();
+        let r = right.index();
+        let deps: SmallVec<[usize; 2]> = if l == r {
+            SmallVec::from_slice(&[l])
+        } else {
+            SmallVec::from_slice(&[l, r])
+        };
+        for dep in deps {
+            if last_use_step[dep] == usize::MAX || step > last_use_step[dep] {
+                last_use_step[dep] = step;
+            }
+            if step < t1 {
+                uses_before_t1[dep] += 1;
+            } else if step < ws {
+                uses_in_t1_to_ws[dep] += 1;
+            } else if step == ws {
+                uses_at_ws[dep] += 1;
+            } else if step <= t2 {
+                uses_after_ws_to_t2[dep] += 1;
+            } else {
+                uses_after_t2[dep] += 1;
+                if first_use_gt_t2[dep] == usize::MAX || step < first_use_gt_t2[dep] {
+                    first_use_gt_t2[dep] = step;
+                }
+            }
+        }
+    }
+
+    let ws_dying_zero = match dag.nodes[order[ws].index()].kind {
+        NodeKind::Op { left, right, .. } => {
+            last_use_step[left.index()] > ws && last_use_step[right.index()] > ws
+        }
+        NodeKind::Root { .. } => false,
+    };
+
+    let target_set: HashSet<u64> = puzzle.targets.iter().copied().collect();
+    let mut spanning_candidates: Vec<usize> = Vec::new();
+    let mut post_t2_desc: Vec<usize> = Vec::new();
+    for (idx, node) in dag.nodes.iter().enumerate() {
+        let def_before_worst = match node.kind {
+            NodeKind::Root { .. } => true,
+            NodeKind::Op { .. } => step_of[idx] < ws,
+        };
+        let def_le_t2 = match node.kind {
+            NodeKind::Root { .. } => true,
+            NodeKind::Op { .. } => step_of[idx] <= t2,
+        };
+        if def_le_t2 && uses_after_t2[idx] > 0 {
+            post_t2_desc.push(idx);
+        }
+        if def_before_worst
+            && uses_after_t2[idx] > 0
+            && uses_after_ws_to_t2[idx] == 0
+            && (uses_at_ws[idx] == 0 || ws_dying_zero)
+        {
+            spanning_candidates.push(idx);
+        }
+    }
+    if post_t2_desc.len() < 2 || spanning_candidates.is_empty() {
+        return Vec::new();
+    }
+    post_t2_desc.sort_unstable_by(|&a, &b| last_use_step[b].cmp(&last_use_step[a]).then(a.cmp(&b)));
+    let e1_pool = E1Pool::build(dag, &post_t2_desc, &last_use_step, puzzle.value_limit);
+
+    let mut ranked: Vec<(SplitScore, usize, Recipe, usize)> = Vec::new();
+    let mut mid_live: Vec<usize> = Vec::new();
+
+    for v in spanning_candidates {
+        let u_step = first_use_gt_t2[v];
+        if u_step <= t2 || u_step >= m {
+            continue;
+        }
+        mid_live.clear();
+        for &nid in &order[(t2 + 1)..u_step] {
+            let idx = nid.index();
+            if idx != v && last_use_step[idx] != usize::MAX && last_use_step[idx] >= u_step {
+                mid_live.push(idx);
+                if mid_live.len() >= TIER2B_MID_LIVE_CAP {
+                    break;
+                }
+            }
+        }
+        let Some((recipe, place_step)) = find_remat_recipe_general(
+            puzzle,
+            dag,
+            v,
+            u_step,
+            &post_t2_desc,
+            &mid_live,
+            &e1_pool,
+            &last_use_step,
+        ) else {
+            continue;
+        };
+        if place_step <= t2 || place_step > u_step {
+            continue;
+        }
+        let cost = recipe.cost();
+        let is_root = matches!(dag.nodes[v].kind, NodeKind::Root { .. });
+        let def_before_t1 = is_root || step_of[v] < t1;
+        let clears_full_window = u8::from(!(def_before_t1 && uses_in_t1_to_ws[v] == 0));
+        let uses_up_to_t2 = uses_before_t1[v] + uses_in_t1_to_ws[v] + uses_at_ws[v];
+        let net_extra = if !is_root && uses_up_to_t2 == 0 && !target_set.contains(&dag.nodes[v].val)
+        {
+            cost.saturating_sub(1)
+        } else {
+            cost
+        };
+        let zero_ext = u8::from(place_step < u_step);
+        let key = SplitScore(
+            clears_full_window,
+            net_extra,
+            zero_ext,
+            cost,
+            u8::from(is_root),
+            uses_after_t2[v],
+        );
+        ranked.push((key, v, recipe, place_step));
+    }
+
+    ranked.sort_unstable_by_key(|&(k, _, _, _)| k);
+    let mut out = Vec::with_capacity(top_k);
+    let mut seen_hashes = HashSet::with_capacity(top_k * 2);
+    for (_, v, recipe, place_step) in ranked {
+        if let Some(next_dag) = materialize_split_dag(puzzle, dag, order, v, recipe, place_step)
+            && seen_hashes.insert(next_dag.edge_hash)
+        {
+            out.push(next_dag);
+            if out.len() >= top_k {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn schedule_tiers_1a_to_2a(
@@ -773,7 +1089,34 @@ fn schedule_tiers_1a_to_2a(
     schedule_tier2a_unchecked(puzzle, dag, oracle)
 }
 
-/// Runs full Tier 1A -> 1B -> 2A escalation, followed by Tier 2B iterative bottleneck splitting.
+fn wrap_remat_result(
+    orig_ops: usize,
+    dag: &ValueDag,
+    program: slpebble_core::LinearProgram,
+    peak_regs: u8,
+) -> PebbleResult {
+    let extra = dag.op_count().saturating_sub(orig_ops);
+    if extra == 0 {
+        PebbleResult::Feasible { program, peak_regs }
+    } else {
+        PebbleResult::Rematerialized {
+            program,
+            peak_regs,
+            extra_ops: u8::try_from(extra).unwrap_or(u8::MAX),
+        }
+    }
+}
+
+struct BestFeasibleSplit {
+    key: (usize, u8, u64),
+    dag: ValueDag,
+    program: slpebble_core::LinearProgram,
+    peak_regs: u8,
+}
+
+/// Runs full Tier 1A -> 1B -> 2A escalation, followed by Tier 2B bounded backtracking
+/// bottleneck rematerialization using general 1-op/2-op live recipes and fast Tier 1A/1B
+/// intermediate evaluations.
 ///
 /// Returns the final (possibly rematerialized) [`ValueDag`] alongside the [`PebbleResult`].
 pub fn rematerialize_bottleneck(
@@ -785,87 +1128,117 @@ pub fn rematerialize_bottleneck(
     verify_dag(puzzle, dag)?;
     let orig_ops = dag.op_count();
 
-    let use_fast_tier1 = dag.op_count() > 96 && oracle.is_none();
-    let first = if use_fast_tier1 {
-        schedule_tier1a_or_1b_unchecked(dag, DEFAULT_BEAM_WIDTH)?
-    } else {
+    let use_tier2a = oracle.is_some() || orig_ops <= 96;
+    let first = if use_tier2a {
         schedule_tiers_1a_to_2a(puzzle, dag, oracle)?
+    } else {
+        schedule_tier1a_or_1b_unchecked(dag, DEFAULT_BEAM_WIDTH)?
     };
-    if first.is_feasible() {
+    if first.is_feasible() || max_splits == 0 {
         return Ok((dag.clone(), first));
     }
 
-    let mut work_dag = dag.clone();
-    let mut split_applied = false;
-
-    for _ in 0..max_splits {
-        let Some((order, beam_peak, worst_step, _)) =
-            beam_min_peak_order(&work_dag, DEFAULT_BEAM_WIDTH)
-        else {
-            break;
-        };
-        if usize::from(beam_peak) <= MAX_REGS
-            && let Ok((program, colored_peak)) = color_schedule(&work_dag, &order)
-        {
-            let extra = work_dag.op_count().saturating_sub(orig_ops);
-            let out = if extra == 0 {
-                PebbleResult::Feasible {
-                    program,
-                    peak_regs: colored_peak,
-                }
-            } else {
-                PebbleResult::Rematerialized {
-                    program,
-                    peak_regs: colored_peak,
-                    extra_ops: u8::try_from(extra).unwrap_or(u8::MAX),
-                }
-            };
-            return Ok((work_dag, out));
-        }
-        let Some(next_dag) = apply_bottleneck_split(puzzle, &work_dag, &order, worst_step) else {
-            break;
-        };
-        if verify_dag(puzzle, &next_dag).is_err() {
-            break;
-        }
-        work_dag = next_dag;
-        split_applied = true;
-        let res = if use_fast_tier1 {
-            schedule_tier1a_unchecked(&work_dag)?
-        } else {
-            schedule_tiers_1a_to_2a(puzzle, &work_dag, oracle)?
-        };
-        if let PebbleResult::Feasible { program, peak_regs } = res {
-            let extra = work_dag.op_count().saturating_sub(orig_ops);
-            let out = if extra == 0 {
-                PebbleResult::Feasible { program, peak_regs }
-            } else {
-                PebbleResult::Rematerialized {
-                    program,
-                    peak_regs,
-                    extra_ops: u8::try_from(extra).unwrap_or(u8::MAX),
-                }
-            };
-            return Ok((work_dag, out));
-        }
+    let (init_order, init_ev) = eval_tier1a_or_1b_best_unchecked(dag, DEFAULT_BEAM_WIDTH)?;
+    if init_ev.peak <= MAX_REGS {
+        let (program, colored_peak) = color_schedule(dag, &init_order)?;
+        return Ok((
+            dag.clone(),
+            PebbleResult::Feasible {
+                program,
+                peak_regs: colored_peak,
+            },
+        ));
     }
 
-    if use_fast_tier1
-        && split_applied
-        && let PebbleResult::Feasible { program, peak_regs } =
-            schedule_tier1a_or_1b_unchecked(&work_dag, DEFAULT_BEAM_WIDTH)?
-    {
-        let extra = work_dag.op_count().saturating_sub(orig_ops);
-        let out = if extra == 0 {
-            PebbleResult::Feasible { program, peak_regs }
-        } else {
-            PebbleResult::Rematerialized {
-                program,
-                peak_regs,
-                extra_ops: u8::try_from(extra).unwrap_or(u8::MAX),
+    let mut frontier: Vec<(ValueDag, Vec<NodeId>, OrderEval)> =
+        vec![(dag.clone(), init_order, init_ev.clone())];
+    let mut best_infeasible: Option<(ValueDag, OrderEval)> = None;
+    let mut seen_hashes = HashSet::with_capacity(TIER2B_MAX_TOTAL_EVALS + 4);
+    seen_hashes.insert(dag.edge_hash);
+    let mut total_evals = 0usize;
+
+    for _depth in 0..max_splits {
+        if frontier.is_empty() || total_evals >= TIER2B_MAX_TOTAL_EVALS {
+            break;
+        }
+        let mut next_frontier: Vec<(ValueDag, Vec<NodeId>, OrderEval)> = Vec::new();
+        let mut best_feasible: Option<BestFeasibleSplit> = None;
+
+        for (parent_dag, parent_order, parent_ev) in &frontier {
+            if total_evals >= TIER2B_MAX_TOTAL_EVALS {
+                break;
             }
+            let parent_key = (
+                parent_ev.peak,
+                parent_ev.overflow_steps,
+                parent_ev.reg_cost(),
+            );
+            let splits = generate_bottleneck_splits(
+                puzzle,
+                parent_dag,
+                parent_order,
+                parent_ev.worst_step,
+                TIER2B_TOP_K,
+            );
+            for next_dag in splits {
+                if total_evals >= TIER2B_MAX_TOTAL_EVALS {
+                    break;
+                }
+                if !seen_hashes.insert(next_dag.edge_hash) {
+                    continue;
+                }
+                total_evals += 1;
+                let (next_order, next_ev) = eval_tier1a_or_1b_best_unchecked(&next_dag, 32)?;
+                if next_ev.peak <= MAX_REGS {
+                    if let Ok((program, colored_peak)) = color_schedule(&next_dag, &next_order) {
+                        let fkey = (next_dag.op_count(), colored_peak, next_dag.bit_sum());
+                        if best_feasible.as_ref().is_none_or(|b| fkey < b.key) {
+                            best_feasible = Some(BestFeasibleSplit {
+                                key: fkey,
+                                dag: next_dag,
+                                program,
+                                peak_regs: colored_peak,
+                            });
+                        }
+                    }
+                    continue;
+                }
+
+                // Require strict improvement in `(peak, overflow_steps, reg_cost)` before committing.
+                let next_key = (next_ev.peak, next_ev.overflow_steps, next_ev.reg_cost());
+                if next_key < parent_key {
+                    if best_infeasible.as_ref().is_none_or(|(_, be)| {
+                        next_key < (be.peak, be.overflow_steps, be.reg_cost())
+                    }) {
+                        best_infeasible = Some((next_dag.clone(), next_ev.clone()));
+                    }
+                    next_frontier.push((next_dag, next_order, next_ev));
+                }
+            }
+        }
+
+        if let Some(best) = best_feasible {
+            let out = wrap_remat_result(orig_ops, &best.dag, best.program, best.peak_regs);
+            return Ok((best.dag, out));
+        }
+        next_frontier
+            .sort_by_key(|(d, _, ev)| (ev.peak, ev.overflow_steps, ev.reg_cost(), d.op_count()));
+        next_frontier.truncate(TIER2B_FRONTIER_WIDTH);
+        frontier = next_frontier;
+    }
+
+    if let Some((best_dag, best_ev)) = best_infeasible
+        && best_ev.peak <= MAX_REGS + 2
+    {
+        let final_res = if oracle.is_some() || best_dag.op_count() <= 96 {
+            schedule_tiers_1a_to_2a(puzzle, &best_dag, oracle)?
+        } else {
+            schedule_tier1a_or_1b_unchecked(&best_dag, DEFAULT_BEAM_WIDTH)?
         };
-        return Ok((work_dag, out));
+        if let PebbleResult::Feasible { program, peak_regs } = final_res {
+            let out = wrap_remat_result(orig_ops, &best_dag, program, peak_regs);
+            return Ok((best_dag, out));
+        }
     }
 
     Ok((dag.clone(), first))

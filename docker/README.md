@@ -29,14 +29,22 @@ docker run --rm \
   bash -lc "cargo test -p slpebble-cpsat --features ortools --release && cargo clippy -p slpebble-cpsat --features ortools --all-targets -- -D warnings"
 ```
 
-### Verify the Python OR-Tools JSON Bridge
+### Verify the Python OR-Tools JSON and Persistent NDJSON Worker Bridge
 
 ```bash
+# One-shot JSON mode
 docker run --rm -i \
   --user "$(id -u):$(id -g)" \
   -v "$(pwd):/workspace" \
   slpebble-ortools \
   /opt/venv/bin/python /workspace/scripts/solve_exact.py < model.json
+
+# Persistent NDJSON worker mode (auto-enabled by SubprocessBackend for solve_exact.py)
+docker run --rm -i \
+  --user "$(id -u):$(id -g)" \
+  -v "$(pwd):/workspace" \
+  slpebble-ortools \
+  /opt/venv/bin/python /workspace/scripts/solve_exact.py --worker < models.ndjson
 ```
 
 ### Build and Run `slpebble` with OR-Tools Inside Docker

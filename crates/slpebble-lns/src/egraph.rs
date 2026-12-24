@@ -15,7 +15,7 @@ use slpebble_store::HypergraphBridge;
 use crate::context::{DagAnalysis, finalize_candidate};
 
 define_language! {
-    /// Positive-integer arithmetic e-graph language matching SLPebble primitives.
+    /// Positive-integer arithmetic e-graph language matching `SLPebble` primitives.
     pub enum SlpLang {
         Num(u64),
         "+" = Add([Id; 2]),

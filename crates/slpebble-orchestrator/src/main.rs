@@ -781,7 +781,7 @@ fn main() -> Result<()> {
                 .with_writer(std::io::stderr)
                 .try_init();
             let chosen = resolve_backend(backend, &subprocess_cmd);
-            let duration_secs = seconds.unwrap_or_else(|| (hours * 3600.0).max(1.0));
+            let duration_secs = seconds.unwrap_or((hours * 3600.0).max(1.0));
             let cfg = CampaignConfig {
                 practice,
                 duration_secs,

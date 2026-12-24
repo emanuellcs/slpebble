@@ -433,6 +433,46 @@ fn within_family_quantile_regression_is_isolated_across_families_and_monotone() 
         ],
     };
     assert!(predict_ach_floor(&art_base, &f_mixed, 30) >= 30.0);
+
+    // Splitting a sub-cluster into singletons of identical bit width must leave
+    // the weighted mixed-puzzle prediction invariant (no intercept/mean_bits inflation).
+    let f_grouped = PuzzleFeatures {
+        clusters: vec![
+            ClusterFeature {
+                kind: "shared".to_owned(),
+                count: 10,
+                mean_bits: 35.0,
+            },
+            ClusterFeature {
+                kind: "independent".to_owned(),
+                count: 20,
+                mean_bits: 50.0,
+            },
+        ],
+        ..f_mixed.clone()
+    };
+    let mut split_clusters = vec![ClusterFeature {
+        kind: "shared".to_owned(),
+        count: 10,
+        mean_bits: 35.0,
+    }];
+    for _ in 0..20 {
+        split_clusters.push(ClusterFeature {
+            kind: "independent".to_owned(),
+            count: 1,
+            mean_bits: 50.0,
+        });
+    }
+    let f_split = PuzzleFeatures {
+        clusters: split_clusters,
+        ..f_mixed
+    };
+    let pred_grouped = predict_ach_floor(&art_base, &f_grouped, 30);
+    let pred_split = predict_ach_floor(&art_base, &f_split, 30);
+    assert!(
+        (pred_grouped - pred_split).abs() < 1e-9,
+        "mixed split mismatch: grouped={pred_grouped} split={pred_split}"
+    );
 }
 
 fn unique_test_dir(tag: &str) -> PathBuf {

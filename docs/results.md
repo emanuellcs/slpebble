@@ -21,7 +21,8 @@ The total competition score is $`\sum_{p=1}^{1000} \lvert \text{program}_p \rver
 | Deep-rebuild `triwalk` (`(2,2)` lateral split + Horner chains, cooldown-gated) | 154,804 | 1,335,575 | 89.61% | 2 | 154 | 342 | 4,869 | Rust + Python pass |
 | Bonoron-pruned OR-Tools recombination + `AddCumulative` oracle (`slpebble recombine`) | 154,784 | 1,335,595 | 89.61% | 2 | 154 | 342 | 4,869 | Rust + Python pass |
 | Register-aware `triwalk` and upgraded Tier 2B rematerialization (`slpebble triwalk`) | 154,561 | 1,335,818 | 89.63% | 2 | 154 | 342 | 4,837 | Rust + Python pass |
-| Multi-lineage pre-seeding and v2 two-level bandit (240 s OR-Tools `slpebble run`) | **154,421** | **1,335,958** | **89.64%** | **2** | **154** | **342** | **4,837** | Rust + Python pass |
+| Multi-lineage pre-seeding and v2 two-level bandit (240 s OR-Tools `slpebble run`) | 154,421 | 1,335,958 | 89.64% | 2 | 154 | 342 | 4,837 | Rust + Python pass |
+| Mixed-cluster calibrator fix and 45-min OR-Tools soak (`slpebble run`) | **153,782** | **1,336,597** | **89.68%** | **2** | **153** | **340** | **4,789** | Rust + Python pass |
 
 Scored `slpebble construct` execution details after adding `beam_dict.rs`:
 
@@ -50,7 +51,7 @@ Observations across practice ablations:
 
 - Solver A certified exact global optimality on `16 / 16` `tiny` instances (`max_peak = 3`).
 - Over the `118,903`-instruction constructive archive, OR-Tools Steiner recombination achieved `125 / 184` (`67.93%`) non-tiny wins in `62.60 s`.
-- Starting from a recombined practice archive at `110,199` instructions under `--seed 2026`, LNS + OR-Tools (`Arm B`: `103,118`) saved `7,081` instructions overall and `1,173` beyond LNS alone (`Arm A`: `104,291`), improving monotonically in every non-tiny `(family, tier)` cell. The retained persistent practice partition in `submissions/slpebble.db` remains at `103,535` instructions (`5,479` Tier A calibrated `hard_lb`, `max_peak = 48`).
+- Starting from a recombined practice archive at `110,199` instructions under `--seed 2026`, LNS + OR-Tools (`Arm B`: `103,118`) saved `7,081` instructions overall and `1,173` beyond LNS alone (`Arm A`: `104,291`), improving monotonically in every non-tiny `(family, tier)` cell. Prior to the final practice upgrade below, the retained persistent practice partition stood at `103,535` instructions (`5,479` Tier A calibrated `hard_lb`, `max_peak = 48`).
 - After the Layer 0/1/2 bugfix pass, isolated `bench-practice` constructive output improved from `118,903` to `115,552` (isolated temp practice DB `87,778`). Adding the Backward Beam-Dictionary constructor reduced isolated `bench-practice` constructive output further to `32,109` (`-87.31%` vs binary baseline `253,063`, `-73.00%` vs `118,903`; `6.386 bits/op` across `205,055` target bits in `193.11 s`), reaching `32,090` in an isolated temporary practice database:
 
 | Family | Tier | Count | Construct LB | Binary Baseline | Initial Layer 1 | Beam-Dict Construct | Isolated Practice DB | Max Peak (DB) |
@@ -65,6 +66,21 @@ Observations across practice ablations:
 | `shared` | `medium` | 5 | 50 | 926 | 189 | 156 | 144 | 13 |
 | `tiny` | `easy` | 16 | 36 | 70 | 50 | 50 | 50 | 3 |
 | **Total** | **All** | **200** | **5,288** | **253,063** | **118,903** | **32,109** | **32,090** | **48** |
+
+Final practice evaluation after adding GCD/smooth/LLL middle-layer hub pre-seeding (`bench-practice --seed 2030`, `282.54 s`, `31,865` ops, `16 / 16` `tiny` certified) followed by register-aware `triwalk` polish (`triwalk --practice --time-limit 0.8 --workers 8 --seed 2030`, `90.51 s`, `31,846 -> 31,619`, `-227` ops, `96 / 184` active wins, `2` `mc_split` wins, `1,079` elites added, `110,664` steps, `5,311` accepted, `43` uphill, `sched_lt150 = 288 / 288`, `sched_ge150 = 200 / 209`, `excursions = 0`, `repairs = 7`, `tier2b_rescues = 19`, `max_peak = 48`):
+
+| Family | Tier | Count | Construct LB | Pre-Seeded Construct | Final `triwalk` DB | `triwalk` Wins | Hard LB | Max Peak |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `independent` | `hard` | 42 | 1,274 | 10,886 | 10,876 | 9 | 1,358 | 48 |
+| `independent` | `medium` | 3 | 33 | 194 | 194 | 0 | 39 | 33 |
+| `mixed` | `hard` | 44 | 1,315 | 8,977 | 8,956 | 16 | 1,407 | 48 |
+| `mixed` | `medium` | 4 | 41 | 166 | 161 | 1 | 49 | 15 |
+| `multiplicative` | `hard` | 38 | 1,138 | 4,426 | 4,357 | 30 | 1,213 | 41 |
+| `multiplicative` | `medium` | 2 | 23 | 63 | 57 | 1 | 27 | 9 |
+| `shared` | `hard` | 46 | 1,378 | 6,947 | 6,838 | 34 | 1,472 | 47 |
+| `shared` | `medium` | 5 | 50 | 156 | 130 | 5 | 60 | 13 |
+| `tiny` | `easy` | 16 | 36 | 50 | 50 | 0 | 44 | 3 |
+| **Total** | **All** | **200** | **5,288** | **31,865** | **31,619** | **96** | **5,669** | **48** |
 
 ## 3. Micro-Benchmarks (`criterion`)
 
@@ -99,21 +115,21 @@ All benchmark suites (`cargo bench --workspace -- --test`) compile and pass clea
 
 ### 5.1 Tier A Lower Bounds and Within-Family Quantile Calibration
 
-Running `slpebble calibrate` after adding the $h_{d_{\min}}$ and general $F_2(S_0)$ bounds outputs:
+Running `slpebble calibrate` after upgrading the practice archive to `31,619` ops and fixing mixed-cluster scaling inside `predict_ach_floor` (`cluster_to_full_features` weighting each sub-cluster by `c.count / denom`, eliminating unscaled intercept and `mean_bits` multiplication across fragmented sub-clusters that previously inflated `scored_ach_floor` to `373,474.6`) outputs:
 
 ```text
-CALIBRATE_SUMMARY total_puzzles=1200 practice_fit=200 scored_hard_lb=28905 scored_ach_floor=334903.9
+CALIBRATE_SUMMARY total_puzzles=1200 practice_fit=200 scored_hard_lb=28905 scored_ach_floor=149836.6
 ```
 
-`scored_hard_lb` tightened from `27,892` to `28,905` (`+1,013`) and `practice_hard_lb` tightened from `5,479` to `5,669` (`+190`), with `0` admissibility violations (`hard_lb <= bkp_ops` across all `1,200` puzzles). Previous baseline pinball losses ($\tau = 0.10$, $\lambda = 10^{-3}$, uncentered RMS scaling within each practice family, zero cross-family leakage) were:
+`scored_hard_lb` stands at `28,905` and `practice_hard_lb` at `5,669`, with `0` admissibility violations (`hard_lb <= bkp_ops` across all `1,200` puzzles). On the pre-soak archive, `720 / 1,000` scored puzzles (`149,836.6` vs `154,421`) and `155 / 200` practice puzzles (`29,930.6` vs `31,619`) satisfy `ach_floor < bkp_ops`. Recalibrated within-family pinball losses ($\tau = 0.10$, $\lambda = 10^{-3}$, uncentered RMS scaling, zero cross-family leakage; persisted in `submissions/calibration.json`) are:
 
 | Family | Training Rows | Pinball Loss ($\tau = 0.10$) |
 | :--- | ---: | ---: |
-| `independent` | 45 | 61.38 |
-| `mixed` | 48 | 25.89 |
-| `multiplicative` | 40 | 2.56 |
-| `shared` | 51 | 8.35 |
-| `tiny` | 16 | 0.07 |
+| `independent` | 45 | 1.3214 |
+| `mixed` | 48 | 1.1767 |
+| `multiplicative` | 40 | 0.5864 |
+| `shared` | 51 | 2.6544 |
+| `tiny` | 16 | 0.0694 |
 
 ### 5.2 Crash-and-Resume Verification (`SIGKILL`)
 
@@ -245,21 +261,46 @@ Evaluated inside `slpebble-ortools` (`--backend ortools --lineage-frac 0.20 --fa
 
 Sum across `arm_credit_sum`: `140.0` (exact diff `0.0` against `ops_saved = 140`), with delayed provenance credit flowing to both `affine_scan` (`0.375`) and `lns_hub` (`0.167`) without false attribution to pre-existing baseline edges.
 
+### 5.10 Final 45-Minute OR-Tools Soak Telemetry
+
+Executed inside `slpebble-ortools` (`--seconds 2700 --backend ortools --lineage-frac 0.20 --fast-workers 6 --heavy-workers 2 --gpu-workers 1 --solver-workers 2 --max-elites 12 --seed 2030 --export-interval-secs 300.0`) with live in-flight Rust and Python dual verification on every rolling export, starting from the `154,421` scored archive and recalibrated `total_ach_floor = 149,836.6`. No plateau occurred at the `900 s` (`175` ops saved over the prior `600 s`) or `1,800 s` (`128` ops saved over the prior `600 s`) checkpoints, so the campaign ran its full `2,700 s` budget:
+
+- **Campaign Result:** `154,421 -> 153,782` (`-639` net instructions saved), `151,655` jobs completed, `469` improved, `lineage_jobs = 786` (`lineage_wall_secs = 3,209.77 s`), `60,411` elites added, `1,864,796` bridges added, `9` live dual-verified rolling/final exports, `elapsed_sec = 2,700.41` (`0.41 s` cancellation tail drain), `PRAGMA integrity_check == ok`, `WAL checkpoint == (0, 0, 0)`.
+- **Per-Queue Dispatch (`submissions/soak_telemetry.json`):** `fast_cpu = 127,900`, `gpu = 17,206`, `heavy_cpu = 6,549`.
+
+| Bandit Arm | Queue | Jobs | Direct Wins | Attributed Credit ($\Delta L$) |
+| :--- | :--- | ---: | ---: | ---: |
+| `construct_reseed` | `FastCpu` | 786 | 27 | 143.496 |
+| `deep_rebuild` | `Gpu` | 2,727 | 106 | 129.771 |
+| `triwalk` | `FastCpu` | 2,559 | 85 | 97.997 |
+| `triwalk_reg_aware` | `FastCpu` | 2,075 | 74 | 88.093 |
+| `lns_egraph` | `FastCpu` | 24,402 | 50 | 64.308 |
+| `memetic_burst` | `HeavyCpu` | 2,750 | 52 | 32.411 |
+| `lns_prune` | `FastCpu` | 64,912 | 19 | 25.535 |
+| `lns_cone` | `FastCpu` | 3,602 | 18 | 24.978 |
+| `mc_split` | `FastCpu` | 25,580 | 26 | 16.445 |
+| `lns_window` | `FastCpu` | 2,295 | 11 | 14.904 |
+| `lns_hub` | `FastCpu` | 1,689 | 0 | 0.500 |
+| `recombine` | `HeavyCpu` | 3,799 | 1 | 0.500 |
+| `affine_scan` | `Gpu` | 14,479 | 0 | 0.062 |
+
+Sum across `arm_credit_sum`: `639.0` (exact diff `0.0` against `ops_saved = 639`). Randomized hub-pre-seeded lineage generation (`construct_reseed`) led total credit at `143.496` (`5.31` ops/win), followed by `(2,2)` lateral plus Horner deep rebuild (`129.771`), `triwalk` (`97.997`), and `triwalk_reg_aware` (`88.093`).
+
 ## 6. Final Archive Status and Zero-Trust Dual Verification
 
-- **SQLite Archive (`submissions/slpebble.db`):** (`PRACTICE` remains at `103,535` ops with updated `hard_lb = 5,669`; isolated practice benchmark totals appear in Sections 2, 5.5, 5.6, 5.7, 5.8, and 5.9.)
-  - `PRAGMA integrity_check`: `ok`
-  - Stored rows: `bandit_stats = 7,426`, `elite_archive = 29,612`, `hypergraph_bridges = 724,664`
-  - `SCORED count=1000 solved=1000 total_ops=154421 hard_lb=28905 max_ops=342 max_bytes=4837 max_peak=48`
-  - `PRACTICE count=200 solved=200 total_ops=103535 hard_lb=5669 max_ops=1914 max_bytes=26359 max_peak=48`
+- **SQLite Archive (`submissions/slpebble.db`):**
+  - `PRAGMA integrity_check`: `ok` (`WAL checkpoint`: `(0, 0, 0)`)
+  - Stored rows: `bandit_stats = 11,743` (`46` v1 + `11,697` v2), `elite_archive = 91,467`, `hypergraph_bridges = 2,589,460`
+  - `SCORED count=1000 solved=1000 total_ops=153782 hard_lb=28905 max_ops=340 max_bytes=4789 max_peak=48`
+  - `PRACTICE count=200 solved=200 total_ops=31619 hard_lb=5669 max_ops=337 max_bytes=4776 max_peak=48`
 - **Standalone Rust Verifier (`./target/release/slpebble-verify`):**
 
 ```text
-VERIFIED rows=1000 total_score=154421 min=2 med=154 max=342 max_cell_bytes=4837
+VERIFIED rows=1000 total_score=153782 min=2 med=153 max=340 max_cell_bytes=4789
 ```
 
 - **Independent Pure-Python Arbitrary-Precision Verifier (`.venv/bin/python scripts/verify_submission.py`):**
 
 ```text
-PYTHON_VERIFIED rows=1000 total_score=154421 min=2 med=154 max=342 max_cell_bytes=4837
+PYTHON_VERIFIED rows=1000 total_score=153782 min=2 med=153 max=340 max_cell_bytes=4789
 ```

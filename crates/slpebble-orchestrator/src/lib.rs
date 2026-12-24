@@ -571,7 +571,7 @@ pub fn load_candidates_with_deferred(
 
     let (inc_ops, inc_peak) = bkp_opt
         .as_ref()
-        .map_or_else(|| (usize::MAX, 48u8), |(p, pk)| (p.len(), *pk));
+        .map_or((usize::MAX, 48u8), |(p, pk)| (p.len(), *pk));
     Ok((candidates, deferred, bridges, inc_ops, inc_peak))
 }
 

@@ -2,11 +2,12 @@
 
 use proptest::prelude::*;
 use slpebble_construct::{
-    BeamDictConfig, ConstructConfig, DagBuilder, DirectedMsaEdge, DynamicDict, PuzzleClass,
-    analyze_puzzle, build_baseline_candidate, chu_liu_edmonds_msa, compact_entropy_pool,
-    construct_portfolio, search_target_beam, solve_beam_dict_portfolio,
-    solve_independent_portfolio, solve_multiplicative_portfolio, solve_radix_portfolio_with,
-    solve_shared_portfolio, solve_tiny_ida,
+    BeamDictConfig, ConstructConfig, DagBuilder, DirectedMsaEdge, DiverseLineageConfig,
+    DynamicDict, PuzzleClass, analyze_puzzle, build_baseline_candidate, chu_liu_edmonds_msa,
+    compact_entropy_pool, construct_portfolio, extract_preseed_hubs, generate_diverse_lineage,
+    search_target_beam, solve_beam_dict_portfolio, solve_independent_portfolio,
+    solve_multiplicative_portfolio, solve_radix_portfolio_with, solve_shared_portfolio,
+    solve_tiny_ida,
 };
 use slpebble_core::{Op, Puzzle, verify_program};
 use slpebble_mitm_cpu::{FrontierScratch, PathStep, SynthesizedPath, TargetScratch};
@@ -634,4 +635,122 @@ fn beam_dict_two_ptr_finds_e1_mul_e1_plus_e1() {
     );
     assert!(builder.apply_path(&path));
     assert!(builder.contains(target));
+}
+
+#[test]
+fn preseed_hubs_detects_10bit_gcd_smooth_and_hidden_base_and_builds_valid_dag() {
+    // 1. Pairwise >= 10-bit GCD hub (4099).
+    let g = 4_099u64;
+    let p_gcd = Puzzle {
+        id: "preseed_gcd".to_owned(),
+        starting_values: vec![2, 3, 5],
+        targets: vec![g * 17, g * 31, g * 43, g * 59, 9_999_991],
+        value_limit: 1_000_000_000,
+        registers: 48,
+    };
+    let prof_gcd = analyze_puzzle(&p_gcd);
+    let hubs_gcd = extract_preseed_hubs(&p_gcd, &prof_gcd);
+    assert!(
+        hubs_gcd.contains(&g),
+        "expected >=10-bit GCD {g} in {hubs_gcd:?}"
+    );
+    let mut ts = TargetScratch::default();
+    let cands_gcd = solve_beam_dict_portfolio(&p_gcd, &prof_gcd, 7, 1, &mut ts);
+    assert!(!cands_gcd.is_empty());
+    for c in &cands_gcd {
+        assert!(c.peak_regs <= 48);
+        verify_program(&p_gcd, &c.program).expect("preseed gcd program valid");
+    }
+
+    // 2. Smooth prime power factor base (101^2 = 10_201).
+    let p_smooth = Puzzle {
+        id: "preseed_smooth".to_owned(),
+        starting_values: vec![2, 3],
+        targets: vec![10_201 * 1_009, 10_201 * 2_003, 10_201 * 3_001],
+        value_limit: 1_000_000_000,
+        registers: 48,
+    };
+    let prof_smooth = analyze_puzzle(&p_smooth);
+    let hubs_smooth = extract_preseed_hubs(&p_smooth, &prof_smooth);
+    assert!(
+        hubs_smooth.contains(&10_201) || hubs_smooth.contains(&101),
+        "expected smooth factor hub in {hubs_smooth:?}"
+    );
+
+    // 3. Hidden simultaneous Diophantine base q * B + r.
+    let base = 1_000_003u64;
+    let p_base = Puzzle {
+        id: "preseed_hidden_base".to_owned(),
+        starting_values: vec![3, 7, 11],
+        targets: vec![
+            17 * base + 3,
+            29 * base + 5,
+            43 * base + 7,
+            53 * base + 11,
+            61 * base + 13,
+        ],
+        value_limit: 1_000_000_000_000,
+        registers: 48,
+    };
+    let prof_base = analyze_puzzle(&p_base);
+    let hubs_base = extract_preseed_hubs(&p_base, &prof_base);
+    assert!(
+        hubs_base.iter().any(|&h| h.abs_diff(base) <= 10),
+        "expected hidden base near {base} in {hubs_base:?}"
+    );
+    let cands_base = solve_beam_dict_portfolio(&p_base, &prof_base, 11, 1, &mut ts);
+    assert!(!cands_base.is_empty());
+    for c in &cands_base {
+        assert!(c.peak_regs <= 48);
+        verify_program(&p_base, &c.program).expect("preseed hidden base program valid");
+    }
+}
+
+#[test]
+fn generate_diverse_lineage_produces_distinct_verified_lineages() {
+    let mut s = 0x1234_5678_9ABC_DEF0u64;
+    let mut targets = Vec::new();
+    for _ in 0..12 {
+        s = s
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        targets.push(((s >> 16) | (1u64 << 45)) & ((1u64 << 48) - 1));
+    }
+    targets.sort_unstable();
+    targets.dedup();
+    let puzzle = Puzzle {
+        id: "diverse_lineage_48".to_owned(),
+        starting_values: vec![3, 13, 29],
+        targets,
+        value_limit: 1_000_000_000_000_000,
+        registers: 48,
+    };
+    let prof = analyze_puzzle(&puzzle);
+    let mut ts = TargetScratch::default();
+    let mut hashes = std::collections::HashSet::new();
+    let mut ok_count = 0usize;
+
+    for seed in 1u64..=6 {
+        let cfg = DiverseLineageConfig {
+            seed: seed * 1_000_003,
+            max_beam_width: 96,
+            allow_preseed: true,
+            tag: "beam_dict_lineage",
+        };
+        if let Some(cand) = generate_diverse_lineage(&puzzle, &prof, &cfg, &mut ts) {
+            assert!(cand.peak_regs <= 48);
+            verify_program(&puzzle, &cand.program).expect("diverse lineage valid");
+            hashes.insert(cand.dag.edge_hash);
+            ok_count += 1;
+        }
+    }
+    assert!(
+        ok_count >= 4,
+        "expected >=4 feasible lineages, got {ok_count}"
+    );
+    assert!(
+        hashes.len() >= 2,
+        "expected >=2 distinct lineage hashes, got {}",
+        hashes.len()
+    );
 }

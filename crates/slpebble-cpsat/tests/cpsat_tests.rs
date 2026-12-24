@@ -213,6 +213,7 @@ fn pebble_order_oracle_matches_exact_bnb_on_small_dags() {
         backend: BackendChoice::Microlp,
         time_limit_secs: 2.0,
         max_regs: 48,
+        stop_on_first_feasible: false,
     };
     let (order, oracle_peak, optimal) = oracle.find_min_peak_order(&puzzle, &dag).unwrap();
     assert!(optimal);
@@ -224,6 +225,7 @@ fn pebble_order_oracle_matches_exact_bnb_on_small_dags() {
         backend: BackendChoice::Microlp,
         time_limit_secs: 2.0,
         max_regs: exact_min - 1,
+        stop_on_first_feasible: false,
     };
     let (_, _, proven_infeasible) = tight_oracle.find_min_peak_order(&puzzle, &dag).unwrap();
     assert!(proven_infeasible);
@@ -242,6 +244,7 @@ fn pumpkin_tiny_and_vasc_exact_backends_smoke() {
         time_limit_secs: 1.0,
         num_workers: 1,
         seed: 7,
+        ..SolveConfig::default()
     };
     let (dag_p, opt_p) = solve_tiny_exact(&puzzle, 8, &BackendChoice::Pumpkin, &cfg).unwrap();
     assert!(opt_p);
@@ -274,6 +277,7 @@ fn ortools_backend_solves_recombine_and_tiny_exact() {
         time_limit_secs: 1.0,
         num_workers: 2,
         seed: 1,
+        ..SolveConfig::default()
     };
     let (dag, opt) = solve_tiny_exact(&puzzle, 8, &BackendChoice::OrTools, &cfg).unwrap();
     assert!(opt);
@@ -858,6 +862,7 @@ fn tiny_exact_deterministic_unit_and_vasc_overshoot_guards() {
         time_limit_secs: 2.0,
         num_workers: 1,
         seed: 42,
+        ..SolveConfig::default()
     };
     // Verify 1D VASC solutions replay legally and respect value_limit overshoot bounds.
     let s7 = solve_vasc_exact(
@@ -908,6 +913,7 @@ fn tiny_exact_deterministic_unit_and_vasc_overshoot_guards() {
             time_limit_secs: 5.0,
             num_workers: 2,
             seed: 42,
+            ..SolveConfig::default()
         };
         let s31 = solve_vasc_exact(
             &[2],
@@ -960,6 +966,7 @@ fn ortools_backend_handles_empty_constraints_dup_hints_and_high_seed() {
         time_limit_secs: 2.0,
         num_workers: 1,
         seed: 0x8000_002A,
+        ..SolveConfig::default()
     };
     let out = OrToolsBackend.solve(&m_sat, &cfg).unwrap();
     assert_eq!(out.status, SolveStatus::Optimal);
@@ -970,4 +977,551 @@ fn ortools_backend_handles_empty_constraints_dup_hints_and_high_seed() {
     m_unsat.add_le(Vec::new(), -1);
     let out_unsat = OrToolsBackend.solve(&m_unsat, &cfg).unwrap();
     assert_eq!(out_unsat.status, SolveStatus::Infeasible);
+}
+
+#[test]
+fn bonoron_pruning_matches_bruteforce_steiner_opt_on_small_hypergraphs() {
+    fn dfs_steiner(
+        hg: &UnionHypergraph,
+        need: u64,
+        done: u64,
+        chosen_mask: u64,
+        edge_by_node: &mut [Option<usize>],
+        best: &mut Option<usize>,
+    ) {
+        let cur_cost = done.count_ones() as usize;
+        if let Some(b) = *best
+            && cur_cost >= b
+        {
+            return;
+        }
+        if need == 0 {
+            let n = hg.nodes.len();
+            let mut indeg = vec![0u8; n];
+            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+            let mut active = 0usize;
+            for v in 0..n {
+                if hg.nodes[v].is_root || (done & (1u64 << v)) != 0 {
+                    active += 1;
+                }
+                if let Some(ei) = edge_by_node[v] {
+                    for &u in &hg.edges[ei].operands {
+                        indeg[v] += 1;
+                        adj[u].push(v);
+                    }
+                }
+            }
+            let mut q = Vec::new();
+            for (v, &d) in indeg.iter().enumerate() {
+                if (hg.nodes[v].is_root || (done & (1u64 << v)) != 0) && d == 0 {
+                    q.push(v);
+                }
+            }
+            let mut seen = 0usize;
+            while let Some(u) = q.pop() {
+                seen += 1;
+                for &w in &adj[u] {
+                    indeg[w] -= 1;
+                    if indeg[w] == 0 {
+                        q.push(w);
+                    }
+                }
+            }
+            if seen == active {
+                *best = Some(cur_cost);
+            }
+            return;
+        }
+        let v = need.trailing_zeros() as usize;
+        let next_need = need & !(1u64 << v);
+        for &ei in &hg.nodes[v].in_edges {
+            let mut add_need = 0u64;
+            let mut ok = true;
+            for &u in &hg.edges[ei].operands {
+                if u == v {
+                    ok = false;
+                    break;
+                }
+                if !hg.nodes[u].is_root && (done & (1u64 << u)) == 0 {
+                    add_need |= 1u64 << u;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let new_done = done | (1u64 << v);
+            if (chosen_mask & (1u64 << v)) != 0 {
+                continue;
+            }
+            edge_by_node[v] = Some(ei);
+            dfs_steiner(
+                hg,
+                next_need | add_need,
+                new_done,
+                chosen_mask | (1u64 << v),
+                edge_by_node,
+                best,
+            );
+            edge_by_node[v] = None;
+        }
+    }
+
+    fn brute_force_steiner_opt(hg: &UnionHypergraph) -> Option<usize> {
+        let non_roots: Vec<usize> = (0..hg.nodes.len())
+            .filter(|&v| !hg.nodes[v].is_root)
+            .collect();
+        let nr = non_roots.len();
+        assert!(nr <= 20, "brute force expects <= 20 non-root nodes");
+        let mut init_need = 0u64;
+        for &t in &hg.target_nodes {
+            if !hg.nodes[t].is_root {
+                init_need |= 1u64 << t;
+            }
+        }
+        let mut best: Option<usize> = None;
+        let mut edge_by_node = vec![None; hg.nodes.len()];
+        dfs_steiner(hg, init_need, 0, 0, &mut edge_by_node, &mut best);
+        best
+    }
+
+    let mut state = 0xB040_9040_1234_5678u64;
+    let mut next_u64 = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state
+    };
+
+    for round in 0..25 {
+        let vl = 80u64;
+        let starts = vec![2u64, 3, 5];
+        let mut puzzle = Puzzle {
+            id: format!("bon_{round}"),
+            starting_values: starts.clone(),
+            targets: Vec::new(),
+            value_limit: vl,
+            registers: 48,
+        };
+        let (mut dag, mut val_map) = ValueDag::with_roots(&puzzle);
+        let mut bridges = Vec::new();
+        let mut vals = starts;
+        for _ in 0..10 {
+            let a = vals[(next_u64() as usize) % vals.len()];
+            let b = vals[(next_u64() as usize) % vals.len()];
+            let op = match next_u64() % 4 {
+                0 => Op::Add,
+                1 => Op::Sub,
+                2 => Op::Mul,
+                _ => Op::Div,
+            };
+            if let Some(res) = checked_apply(op, a, b, vl)
+                && res != a
+                && res != b
+                && !puzzle.starting_values.contains(&res)
+            {
+                if val_map.contains_key(&res) {
+                    bridges.push(HypergraphBridge {
+                        op,
+                        left_val: a,
+                        right_val: b,
+                        result_val: res,
+                        provenance: "cyc".to_owned(),
+                    });
+                } else {
+                    let id = dag.push_op(res, op, val_map[&a], val_map[&b]);
+                    val_map.insert(res, id);
+                    vals.push(res);
+                }
+            }
+        }
+        let mut targets: Vec<u64> = vals
+            .iter()
+            .copied()
+            .filter(|v| !puzzle.starting_values.contains(v))
+            .collect();
+        targets.sort_unstable();
+        targets.dedup();
+        if targets.len() < 2 {
+            continue;
+        }
+        puzzle.targets = targets.into_iter().take(4).collect();
+        let hg = UnionHypergraph::build(
+            &puzzle,
+            &[&dag],
+            &bridges,
+            &MineConfig {
+                max_mine_nodes: 32,
+                max_mined_edges: 20,
+                max_bridge_nodes: 0,
+                enable_bridges: false,
+                include_reverse_edges: true,
+            },
+        );
+        if hg.nodes.len() > 18 || hg.edges.is_empty() {
+            continue;
+        }
+        let Some(opt_orig) = brute_force_steiner_opt(&hg) else {
+            continue;
+        };
+        let (p_none, _s_none) = hg.prune_bonoron(None, true);
+        assert_eq!(
+            brute_force_steiner_opt(&p_none),
+            Some(opt_orig),
+            "round {round}: prune_bonoron(None, true) altered optimal cost"
+        );
+        let (p_opt, s_opt) = hg.prune_bonoron(Some(opt_orig), true);
+        assert!(
+            !s_opt.proven_infeasible,
+            "round {round}: falsely infeasible at opt"
+        );
+        assert_eq!(
+            brute_force_steiner_opt(&p_opt),
+            Some(opt_orig),
+            "round {round}: prune_bonoron(Some(opt), true) altered optimal cost"
+        );
+        if opt_orig > 0 {
+            let (p_tight, s_tight) = hg.prune_bonoron(Some(opt_orig - 1), true);
+            assert!(
+                s_tight.proven_infeasible || brute_force_steiner_opt(&p_tight).is_none(),
+                "round {round}: prune_bonoron(Some(opt - 1), true) kept infeasible solution"
+            );
+        }
+    }
+}
+
+#[test]
+fn subprocess_persistent_worker_stderr_timeout_restart_and_drop() {
+    use slpebble_cpsat::{BoolLit, LinearExprSpec, SubprocessBackend};
+
+    // 1. Verify ExactModel::verify_solution enforces globals, intervals, and only_enforce_if.
+    let mut gm = ExactModel::new();
+    let flag = gm.add_binary();
+    let t0 = gm.add_int(1, 3);
+    let t1 = gm.add_int(1, 3);
+    let tm = gm.add_int(1, 3);
+    gm.add_enforced_constraint([(t0, 1)], 2, 2, vec![BoolLit::pos(flag)]);
+    gm.add_all_different(vec![t0, t1]);
+    gm.add_max_equality(tm, vec![t0, t1]);
+    let iv0 = gm.add_interval(
+        LinearExprSpec::var(t0),
+        LinearExprSpec::constant(1),
+        LinearExprSpec::var_plus(t0, 1),
+    );
+    let iv1 = gm.add_interval(
+        LinearExprSpec::var(t1),
+        LinearExprSpec::constant(1),
+        LinearExprSpec::var_plus(t1, 1),
+    );
+    gm.add_cumulative(
+        vec![iv0, iv1],
+        vec![LinearExprSpec::constant(1), LinearExprSpec::constant(1)],
+        LinearExprSpec::constant(1),
+    );
+    assert!(gm.verify_solution(&[1, 2, 1, 2]));
+    assert!(!gm.verify_solution(&[1, 1, 2, 2]));
+    assert!(!gm.verify_solution(&[1, 2, 1, 1]));
+    assert!(MicrolpBackend.solve(&gm, &SolveConfig::default()).is_err());
+
+    // 2. Mock NDJSON worker testing PID reuse, >128 KiB stderr drain, crash restart, and timeout.
+    let marker_path = std::env::temp_dir().join(format!(
+        "slpebble_mock_worker_crash_{}.flag",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&marker_path);
+    let mock_script = format!(
+        r#"
+import json, os, sys, time
+marker = {marker:?}
+stderr_flood = "x" * (140 * 1024) + "\n"
+for line in sys.stdin:
+    req = json.loads(line)
+    seed = req["config"]["seed"]
+    if seed == 9001:
+        sys.stderr.write(stderr_flood)
+        sys.stderr.flush()
+    if seed == 9002 and not os.path.exists(marker):
+        open(marker, "w").write("crashed")
+        sys.exit(17)
+    if seed == 9003:
+        time.sleep(10.0)
+    resp = {{"status": "Optimal", "values": [os.getpid()], "best_bound": 1.0, "diagnostic": None}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        marker = marker_path.to_string_lossy()
+    );
+    let backend = SubprocessBackend::new(vec![
+        "python3".to_owned(),
+        "-u".to_owned(),
+        "-c".to_owned(),
+        mock_script,
+        "--worker".to_owned(),
+    ]);
+    let mut m = ExactModel::new();
+    let _x = m.add_int(0, i64::MAX);
+
+    let r1 = backend
+        .solve(
+            &m,
+            &SolveConfig {
+                time_limit_secs: 2.0,
+                num_workers: 1,
+                seed: 9001,
+                stop_after_first_solution: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(r1.status, SolveStatus::Optimal);
+    let pid1 = r1.values[0];
+
+    let r2 = backend
+        .solve(
+            &m,
+            &SolveConfig {
+                time_limit_secs: 2.0,
+                num_workers: 1,
+                seed: 100,
+                stop_after_first_solution: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(r2.status, SolveStatus::Optimal);
+    assert_eq!(r2.values[0], pid1, "persistent worker must reuse PID");
+
+    // Timeout kills child cleanly and returns Unknown.
+    let r_timeout = backend
+        .solve(
+            &m,
+            &SolveConfig {
+                time_limit_secs: 0.05,
+                num_workers: 1,
+                seed: 9003,
+                stop_after_first_solution: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(r_timeout.status, SolveStatus::Unknown);
+
+    // Subsequent request respawns cleanly; seed 9002 forces exit(17) on first attempt then succeeds.
+    let r_recover = backend
+        .solve(
+            &m,
+            &SolveConfig {
+                time_limit_secs: 2.0,
+                num_workers: 1,
+                seed: 9002,
+                stop_after_first_solution: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(r_recover.status, SolveStatus::Optimal);
+    assert_ne!(r_recover.values[0], pid1);
+    let _ = std::fs::remove_file(&marker_path);
+}
+
+#[cfg(feature = "ortools")]
+#[test]
+fn ortools_global_constraints_enforced_and_model_invalid() {
+    use slpebble_cpsat::{BoolLit, LinearExprSpec, OrToolsBackend};
+
+    let mut m = ExactModel::new();
+    let flag = m.add_binary();
+    let t0 = m.add_int(1, 4);
+    let t1 = m.add_int(1, 4);
+    let tm = m.add_int(1, 4);
+    m.add_bool_or(vec![BoolLit::pos(flag)], Vec::new());
+    m.add_enforced_constraint([(t0, 1)], 3, 3, vec![BoolLit::pos(flag)]);
+    m.add_all_different(vec![t0, t1]);
+    m.add_max_equality(tm, vec![t0, t1]);
+    let iv0 = m.add_interval(
+        LinearExprSpec::var(t0),
+        LinearExprSpec::constant(2),
+        LinearExprSpec::var_plus(t0, 2),
+    );
+    let opt_p = m.add_binary();
+    let iv1 = m.add_optional_interval(
+        LinearExprSpec::var(t1),
+        LinearExprSpec::constant(2),
+        LinearExprSpec::var_plus(t1, 2),
+        BoolLit::pos(opt_p),
+    );
+    m.add_bool_or(vec![BoolLit::pos(opt_p)], Vec::new());
+    m.add_cumulative(
+        vec![iv0, iv1],
+        vec![LinearExprSpec::constant(1), LinearExprSpec::constant(1)],
+        LinearExprSpec::constant(1),
+    );
+    m.set_objective([(tm, 1)]);
+
+    let cfg = SolveConfig {
+        time_limit_secs: 2.0,
+        num_workers: 2,
+        seed: 7,
+        stop_after_first_solution: true,
+    };
+    let out = OrToolsBackend.solve(&m, &cfg).unwrap();
+    assert!(out.status.is_feasible());
+    assert!(m.verify_solution(&out.values));
+    assert_eq!(out.values[t0], 3);
+
+    // Invalid model (lb > ub on Int variable) must return SolveStatus::ModelInvalid with diagnostic.
+    let mut bad = ExactModel::new();
+    let _z = bad.add_int(5, 2);
+    let bad_out = OrToolsBackend.solve(&bad, &cfg).unwrap();
+    assert_eq!(bad_out.status, SolveStatus::ModelInvalid);
+    assert!(bad_out.diagnostic.as_deref().is_some_and(|d| !d.is_empty()));
+}
+
+#[cfg(feature = "ortools")]
+#[test]
+fn ortools_add_cumulative_oracle_matches_bruteforce_rbw_and_scales_past_24() {
+    // 20 diverse small DAGs (<= 16 ops) covering |D_t|=2, sinks, self-ops, unreferenced roots, multi-consumer roots.
+    let mut state = 0xC044_1A71_CAFE_BABEu64;
+    let mut next_u64 = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state
+    };
+    let oracle = PebbleOrderOracle {
+        backend: BackendChoice::OrTools,
+        time_limit_secs: 3.0,
+        max_regs: 48,
+        stop_on_first_feasible: false,
+    };
+
+    for case in 0..20 {
+        let mut dag = ValueDag::new();
+        let n_roots: usize = 3 + (case % 4);
+        let mut ids = Vec::new();
+        for r in 0..n_roots {
+            ids.push(dag.push_root((r + 2) as u64, reg(r as u8)));
+        }
+        // Intentionally leave the last root unreferenced on even cases.
+        let usable_roots = if case % 2 == 0 {
+            n_roots.saturating_sub(1)
+        } else {
+            n_roots
+        };
+        let n_ops = 4 + (case % 10);
+        for op_i in 0..n_ops {
+            let max_idx = if op_i == 0 { usable_roots } else { ids.len() };
+            let li = (next_u64() as usize) % max_idx;
+            let ri = if op_i % 5 == 0 {
+                li
+            } else {
+                (next_u64() as usize) % max_idx
+            };
+            let id = dag.push_op(100 + op_i as u64, Op::Add, ids[li], ids[ri]);
+            ids.push(id);
+        }
+        let puzzle = Puzzle {
+            id: format!("cum_{case}"),
+            starting_values: (0..n_roots).map(|r| (r + 2) as u64).collect(),
+            targets: vec![100 + (n_ops - 1) as u64],
+            value_limit: 100_000,
+            registers: 48,
+        };
+        let (_, exact_min, _) = find_exact_min_peak_bnb(&dag, u8::MAX, false, 200_000);
+        let (order, oracle_peak, optimal) = oracle.find_min_peak_order(&puzzle, &dag).unwrap();
+        assert!(optimal, "case {case}: expected optimal");
+        assert_eq!(order.len(), n_ops);
+        assert_eq!(
+            oracle_peak, exact_min,
+            "case {case}: AddCumulative mismatch"
+        );
+    }
+
+    // Scale past old MILP cap (N = 40 > 24, <= 96).
+    let mut big = ValueDag::new();
+    let r0 = big.push_root(2, reg(0));
+    let r1 = big.push_root(3, reg(1));
+    let mut prev = big.push_op(5, Op::Add, r0, r1);
+    for i in 1..40u64 {
+        let next = big.push_op(5 + i, Op::Add, prev, r0);
+        prev = next;
+    }
+    let big_p = Puzzle {
+        id: "cum_40".to_owned(),
+        starting_values: vec![2, 3],
+        targets: vec![44],
+        value_limit: 100_000,
+        registers: 48,
+    };
+    let (order, peak, optimal) = oracle.find_min_peak_order(&big_p, &big).unwrap();
+    assert!(optimal);
+    assert_eq!(order.len(), 40);
+    assert!(peak <= 3);
+}
+
+#[cfg(feature = "ortools")]
+#[test]
+fn subprocess_solve_exact_worker_and_oneshot_ortools() {
+    use slpebble_cpsat::{BoolLit, SubprocessBackend};
+
+    let py = "/opt/venv/bin/python";
+    if !std::path::Path::new(py).exists() {
+        return;
+    }
+    let script = format!(
+        "{}/../../scripts/solve_exact.py",
+        env!("CARGO_MANIFEST_DIR")
+    );
+
+    // Persistent worker mode.
+    let worker = SubprocessBackend::new(vec![py.to_owned(), script.clone()]);
+    let mut m = ExactModel::new();
+    let flag = m.add_binary();
+    let x = m.add_int(1, 5);
+    m.add_bool_or(vec![BoolLit::pos(flag)], Vec::new());
+    m.add_enforced_constraint([(x, 1)], 4, 4, vec![BoolLit::pos(flag)]);
+    m.set_objective([(x, 1)]);
+    let cfg = SolveConfig {
+        time_limit_secs: 2.0,
+        num_workers: 1,
+        seed: 0x8000_0005,
+        stop_after_first_solution: true,
+    };
+    let w_out = worker.solve(&m, &cfg).unwrap();
+    assert!(w_out.status.is_feasible());
+    assert_eq!(w_out.values[x], 4);
+
+    // One-shot mode.
+    let oneshot = SubprocessBackend::new_one_shot(vec![py.to_owned(), script.clone()]);
+    let o_out = oneshot.solve(&m, &cfg).unwrap();
+    assert!(o_out.status.is_feasible());
+    assert_eq!(o_out.values[x], 4);
+
+    // ModelInvalid surfaced cleanly.
+    let mut bad = ExactModel::new();
+    let _z = bad.add_int(5, 2);
+    let b_out = worker.solve(&bad, &cfg).unwrap();
+    assert_eq!(b_out.status, SolveStatus::ModelInvalid);
+    assert!(b_out.diagnostic.as_deref().is_some_and(|d| !d.is_empty()));
+
+    // Subprocess AddCumulative oracle at N = 16 and N = 40.
+    let oracle = PebbleOrderOracle {
+        backend: BackendChoice::Subprocess(vec![py.to_owned(), script]),
+        time_limit_secs: 3.0,
+        max_regs: 48,
+        stop_on_first_feasible: false,
+    };
+    let mut d40 = ValueDag::new();
+    let r0 = d40.push_root(2, reg(0));
+    let r1 = d40.push_root(3, reg(1));
+    let mut prev = d40.push_op(5, Op::Add, r0, r1);
+    for i in 1..40u64 {
+        prev = d40.push_op(5 + i, Op::Add, prev, r0);
+    }
+    let p40 = Puzzle {
+        id: "sub_cum_40".to_owned(),
+        starting_values: vec![2, 3],
+        targets: vec![44],
+        value_limit: 100_000,
+        registers: 48,
+    };
+    let (order, peak, opt) = oracle.find_min_peak_order(&p40, &d40).unwrap();
+    assert!(opt);
+    assert_eq!(order.len(), 40);
+    assert!(peak <= 3);
 }

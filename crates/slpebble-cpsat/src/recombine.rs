@@ -14,12 +14,45 @@ use slpebble_pebble::{
 use slpebble_store::HypergraphBridge;
 use smallvec::SmallVec;
 
-use crate::backend::{BackendChoice, ExactModel, SolveConfig, SolveStatus, solve_with_choice};
+use crate::backend::{
+    BackendChoice, ExactModel, ExactSolverBackend, LinearExprSpec, SolveConfig, SolveOutput,
+    SolveStatus, SubprocessBackend, solve_with_choice,
+};
 use crate::error::CpsatError;
 use crate::hypergraph::{MineConfig, UnionHypergraph};
 use crate::scc::{tarjan_sccs, topo_or_cycles};
 
-const ORACLE_EXACT_OP_LIMIT: usize = 24;
+const ORACLE_MILP_OP_LIMIT: usize = 24;
+const ORACLE_CUMULATIVE_OP_LIMIT: usize = 96;
+
+enum BackendExecutor {
+    Choice(BackendChoice),
+    Persistent(SubprocessBackend),
+}
+
+impl BackendExecutor {
+    fn from_choice(choice: &BackendChoice) -> Self {
+        match choice {
+            BackendChoice::Subprocess(cmd) => Self::Persistent(SubprocessBackend::new(cmd.clone())),
+            other => Self::Choice(other.clone()),
+        }
+    }
+
+    fn solve(&self, model: &ExactModel, cfg: &SolveConfig) -> Result<SolveOutput, CpsatError> {
+        match self {
+            Self::Choice(choice) => solve_with_choice(choice, model, cfg),
+            Self::Persistent(sub) => sub.solve(model, cfg),
+        }
+    }
+
+    fn supports_cumulative(&self) -> bool {
+        matches!(
+            self,
+            Self::Choice(BackendChoice::OrTools | BackendChoice::Subprocess(_))
+                | Self::Persistent(_)
+        )
+    }
+}
 
 /// Configuration for exact Union Hypergraph recombination.
 #[derive(Clone, Debug)]
@@ -104,6 +137,8 @@ pub struct PebbleOrderOracle {
     pub time_limit_secs: f64,
     /// Target peak register ceiling to enforce (`<= 48`).
     pub max_regs: u8,
+    /// Return immediately on the first feasible schedule within `max_regs`.
+    pub stop_on_first_feasible: bool,
 }
 
 impl Default for PebbleOrderOracle {
@@ -112,13 +147,34 @@ impl Default for PebbleOrderOracle {
             backend: BackendChoice::Microlp,
             time_limit_secs: 0.5,
             max_regs: MAX_REGS as u8,
+            stop_on_first_feasible: false,
         }
     }
 }
 
 impl PebbleOrderOracle {
-    /// Solves the exact time-indexed read-before-write pebbling model on small DAGs (`ops <= 24`).
-    fn solve_rbw_exact(&self, dag: &ValueDag) -> (Vec<NodeId>, u8, bool) {
+    /// Solves the exact read-before-write pebbling model reusing `exec`, selecting the `O(m)`
+    /// `AddCumulative` formulation (`ops <= 96`) on OR-Tools / subprocess backends and the
+    /// time-indexed MILP formulation (`ops <= 24`) on pure-Rust backends.
+    fn solve_rbw_exact_with(
+        &self,
+        dag: &ValueDag,
+        exec: &BackendExecutor,
+    ) -> (Vec<NodeId>, u8, bool) {
+        if exec.supports_cumulative() {
+            return self.solve_rbw_cumulative(dag, exec);
+        }
+        self.solve_rbw_time_indexed(dag, exec)
+    }
+
+    /// Exact `O(m)` `AddCumulative` read-before-write formulation (`ops <= 96`):
+    /// ops occupy distinct times `1..=m`; referenced roots span `[0, t_last(r))`, non-sink ops
+    /// span `[t_def, t_last)`, sink ops span `[t_def, t_def + 1)`, and unreferenced roots are omitted.
+    fn solve_rbw_cumulative(
+        &self,
+        dag: &ValueDag,
+        exec: &BackendExecutor,
+    ) -> (Vec<NodeId>, u8, bool) {
         let op_nodes: Vec<usize> = dag
             .nodes
             .iter()
@@ -129,7 +185,142 @@ impl PebbleOrderOracle {
         if m == 0 {
             return (Vec::new(), 0, true);
         }
-        if m > ORACLE_EXACT_OP_LIMIT {
+        if m > ORACLE_CUMULATIVE_OP_LIMIT {
+            return (Vec::new(), u8::MAX, false);
+        }
+
+        let n = dag.nodes.len();
+        let mut node_to_op = vec![usize::MAX; n];
+        for (oi, &ni) in op_nodes.iter().enumerate() {
+            node_to_op[ni] = oi;
+        }
+        let mut consumers: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (oi, &ni) in op_nodes.iter().enumerate() {
+            if let NodeKind::Op { left, right, .. } = dag.nodes[ni].kind {
+                consumers[left.index()].push(oi);
+                if right != left {
+                    consumers[right.index()].push(oi);
+                }
+            }
+        }
+        let referenced_roots: Vec<usize> = (0..n)
+            .filter(|&i| {
+                matches!(dag.nodes[i].kind, NodeKind::Root { .. }) && !consumers[i].is_empty()
+            })
+            .collect();
+        if referenced_roots.len() > usize::from(self.max_regs) {
+            return (Vec::new(), self.max_regs.saturating_add(1), true);
+        }
+
+        let mut model = ExactModel::new();
+        let m_i64 = i64::try_from(m).unwrap_or(i64::MAX);
+        let t_def: Vec<usize> = (0..m).map(|_| model.add_int(1, m_i64)).collect();
+        model.add_all_different(t_def.clone());
+
+        for (vi, &ni) in op_nodes.iter().enumerate() {
+            if let NodeKind::Op { left, right, .. } = dag.nodes[ni].kind {
+                let ui_l = node_to_op[left.index()];
+                if ui_l != usize::MAX {
+                    model.add_le([(t_def[ui_l], 1), (t_def[vi], -1)], -1);
+                }
+                if right != left {
+                    let ui_r = node_to_op[right.index()];
+                    if ui_r != usize::MAX {
+                        model.add_le([(t_def[ui_r], 1), (t_def[vi], -1)], -1);
+                    }
+                }
+            }
+        }
+
+        let mut all_intervals = Vec::with_capacity(referenced_roots.len() + m);
+        let make_t_last = |model: &mut ExactModel, cons: &[usize]| -> usize {
+            if cons.len() == 1 {
+                t_def[cons[0]]
+            } else {
+                let tl = model.add_int(1, m_i64);
+                let cvars: Vec<usize> = cons.iter().map(|&ci| t_def[ci]).collect();
+                model.add_max_equality(tl, cvars);
+                tl
+            }
+        };
+
+        for &ri in &referenced_roots {
+            let t_last = make_t_last(&mut model, &consumers[ri]);
+            all_intervals.push(model.add_interval(
+                LinearExprSpec::constant(0),
+                LinearExprSpec::var(t_last),
+                LinearExprSpec::var(t_last),
+            ));
+        }
+        for (oi, &ni) in op_nodes.iter().enumerate() {
+            if consumers[ni].is_empty() {
+                all_intervals.push(model.add_interval(
+                    LinearExprSpec::var(t_def[oi]),
+                    LinearExprSpec::constant(1),
+                    LinearExprSpec::var_plus(t_def[oi], 1),
+                ));
+            } else {
+                let t_last = make_t_last(&mut model, &consumers[ni]);
+                let dur = model.add_int(1, m_i64);
+                model.add_eq([(t_def[oi], 1), (dur, 1), (t_last, -1)], 0);
+                all_intervals.push(model.add_interval(
+                    LinearExprSpec::var(t_def[oi]),
+                    LinearExprSpec::var(dur),
+                    LinearExprSpec::var(t_last),
+                ));
+            }
+        }
+
+        let min_lb = i64::try_from(referenced_roots.len().max(1)).unwrap_or(1);
+        let peak_var = model.add_int(min_lb, i64::from(self.max_regs));
+        let demands = vec![LinearExprSpec::constant(1); all_intervals.len()];
+        model.add_cumulative(all_intervals, demands, LinearExprSpec::var(peak_var));
+        model.set_objective([(peak_var, 1)]);
+
+        let cfg = SolveConfig {
+            time_limit_secs: self.time_limit_secs,
+            num_workers: 1,
+            seed: 42,
+            stop_after_first_solution: self.stop_on_first_feasible,
+        };
+        let Ok(sol) = exec.solve(&model, &cfg) else {
+            return (Vec::new(), u8::MAX, false);
+        };
+        if sol.status == SolveStatus::Infeasible {
+            return (Vec::new(), self.max_regs.saturating_add(1), true);
+        }
+        if !sol.status.is_feasible() {
+            return (Vec::new(), u8::MAX, false);
+        }
+
+        let mut indexed: Vec<(i64, NodeId)> = op_nodes
+            .iter()
+            .enumerate()
+            .map(|(oi, &ni)| (sol.values[t_def[oi]], NodeId(ni as u32)))
+            .collect();
+        indexed.sort_unstable_by_key(|&(t, _)| t);
+        let order: Vec<NodeId> = indexed.into_iter().map(|(_, nid)| nid).collect();
+        let (peak, _, _) = eval_order(dag, &order);
+        (order, peak, sol.status == SolveStatus::Optimal)
+    }
+
+    /// Solves the exact time-indexed read-before-write pebbling model on small DAGs (`ops <= 24`).
+    fn solve_rbw_time_indexed(
+        &self,
+        dag: &ValueDag,
+        exec: &BackendExecutor,
+    ) -> (Vec<NodeId>, u8, bool) {
+        let op_nodes: Vec<usize> = dag
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, node)| matches!(node.kind, NodeKind::Op { .. }).then_some(idx))
+            .collect();
+        let m = op_nodes.len();
+        if m == 0 {
+            return (Vec::new(), 0, true);
+        }
+        if m > ORACLE_MILP_OP_LIMIT {
             return (Vec::new(), u8::MAX, false);
         }
 
@@ -250,8 +441,9 @@ impl PebbleOrderOracle {
             time_limit_secs: self.time_limit_secs,
             num_workers: 1,
             seed: 42,
+            stop_after_first_solution: self.stop_on_first_feasible,
         };
-        let Ok(sol) = solve_with_choice(&self.backend, &model, &cfg) else {
+        let Ok(sol) = exec.solve(&model, &cfg) else {
             return (Vec::new(), u8::MAX, false);
         };
 
@@ -279,13 +471,29 @@ impl PebbleOrderOracle {
     }
 }
 
+struct SharedOracle<'a> {
+    inner: &'a PebbleOrderOracle,
+    exec: &'a BackendExecutor,
+}
+
+impl ExactOrderOracle for SharedOracle<'_> {
+    fn find_min_peak_order(
+        &self,
+        _puzzle: &Puzzle,
+        dag: &ValueDag,
+    ) -> Result<(Vec<NodeId>, u8, bool), PebbleError> {
+        Ok(self.inner.solve_rbw_exact_with(dag, self.exec))
+    }
+}
+
 impl ExactOrderOracle for PebbleOrderOracle {
     fn find_min_peak_order(
         &self,
         _puzzle: &Puzzle,
         dag: &ValueDag,
     ) -> Result<(Vec<NodeId>, u8, bool), PebbleError> {
-        Ok(self.solve_rbw_exact(dag))
+        let exec = BackendExecutor::from_choice(&self.backend);
+        Ok(self.solve_rbw_exact_with(dag, &exec))
     }
 }
 
@@ -571,6 +779,7 @@ pub fn recombine_candidates(
         .cloned()
         .unwrap();
     let orig_score = cand_score(&best_cand);
+    let exec = BackendExecutor::from_choice(&cfg.backend);
 
     let dag_refs: Vec<&ValueDag> = candidates.iter().map(|c| &c.dag).collect();
 
@@ -616,7 +825,15 @@ pub fn recombine_candidates(
             (Instant::now() + Duration::from_secs_f64((rem_s1 * s1_frac).max(0.05)))
                 .min(total_deadline)
         };
-        let out1 = solve_hypergraph_inner(puzzle, &hg1, &best_cand, &consensus, cfg, s1_deadline)?;
+        let out1 = solve_hypergraph_inner(
+            puzzle,
+            &hg1,
+            &best_cand,
+            &consensus,
+            cfg,
+            &exec,
+            s1_deadline,
+        )?;
         total_cycle_cuts += out1.cycle_cuts;
         total_pebble_cuts += out1.pebble_cuts;
         cycle_exhausted |= out1.cycle_exhausted;
@@ -650,7 +867,8 @@ pub fn recombine_candidates(
             } else {
                 total_deadline
             };
-            let out2 = solve_hypergraph_inner(puzzle, &hg2, &best_cand, &[], cfg, s2_deadline)?;
+            let out2 =
+                solve_hypergraph_inner(puzzle, &hg2, &best_cand, &[], cfg, &exec, s2_deadline)?;
             total_cycle_cuts += out2.cycle_cuts;
             total_pebble_cuts += out2.pebble_cuts;
             cycle_exhausted |= out2.cycle_exhausted;
@@ -665,8 +883,15 @@ pub fn recombine_candidates(
     // Stage 3: Anchored overlapping target-cluster sub-hypergraph sweep for multi-target puzzles.
     let rem_after_s2 = total_deadline.saturating_duration_since(Instant::now());
     if rem_after_s2.as_secs_f64() >= 0.10 && can_s3 {
-        let out3 =
-            recombine_clustered(puzzle, &dag_refs, bridges, &best_cand, cfg, total_deadline)?;
+        let out3 = recombine_clustered(
+            puzzle,
+            &dag_refs,
+            bridges,
+            &best_cand,
+            cfg,
+            &exec,
+            total_deadline,
+        )?;
         total_cycle_cuts += out3.cycle_cuts;
         total_pebble_cuts += out3.pebble_cuts;
         cycle_exhausted |= out3.cycle_exhausted;
@@ -698,6 +923,92 @@ fn solve_hypergraph_inner(
     incumbent: &CandidateDag,
     consensus_vals: &[u64],
     cfg: &RecombineConfig,
+    exec: &BackendExecutor,
+    deadline: Instant,
+) -> Result<RecombineOutcome, CpsatError> {
+    let inc_ops = incumbent.program.len();
+    if inc_ops <= 1 {
+        return Ok(RecombineOutcome {
+            improved: false,
+            candidate: incumbent.clone(),
+            stage_won: 0,
+            cycle_exhausted: false,
+            cycle_cuts: 0,
+            pebble_cuts: 0,
+            hypergraph_nodes: hg.nodes.len(),
+            hypergraph_edges: hg.edges.len(),
+            status: SolveStatus::Optimal,
+        });
+    }
+    let op_cutoff = inc_ops - 1;
+    let (pruned_hg, bstats) = hg.prune_bonoron(Some(op_cutoff), true);
+    if bstats.proven_infeasible {
+        return Ok(RecombineOutcome {
+            improved: false,
+            candidate: incumbent.clone(),
+            stage_won: 0,
+            cycle_exhausted: false,
+            cycle_cuts: 0,
+            pebble_cuts: 0,
+            hypergraph_nodes: hg.nodes.len(),
+            hypergraph_edges: hg.edges.len(),
+            status: SolveStatus::Infeasible,
+        });
+    }
+    let mut best_out = solve_hypergraph_core(
+        puzzle,
+        &pruned_hg,
+        incumbent,
+        consensus_vals,
+        cfg,
+        exec,
+        deadline,
+    )?;
+    if best_out.pebble_cuts > 0
+        && !best_out.improved
+        && bstats.dominated_edges_removed > 0
+        && deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs_f64()
+            >= 0.15
+    {
+        let (fallback_hg, fb_stats) = hg.prune_bonoron(Some(op_cutoff), false);
+        if !fb_stats.proven_infeasible {
+            let fb_out = solve_hypergraph_core(
+                puzzle,
+                &fallback_hg,
+                &best_out.candidate,
+                consensus_vals,
+                cfg,
+                exec,
+                deadline,
+            )?;
+            let sum_cycle_cuts = best_out.cycle_cuts + fb_out.cycle_cuts;
+            let sum_pebble_cuts = best_out.pebble_cuts + fb_out.pebble_cuts;
+            let cyc_ex = best_out.cycle_exhausted || fb_out.cycle_exhausted;
+            if cand_score(&fb_out.candidate) < cand_score(&best_out.candidate) {
+                best_out = fb_out;
+                best_out.improved = cand_score(&best_out.candidate) < cand_score(incumbent);
+            } else {
+                best_out.status = fb_out.status;
+            }
+            best_out.cycle_cuts = sum_cycle_cuts;
+            best_out.pebble_cuts = sum_pebble_cuts;
+            best_out.cycle_exhausted = cyc_ex;
+        }
+    }
+    best_out.hypergraph_nodes = hg.nodes.len();
+    best_out.hypergraph_edges = hg.edges.len();
+    Ok(best_out)
+}
+
+fn solve_hypergraph_core(
+    puzzle: &Puzzle,
+    hg: &UnionHypergraph,
+    incumbent: &CandidateDag,
+    consensus_vals: &[u64],
+    cfg: &RecombineConfig,
+    exec: &BackendExecutor,
     deadline: Instant,
 ) -> Result<RecombineOutcome, CpsatError> {
     let n = hg.nodes.len();
@@ -824,6 +1135,11 @@ fn solve_hypergraph_inner(
         backend: cfg.backend.clone(),
         time_limit_secs: 0.25,
         max_regs: MAX_REGS as u8,
+        stop_on_first_feasible: true,
+    };
+    let shared_oracle = SharedOracle {
+        inner: &oracle,
+        exec,
     };
 
     let mut best_cand = incumbent.clone();
@@ -860,8 +1176,9 @@ fn solve_hypergraph_inner(
                 time_limit_secs: round_budget,
                 num_workers: cfg.num_workers,
                 seed: round_seed,
+                stop_after_first_solution: false,
             };
-            let out = solve_with_choice(&cfg.backend, &model, &solve_cfg)?;
+            let out = exec.solve(&model, &solve_cfg)?;
             last_status = out.status;
             if !out.status.is_feasible() {
                 break;
@@ -935,7 +1252,7 @@ fn solve_hypergraph_inner(
             .collect();
 
         let (final_dag, pebble_res) =
-            rematerialize_bottleneck(puzzle, &dag, Some(&oracle), DEFAULT_MAX_SPLITS)?;
+            rematerialize_bottleneck(puzzle, &dag, Some(&shared_oracle), DEFAULT_MAX_SPLITS)?;
 
         match pebble_res {
             PebbleResult::Feasible { program, peak_regs }
@@ -1004,6 +1321,7 @@ fn recombine_clustered(
     bridges: &[HypergraphBridge],
     incumbent: &CandidateDag,
     cfg: &RecombineConfig,
+    exec: &BackendExecutor,
     total_deadline: Instant,
 ) -> Result<RecombineOutcome, CpsatError> {
     let req = puzzle.required_targets();
@@ -1104,6 +1422,7 @@ fn recombine_clustered(
                 &outside_needed,
                 puzzle,
                 cfg,
+                exec,
                 win_deadline.min(total_deadline),
             )?;
             cycle_cuts += sub_out.cycle_cuts;
@@ -1135,10 +1454,9 @@ fn solve_hypergraph_sub(
     outside_needed: &[bool],
     real_puzzle: &Puzzle,
     cfg: &RecombineConfig,
+    exec: &BackendExecutor,
     deadline: Instant,
 ) -> Result<RecombineOutcome, CpsatError> {
-    let n = sub_hg.nodes.len();
-    let m = sub_hg.edges.len();
     let inc_non_outside_ops = incumbent
         .dag
         .nodes
@@ -1154,12 +1472,29 @@ fn solve_hypergraph_sub(
             cycle_exhausted: false,
             cycle_cuts: 0,
             pebble_cuts: 0,
-            hypergraph_nodes: n,
-            hypergraph_edges: m,
+            hypergraph_nodes: sub_hg.nodes.len(),
+            hypergraph_edges: sub_hg.edges.len(),
             status: SolveStatus::Optimal,
         });
     }
     let op_cutoff = inc_non_outside_ops - 1;
+    let (pruned_sub, bstats) = sub_hg.prune_bonoron(Some(op_cutoff), true);
+    if bstats.proven_infeasible {
+        return Ok(RecombineOutcome {
+            improved: false,
+            candidate: incumbent.clone(),
+            stage_won: 0,
+            cycle_exhausted: false,
+            cycle_cuts: 0,
+            pebble_cuts: 0,
+            hypergraph_nodes: sub_hg.nodes.len(),
+            hypergraph_edges: sub_hg.edges.len(),
+            status: SolveStatus::Infeasible,
+        });
+    }
+    let sub_hg = &pruned_sub;
+    let n = sub_hg.nodes.len();
+    let m = sub_hg.edges.len();
 
     let mut model = ExactModel::new();
     let mut x_var = vec![None; n];
@@ -1263,8 +1598,9 @@ fn solve_hypergraph_sub(
             time_limit_secs: round_budget,
             num_workers: cfg.num_workers,
             seed: round_seed,
+            stop_after_first_solution: false,
         };
-        let out = solve_with_choice(&cfg.backend, &model, &solve_cfg)?;
+        let out = exec.solve(&model, &solve_cfg)?;
         last_status = out.status;
         if !out.status.is_feasible() {
             break;

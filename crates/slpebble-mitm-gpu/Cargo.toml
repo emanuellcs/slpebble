@@ -10,12 +10,14 @@ description = "Layer 2 Granlund-Montgomery 60-bit cofactor scanner and feature-g
 
 [features]
 default = []
-cuda = ["dep:cudarc"]
+cuda = ["dep:cudarc", "dep:thiserror", "dep:tracing"]
 
 [dependencies]
 slpebble-core.workspace = true
 slpebble-mitm-cpu.workspace = true
 hashbrown.workspace = true
+thiserror = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 cudarc = { workspace = true, optional = true }
 
 [dev-dependencies]

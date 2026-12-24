@@ -2,8 +2,7 @@
 
 use slpebble_core::{MAX_REGS, NodeId, NodeKind, Puzzle, ValueDag, zobrist};
 
-use crate::color::color_schedule;
-use crate::color::eval_order;
+use crate::color::{OrderEval, color_schedule, eval_order_trace};
 use crate::types::{PebbleError, PebbleResult};
 
 #[derive(Clone, Copy)]
@@ -532,19 +531,44 @@ pub fn schedule_tier1a(puzzle: &Puzzle, dag: &ValueDag) -> Result<PebbleResult, 
     schedule_tier1a_unchecked(dag)
 }
 
-/// Runs Tier 1A scheduling on an already-verified topological [`ValueDag`] without
-/// re-running `verify_dag` allocation overhead.
-pub fn schedule_tier1a_unchecked(dag: &ValueDag) -> Result<PebbleResult, PebbleError> {
+fn update_best_eval(
+    best_order: &mut Option<Vec<NodeId>>,
+    best_eval: &mut Option<OrderEval>,
+    order: Vec<NodeId>,
+    ev: OrderEval,
+) -> bool {
+    let key = (ev.peak, ev.overflow_steps, ev.reg_cost());
+    let is_better = best_eval
+        .as_ref()
+        .is_none_or(|be| key < (be.peak, be.overflow_steps, be.reg_cost()));
+    if is_better {
+        *best_order = Some(order);
+        *best_eval = Some(ev);
+    }
+    is_better
+}
+
+/// Evaluates Tier 1A dominance-collapsed priority rules on an already-verified [`ValueDag`],
+/// returning the best topological schedule and its [`OrderEval`] metrics ranked by
+/// `(peak, overflow_steps, reg_cost())`.
+pub fn eval_tier1a_best_unchecked(dag: &ValueDag) -> Result<(Vec<NodeId>, OrderEval), PebbleError> {
     let mut meta = DagMeta::from_dag(dag);
     if meta.op_count == 0 {
-        return Ok(PebbleResult::Feasible {
-            program: slpebble_core::LinearProgram::default(),
-            peak_regs: 0,
-        });
+        return Ok((
+            Vec::new(),
+            OrderEval {
+                peak: 0,
+                worst_step: 0,
+                worst_live: Vec::new(),
+                overflow_steps: 0,
+                near_full_sum: 0,
+                r_step: Vec::new(),
+            },
+        ));
     }
 
-    let mut best_peak = u8::MAX;
-    let mut best_worst_live: Vec<NodeId> = Vec::new();
+    let mut best_order: Option<Vec<NodeId>> = None;
+    let mut best_eval: Option<OrderEval> = None;
 
     let primary_rules = [
         SpikeRule::LastUseProximity,
@@ -555,39 +579,30 @@ pub fn schedule_tier1a_unchecked(dag: &ValueDag) -> Result<PebbleResult, PebbleE
 
     for rule in primary_rules {
         let order = schedule_with_rule(dag, &mut meta, rule, None)?;
-        let (peak, _, worst_live) = eval_order(dag, &order);
-        if usize::from(peak) <= MAX_REGS {
-            let (program, colored_peak) = color_schedule(dag, &order)?;
-            return Ok(PebbleResult::Feasible {
-                program,
-                peak_regs: colored_peak,
-            });
+        let ev = eval_order_trace(dag, &order, false);
+        if ev.peak <= MAX_REGS {
+            return Ok((order, ev));
         }
-        if peak < best_peak {
-            best_peak = peak;
-            best_worst_live = worst_live;
-        }
+        let _ = update_best_eval(&mut best_order, &mut best_eval, order, ev);
     }
 
     if let Some(order) = schedule_reverse_dual(dag, &meta) {
-        let (peak, _, worst_live) = eval_order(dag, &order);
-        if usize::from(peak) <= MAX_REGS {
-            let (program, colored_peak) = color_schedule(dag, &order)?;
-            return Ok(PebbleResult::Feasible {
-                program,
-                peak_regs: colored_peak,
-            });
+        let ev = eval_order_trace(dag, &order, false);
+        if ev.peak <= MAX_REGS {
+            return Ok((order, ev));
         }
-        if peak < best_peak {
-            best_peak = peak;
-            best_worst_live = worst_live;
-        }
+        let _ = update_best_eval(&mut best_order, &mut best_eval, order, ev);
     }
 
-    if usize::from(best_peak) > MAX_REGS && usize::from(best_peak) <= MAX_REGS + 16 {
+    if let Some(cur_peak) = best_eval.as_ref().map(|e| e.peak)
+        && cur_peak > MAX_REGS
+        && cur_peak <= MAX_REGS + 16
+    {
         let mut peak_mask = vec![false; meta.n];
-        for &id in &best_worst_live {
-            peak_mask[id.index()] = true;
+        if let Some(ref cur_ev) = best_eval {
+            for &id in &cur_ev.worst_live {
+                peak_mask[id.index()] = true;
+            }
         }
         for seed in 1u64..=8u64 {
             let order = schedule_with_rule(
@@ -596,28 +611,51 @@ pub fn schedule_tier1a_unchecked(dag: &ValueDag) -> Result<PebbleResult, PebbleE
                 SpikeRule::PeakBiased { seed },
                 Some(&peak_mask),
             )?;
-            let (peak, _, worst_live) = eval_order(dag, &order);
-            if usize::from(peak) <= MAX_REGS {
-                let (program, colored_peak) = color_schedule(dag, &order)?;
-                return Ok(PebbleResult::Feasible {
-                    program,
-                    peak_regs: colored_peak,
-                });
+            let ev = eval_order_trace(dag, &order, false);
+            if ev.peak <= MAX_REGS {
+                return Ok((order, ev));
             }
-            if peak < best_peak {
-                best_peak = peak;
-                best_worst_live = worst_live;
+            if update_best_eval(&mut best_order, &mut best_eval, order, ev) {
                 peak_mask.fill(false);
-                for &id in &best_worst_live {
-                    peak_mask[id.index()] = true;
+                if let Some(ref be) = best_eval {
+                    for &id in &be.worst_live {
+                        peak_mask[id.index()] = true;
+                    }
                 }
             }
         }
     }
 
+    match (best_order, best_eval) {
+        (Some(order), Some(ev)) => Ok((order, ev)),
+        _ => Err(PebbleError::IncompleteOrder {
+            scheduled: 0,
+            expected: meta.op_count,
+        }),
+    }
+}
+
+/// Runs Tier 1A scheduling on an already-verified topological [`ValueDag`] without
+/// re-running `verify_dag` allocation overhead.
+pub fn schedule_tier1a_unchecked(dag: &ValueDag) -> Result<PebbleResult, PebbleError> {
+    let (order, ev) = eval_tier1a_best_unchecked(dag)?;
+    if order.is_empty() {
+        return Ok(PebbleResult::Feasible {
+            program: slpebble_core::LinearProgram::default(),
+            peak_regs: 0,
+        });
+    }
+    if ev.peak <= MAX_REGS {
+        let (program, colored_peak) = color_schedule(dag, &order)?;
+        return Ok(PebbleResult::Feasible {
+            program,
+            peak_regs: colored_peak,
+        });
+    }
+
     Ok(PebbleResult::Infeasible {
-        peak_regs: best_peak,
-        bottleneck_antichain: best_worst_live,
+        peak_regs: u8::try_from(ev.peak).unwrap_or(u8::MAX),
+        bottleneck_antichain: ev.worst_live,
         proven_exact: false,
     })
 }

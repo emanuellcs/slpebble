@@ -13,9 +13,10 @@ use slpebble_core::{MAX_REGS, Puzzle, ValueDag, VerifyError};
 pub use color::{
     OrderEval, color_schedule, compute_distinct_consumer_counts, eval_order, eval_order_trace,
 };
-pub use tier1a::{schedule_tier1a, schedule_tier1a_unchecked};
+pub use tier1a::{eval_tier1a_best_unchecked, schedule_tier1a, schedule_tier1a_unchecked};
 pub use tier1b::{
-    DEFAULT_BEAM_WIDTH, schedule_tier1a_or_1b_unchecked, schedule_tier1b, schedule_tier1b_unchecked,
+    DEFAULT_BEAM_WIDTH, eval_tier1a_or_1b_best_unchecked, schedule_tier1a_or_1b_unchecked,
+    schedule_tier1b, schedule_tier1b_unchecked,
 };
 pub use tier2::{
     CompressedDag, DEFAULT_MAX_SPLITS, SuperNode, find_exact_min_peak_bnb,

@@ -5,8 +5,10 @@ use hashbrown::HashMap;
 use slpebble_core::{MAX_REGS, NodeId, NodeKind, Puzzle, ValueDag, zobrist};
 use smallvec::SmallVec;
 
-use crate::color::{color_schedule, eval_order};
-use crate::tier1a::{DagMeta, cascade_score, schedule_tier1a_unchecked};
+use crate::color::{OrderEval, color_schedule, eval_order_trace};
+use crate::tier1a::{
+    DagMeta, cascade_score, eval_tier1a_best_unchecked, schedule_tier1a_unchecked,
+};
 use crate::types::{PebbleError, PebbleResult};
 
 /// Default beam width for Tier 1B pebbling.
@@ -354,15 +356,45 @@ pub fn schedule_tier1a_or_1b_unchecked(
     Ok(r1a)
 }
 
-/// Runs unconstrained-ceiling Tier 1B beam search to obtain the minimum-peak schedule
-/// (used by Tier 2B rematerialization when peak > 48).
-pub(crate) fn beam_min_peak_order(
+/// Evaluates Tier 1A first and escalates to unconstrained Tier 1B beam search when
+/// `eval.peak` is in `(MAX_REGS, MAX_REGS + 16]` and `beam_width > 0`, returning the
+/// minimum `(peak, overflow_steps, reg_cost())` schedule.
+pub fn eval_tier1a_or_1b_best_unchecked(
     dag: &ValueDag,
     beam_width: usize,
-) -> Option<(Vec<NodeId>, u8, usize, Vec<NodeId>)> {
+) -> Result<(Vec<NodeId>, OrderEval), PebbleError> {
+    let (order_1a, ev_1a) = eval_tier1a_best_unchecked(dag)?;
+    if ev_1a.peak <= MAX_REGS || beam_width == 0 || ev_1a.peak > MAX_REGS + 16 {
+        return Ok((order_1a, ev_1a));
+    }
+    if let Some((order_1b, ev_1b)) = beam_min_peak_order_eval(dag, beam_width)
+        && (ev_1b.peak, ev_1b.overflow_steps, ev_1b.reg_cost())
+            < (ev_1a.peak, ev_1a.overflow_steps, ev_1a.reg_cost())
+    {
+        return Ok((order_1b, ev_1b));
+    }
+    Ok((order_1a, ev_1a))
+}
+
+/// Runs unconstrained-ceiling Tier 1B beam search returning the best `(order, OrderEval)`
+/// ranked by `(peak, overflow_steps, reg_cost())`, stopping early once `peak <= MAX_REGS`.
+pub(crate) fn beam_min_peak_order_eval(
+    dag: &ValueDag,
+    beam_width: usize,
+) -> Option<(Vec<NodeId>, OrderEval)> {
     let meta = DagMeta::from_dag(dag);
     if meta.op_count == 0 {
-        return Some((Vec::new(), 0, 0, Vec::new()));
+        return Some((
+            Vec::new(),
+            OrderEval {
+                peak: 0,
+                worst_step: 0,
+                worst_live: Vec::new(),
+                overflow_steps: 0,
+                near_full_sum: 0,
+                r_step: Vec::new(),
+            },
+        ));
     }
 
     let effective_width = if meta.op_count > 1_024 {
@@ -375,27 +407,40 @@ pub(crate) fn beam_min_peak_order(
     let init_limit = init.peak;
     init.drain_zero_spikes(dag, &meta, init_limit);
     if init.order.len() == meta.op_count {
-        let (peak, worst_step, worst_live) = eval_order(dag, &init.order);
-        return Some((init.order, peak, worst_step, worst_live));
+        let ev = eval_order_trace(dag, &init.order, false);
+        return Some((init.order, ev));
     }
 
     let mut beam = vec![init];
-    let mut best_done: Option<(Vec<NodeId>, usize)> = None;
+    let mut best_done: Option<(Vec<NodeId>, OrderEval)> = None;
 
-    while !beam.is_empty() {
+    let consider_done = |best: &mut Option<(Vec<NodeId>, OrderEval)>, order: Vec<NodeId>| -> bool {
+        let ev = eval_order_trace(dag, &order, false);
+        let done_feasible = ev.peak <= MAX_REGS;
+        let key = (ev.peak, ev.overflow_steps, ev.reg_cost());
+        let better = best
+            .as_ref()
+            .is_none_or(|(_, be)| key < (be.peak, be.overflow_steps, be.reg_cost()));
+        if better {
+            *best = Some((order, ev));
+        }
+        done_feasible
+    };
+
+    'outer: while !beam.is_empty() {
         let mut dedup_idx: HashMap<u64, SmallVec<[usize; 2]>> =
             HashMap::with_capacity(effective_width * 4);
         let mut next_beam: Vec<PebbleSearchState> = Vec::with_capacity(effective_width * 4);
 
         for state in &beam {
             if state.order.len() == meta.op_count {
-                if best_done.as_ref().is_none_or(|&(_, bp)| state.peak < bp) {
-                    best_done = Some((state.order.clone(), state.peak));
+                if consider_done(&mut best_done, state.order.clone()) {
+                    break 'outer;
                 }
                 continue;
             }
-            if let Some((_, bp)) = best_done
-                && state.peak >= bp
+            if let Some((_, ref be)) = best_done
+                && state.peak > be.peak
             {
                 continue;
             }
@@ -406,13 +451,15 @@ pub(crate) fn beam_min_peak_order(
                 child.step_op(dag, &meta, chosen);
                 let cur_peak = child.peak;
                 child.drain_zero_spikes(dag, &meta, cur_peak);
-                if let Some((_, bp)) = best_done
-                    && child.peak >= bp
+                if let Some((_, ref be)) = best_done
+                    && child.peak > be.peak
                 {
                     continue;
                 }
                 if child.order.len() == meta.op_count {
-                    best_done = Some((child.order.clone(), child.peak));
+                    if consider_done(&mut best_done, child.order) {
+                        break 'outer;
+                    }
                     continue;
                 }
                 insert_dedup_state(&mut dedup_idx, &mut next_beam, child);
@@ -435,8 +482,5 @@ pub(crate) fn beam_min_peak_order(
         beam = next_beam;
     }
 
-    best_done.map(|(order, _)| {
-        let (peak, worst_step, worst_live) = eval_order(dag, &order);
-        (order, peak, worst_step, worst_live)
-    })
+    best_done
 }

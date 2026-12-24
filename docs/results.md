@@ -18,7 +18,8 @@ The total competition score is $`\sum_{p=1}^{1000} \lvert \text{program}_p \rver
 | Backward Beam-Dictionary constructor (`slpebble construct`) | 156,804 | 1,333,575 | 89.48% | 2 | 157 | 343 | 4,873 | Rust + Python pass |
 | Layer 3/4 hardening and 180 s OR-Tools soak (`slpebble run`) | 156,459 | 1,333,920 | 89.50% | 2 | 157 | 342 | 4,869 | Rust + Python pass |
 | Value-set `triwalk` annealing and `mc_split` crossover (`slpebble triwalk`) | 155,061 | 1,335,318 | 89.60% | 2 | 154 | 342 | 4,869 | Rust + Python pass |
-| Deep-rebuild `triwalk` (`(2,2)` lateral split + Horner chains, cooldown-gated) | **154,804** | **1,335,575** | **89.61%** | **2** | **154** | **342** | **4,869** | Rust + Python pass |
+| Deep-rebuild `triwalk` (`(2,2)` lateral split + Horner chains, cooldown-gated) | 154,804 | 1,335,575 | 89.61% | 2 | 154 | 342 | 4,869 | Rust + Python pass |
+| Bonoron-pruned OR-Tools recombination + `AddCumulative` oracle (`slpebble recombine`) | **154,784** | **1,335,595** | **89.61%** | **2** | **154** | **342** | **4,869** | Rust + Python pass |
 
 Scored `slpebble construct` execution details after adding `beam_dict.rs`:
 
@@ -81,9 +82,9 @@ All benchmark suites (`cargo bench --workspace -- --test`) compile and pass clea
 ## 4. Containerized Native Verification (OR-Tools and CUDA)
 
 - **OR-Tools C++ and Python 3.12 (`docker/ortools.Dockerfile`):**
-  - `cargo test -p slpebble-cpsat --features ortools --release`: `15 passed, 0 failed` (`0.29 s`), `cargo clippy -p slpebble-cpsat --features ortools --all-targets -- -D warnings`: exit 0.
-  - `cargo build --release -p slpebble-orchestrator --features ortools`: exit 0.
-  - `/opt/venv/bin/python /workspace/scripts/solve_exact.py`: verified stdin/stdout JSON CP-SAT solve (`status: Optimal`).
+  - `cargo test -p slpebble-cpsat --features ortools --release`: `20 passed, 0 failed` (`5.13 s`), covering Bonoron bitset pruning brute-force parity, persistent NDJSON `solve_exact.py --worker` and one-shot modes, `only_enforce_if` / global constraints / `ModelInvalid`, and `AddCumulative` `PebbleOrderOracle` differential parity across 20 `N <= 16` DAGs plus `N = 40` scaling.
+  - `cargo clippy -p slpebble-cpsat --features ortools --all-targets -- -D warnings` and `cargo clippy -p slpebble-orchestrator --features ortools --all-targets -- -D warnings`: exit 0.
+  - `cargo build --release -p slpebble-orchestrator --features ortools -p slpebble-verify`: exit 0.
 - **CUDA PTX Compilation and Lint (`docker/cuda-check.Dockerfile`, CUDA 12.8.1, `nvcc` V12.8.93, Rust `1.100.1`):**
   - `cargo check -p slpebble-mitm-gpu --features cuda` and `SLPEBBLE_CUDA_ARCH=compute_80 cargo check -p slpebble-mitm-gpu --features cuda`: exit 0 (`build.rs` compiles `kernels/affine_scan.cu` and `kernels/deep_rebuild.cu` to PTX for `sm_75` and `sm_80`).
   - `cargo clippy -p slpebble-mitm-gpu --features cuda --all-targets -- -D warnings` and `cargo clippy -p slpebble-orchestrator --features cuda --all-targets -- -D warnings`: exit 0.
@@ -196,21 +197,28 @@ Evaluated on isolated snapshots (`--workers 8 --seed 2027`) after tuning `DeepRe
   - Prior ungated `fast_cpu()` testing dropped throughput `-39%` (`68,340 -> 41,648` steps), confirming the necessity of cooldown gating on CPU-only hosts.
 - **Scored Partition (`--time-limit 1.5`, `227.84 s`):** `155,061 -> 154,804` (`-257` ops saved, `176 / 986` active wins, `7` `mc_split` wins, `2,830` elites added, `1,012,639` steps, `38,137` accepted, `261` uphill, `sched_lt150 = 860 / 860` (`100.00%`), `sched_ge150 = 194 / 372` (`52.15%`), `max_peak = 48`). Nearly half (`47.85%`) of `>= 150`-op schedule checks hit the 48-register wall, further reinforcing register-aware annealing.
 
+### 5.7 Bonoron-Pruned OR-Tools Recombination Evaluations
+
+Executed inside `slpebble-ortools` (`--backend ortools --workers 4 --solver-workers 2 --max-elites 8`) with dense bitset dominator/slack/core pruning, persistent NDJSON worker support, and the `O(m)` `AddCumulative` pebbling order oracle (`ops <= 96`):
+
+- **Practice Partition (`--practice --time-limit 1.5`, `22.82 s`):** `103,535 -> 103,215` (`-320` ops saved, `19 / 184` non-tiny wins: `6` Stage 1, `2` Stage 2, `11` Stage 3 cluster, `0` cycle exhausted, `avg_nodes = 1,027.5`, `avg_edges = 4,266.9`, `max_peak = 48`).
+- **Scored Partition (`--time-limit 1.2`, `84.88 s`):** `154,804 -> 154,784` (`-20` ops saved, `11` wins: `6` Stage 1, `1` Stage 2, `4` Stage 3 cluster, `0` cycle exhausted, `avg_nodes = 453.1`, `avg_edges = 1,468.6`, `max_peak = 48`).
+
 ## 6. Final Archive Status and Zero-Trust Dual Verification
 
-- **SQLite Archive (`submissions/slpebble.db`):** (`PRACTICE` remains at `103,535` ops with updated `hard_lb = 5,669`; isolated practice benchmark totals appear in Sections 2, 5.5, and 5.6.)
+- **SQLite Archive (`submissions/slpebble.db`):** (`PRACTICE` remains at `103,535` ops with updated `hard_lb = 5,669`; isolated practice benchmark totals appear in Sections 2, 5.5, 5.6, and 5.7.)
   - `PRAGMA integrity_check`: `ok`
-  - Stored rows: `bandit_stats = 4,674`, `elite_archive = 18,644`, `hypergraph_bridges = 352,319`
-  - `SCORED count=1000 solved=1000 total_ops=154804 hard_lb=28905 max_ops=342 max_bytes=4869 max_peak=48`
+  - Stored rows: `bandit_stats = 4,674`, `elite_archive = 18,655`, `hypergraph_bridges = 352,319`
+  - `SCORED count=1000 solved=1000 total_ops=154784 hard_lb=28905 max_ops=342 max_bytes=4869 max_peak=48`
   - `PRACTICE count=200 solved=200 total_ops=103535 hard_lb=5669 max_ops=1914 max_bytes=26359 max_peak=48`
 - **Standalone Rust Verifier (`./target/release/slpebble-verify`):**
 
 ```text
-VERIFIED rows=1000 total_score=154804 min=2 med=154 max=342 max_cell_bytes=4869
+VERIFIED rows=1000 total_score=154784 min=2 med=154 max=342 max_cell_bytes=4869
 ```
 
 - **Independent Pure-Python Arbitrary-Precision Verifier (`.venv/bin/python scripts/verify_submission.py`):**
 
 ```text
-PYTHON_VERIFIED rows=1000 total_score=154804 min=2 med=154 max=342 max_cell_bytes=4869
+PYTHON_VERIFIED rows=1000 total_score=154784 min=2 med=154 max=342 max_cell_bytes=4869
 ```

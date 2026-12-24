@@ -248,6 +248,47 @@ impl<'a> RawBuilder<'a> {
     }
 }
 
+/// Diagnostic statistics returned by [`UnionHypergraph::prune_bonoron`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BonoronPruneStats {
+    pub initial_nodes: usize,
+    pub initial_edges: usize,
+    pub final_nodes: usize,
+    pub final_edges: usize,
+    pub mandatory_count: usize,
+    pub core_count: usize,
+    pub cyclic_edges_removed: usize,
+    pub dominated_edges_removed: usize,
+    pub slack_pruned_nodes: usize,
+    pub slack_pruned_edges: usize,
+    pub rounds: usize,
+    pub proven_infeasible: bool,
+    pub skipped_too_large: bool,
+}
+
+#[inline]
+fn bit_test(words: &[u64], idx: usize) -> bool {
+    (words[idx >> 6] & (1u64 << (idx & 63))) != 0
+}
+
+#[inline]
+fn bit_set(words: &mut [u64], idx: usize) {
+    words[idx >> 6] |= 1u64 << (idx & 63);
+}
+
+#[inline]
+fn bit_popcount(words: &[u64]) -> usize {
+    words.iter().map(|w| w.count_ones() as usize).sum()
+}
+
+#[inline]
+fn bit_diff_popcount(a: &[u64], b: &[u64]) -> usize {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&wa, &wb)| (wa & !wb).count_ones() as usize)
+        .sum()
+}
+
 impl UnionHypergraph {
     /// Builds a reachability-pruned, root-dominant Union Hypergraph from candidate DAGs,
     /// stored cross-bridges, and bounded cross-candidate arithmetic/divisive/1-bridge mining.
@@ -398,6 +439,460 @@ impl UnionHypergraph {
         dag.canonicalize(puzzle)?;
         slpebble_core::verify_dag(puzzle, &dag)?;
         Ok(dag)
+    }
+
+    /// Runs Bonoron's worklist bitset dominator fixpoint, deleting provably cyclic edges,
+    /// slack-infeasible nodes/edges exceeding `max_ops`, and optionally dominated incoming edges
+    /// of nodes already reachable within the zero-cost mandatory acyclic core.
+    #[must_use]
+    pub fn prune_bonoron(
+        &self,
+        max_ops: Option<usize>,
+        prune_dominated: bool,
+    ) -> (Self, BonoronPruneStats) {
+        let n = self.nodes.len();
+        let m = self.edges.len();
+        let mut stats = BonoronPruneStats {
+            initial_nodes: n,
+            initial_edges: m,
+            final_nodes: n,
+            final_edges: m,
+            ..BonoronPruneStats::default()
+        };
+        if n > 8_192 {
+            stats.skipped_too_large = true;
+            return (self.clone(), stats);
+        }
+        if n == 0 || self.target_nodes.is_empty() {
+            return (self.clone(), stats);
+        }
+
+        let words = n.div_ceil(64);
+        let mut node_alive = vec![true; n];
+        let mut edge_alive = vec![true; m];
+        let mut dom: Vec<Vec<u64>> = vec![vec![0u64; words]; n];
+        let mut initialized = vec![false; n];
+        let mut cand_buf = vec![0u64; words];
+        let mut new_dom = vec![0u64; words];
+        let mut mandatory = vec![0u64; words];
+        let mut fwd_reach = vec![false; n];
+        let mut bwd_reach = vec![false; n];
+        let mut in_queue = vec![false; n];
+        let mut queue = VecDeque::with_capacity(n);
+        let mut in_core = vec![false; n];
+        let mut core_edge: Vec<Option<usize>> = vec![None; n];
+        let mut pending_deps = vec![0u8; m];
+
+        for round in 0..16 {
+            stats.rounds = round + 1;
+            let mut changed = false;
+
+            // 1. Forward and backward reachability over alive subgraph.
+            fwd_reach.fill(false);
+            queue.clear();
+            for (v, hnode) in self.nodes.iter().enumerate() {
+                if node_alive[v] && hnode.is_root {
+                    fwd_reach[v] = true;
+                    queue.push_back(v);
+                }
+            }
+            for (ei, e) in self.edges.iter().enumerate() {
+                if edge_alive[ei] {
+                    pending_deps[ei] = e.operands.len() as u8;
+                }
+            }
+            while let Some(u) = queue.pop_front() {
+                for &ei in &self.nodes[u].out_edges {
+                    if !edge_alive[ei] {
+                        continue;
+                    }
+                    let e = &self.edges[ei];
+                    if !node_alive[e.head] {
+                        edge_alive[ei] = false;
+                        changed = true;
+                        continue;
+                    }
+                    pending_deps[ei] = pending_deps[ei].saturating_sub(1);
+                    if pending_deps[ei] == 0 && !fwd_reach[e.head] {
+                        fwd_reach[e.head] = true;
+                        queue.push_back(e.head);
+                    }
+                }
+            }
+            for &t in &self.target_nodes {
+                if !node_alive[t] || !fwd_reach[t] {
+                    stats.proven_infeasible = true;
+                    break;
+                }
+            }
+            if stats.proven_infeasible {
+                break;
+            }
+
+            bwd_reach.fill(false);
+            queue.clear();
+            for &t in &self.target_nodes {
+                if !bwd_reach[t] {
+                    bwd_reach[t] = true;
+                    queue.push_back(t);
+                }
+            }
+            while let Some(v) = queue.pop_front() {
+                for &ei in &self.nodes[v].in_edges {
+                    if !edge_alive[ei] {
+                        continue;
+                    }
+                    let e = &self.edges[ei];
+                    if e.operands.iter().all(|&u| node_alive[u] && fwd_reach[u]) {
+                        for &u in &e.operands {
+                            if !bwd_reach[u] {
+                                bwd_reach[u] = true;
+                                queue.push_back(u);
+                            }
+                        }
+                    }
+                }
+            }
+            for (v, hnode) in self.nodes.iter().enumerate() {
+                if node_alive[v] && !hnode.is_root && (!fwd_reach[v] || !bwd_reach[v]) {
+                    node_alive[v] = false;
+                    changed = true;
+                }
+            }
+            for (ei, e) in self.edges.iter().enumerate() {
+                if edge_alive[ei]
+                    && (!node_alive[e.head] || e.operands.iter().any(|&u| !node_alive[u]))
+                {
+                    edge_alive[ei] = false;
+                    changed = true;
+                }
+            }
+
+            // 2. Worklist bitset dominator fixpoint.
+            initialized.fill(false);
+            in_queue.fill(false);
+            queue.clear();
+            for (v, hnode) in self.nodes.iter().enumerate() {
+                dom[v].fill(0);
+                if node_alive[v] && hnode.is_root {
+                    initialized[v] = true;
+                    in_queue[v] = true;
+                    queue.push_back(v);
+                }
+            }
+            while let Some(u) = queue.pop_front() {
+                in_queue[u] = false;
+                for &ei in &self.nodes[u].out_edges {
+                    if !edge_alive[ei] {
+                        continue;
+                    }
+                    let v = self.edges[ei].head;
+                    if !node_alive[v] || self.nodes[v].is_root {
+                        continue;
+                    }
+                    let mut has_init_edge = false;
+                    for &inei in &self.nodes[v].in_edges {
+                        if !edge_alive[inei] {
+                            continue;
+                        }
+                        let ie = &self.edges[inei];
+                        if !ie.operands.iter().all(|&w| node_alive[w] && initialized[w]) {
+                            continue;
+                        }
+                        cand_buf.fill(0);
+                        for &w in &ie.operands {
+                            for (dst, &src) in cand_buf.iter_mut().zip(dom[w].iter()) {
+                                *dst |= src;
+                            }
+                        }
+                        bit_set(&mut cand_buf, v);
+                        if has_init_edge {
+                            for (dst, &src) in new_dom.iter_mut().zip(cand_buf.iter()) {
+                                *dst &= src;
+                            }
+                        } else {
+                            new_dom.copy_from_slice(&cand_buf);
+                            has_init_edge = true;
+                        }
+                    }
+                    if has_init_edge && (!initialized[v] || new_dom != dom[v]) {
+                        dom[v].copy_from_slice(&new_dom);
+                        initialized[v] = true;
+                        if !in_queue[v] {
+                            in_queue[v] = true;
+                            queue.push_back(v);
+                        }
+                    }
+                }
+            }
+
+            // 3. Mandatory set and provably cyclic edge deletion.
+            mandatory.fill(0);
+            for &t in &self.target_nodes {
+                if !initialized[t] {
+                    stats.proven_infeasible = true;
+                    break;
+                }
+                for (dst, &src) in mandatory.iter_mut().zip(dom[t].iter()) {
+                    *dst |= src;
+                }
+            }
+            if stats.proven_infeasible {
+                break;
+            }
+            let mandatory_count = bit_popcount(&mandatory);
+            stats.mandatory_count = mandatory_count;
+
+            for (ei, e) in self.edges.iter().enumerate() {
+                if !edge_alive[ei] {
+                    continue;
+                }
+                let head = e.head;
+                if e.operands
+                    .iter()
+                    .any(|&u| initialized[u] && bit_test(&dom[u], head))
+                {
+                    edge_alive[ei] = false;
+                    stats.cyclic_edges_removed += 1;
+                    changed = true;
+                }
+            }
+
+            // 4. Exact max_ops slack pruning.
+            if let Some(cap) = max_ops {
+                if mandatory_count > cap {
+                    stats.proven_infeasible = true;
+                    break;
+                }
+                let slack = cap - mandatory_count;
+                for (v, hnode) in self.nodes.iter().enumerate() {
+                    if node_alive[v] && !hnode.is_root && initialized[v] {
+                        let extra_v = bit_diff_popcount(&dom[v], &mandatory);
+                        if extra_v > slack {
+                            node_alive[v] = false;
+                            stats.slack_pruned_nodes += 1;
+                            changed = true;
+                        }
+                    }
+                }
+                for (ei, e) in self.edges.iter().enumerate() {
+                    if !edge_alive[ei] {
+                        continue;
+                    }
+                    if !node_alive[e.head] || e.operands.iter().any(|&u| !node_alive[u]) {
+                        edge_alive[ei] = false;
+                        changed = true;
+                        continue;
+                    }
+                    cand_buf.fill(0);
+                    for &u in &e.operands {
+                        if initialized[u] {
+                            for (dst, &src) in cand_buf.iter_mut().zip(dom[u].iter()) {
+                                *dst |= src;
+                            }
+                        }
+                    }
+                    bit_set(&mut cand_buf, e.head);
+                    let extra_e = bit_diff_popcount(&cand_buf, &mandatory);
+                    if extra_e > slack {
+                        edge_alive[ei] = false;
+                        stats.slack_pruned_edges += 1;
+                        changed = true;
+                    }
+                }
+            }
+
+            // 5. Zero-cost acyclic mandatory core K-closure and dominated-edge deletion.
+            if prune_dominated {
+                in_core.fill(false);
+                core_edge.fill(None);
+                queue.clear();
+                for (v, hnode) in self.nodes.iter().enumerate() {
+                    if node_alive[v] && hnode.is_root {
+                        in_core[v] = true;
+                        queue.push_back(v);
+                    }
+                }
+                for (ei, e) in self.edges.iter().enumerate() {
+                    if edge_alive[ei] {
+                        pending_deps[ei] = e.operands.len() as u8;
+                    }
+                }
+                while let Some(u) = queue.pop_front() {
+                    for &ei in &self.nodes[u].out_edges {
+                        if !edge_alive[ei] {
+                            continue;
+                        }
+                        let e = &self.edges[ei];
+                        if !node_alive[e.head] {
+                            continue;
+                        }
+                        pending_deps[ei] = pending_deps[ei].saturating_sub(1);
+                        if pending_deps[ei] == 0 && bit_test(&mandatory, e.head) && !in_core[e.head]
+                        {
+                            in_core[e.head] = true;
+                            core_edge[e.head] = Some(ei);
+                            queue.push_back(e.head);
+                        }
+                    }
+                }
+                stats.core_count = in_core
+                    .iter()
+                    .enumerate()
+                    .filter(|&(v, &c)| c && !self.nodes[v].is_root)
+                    .count();
+
+                for (v, hnode) in self.nodes.iter().enumerate() {
+                    if !node_alive[v] || hnode.is_root {
+                        continue;
+                    }
+                    let keep_opt = if in_core[v] {
+                        core_edge[v]
+                    } else {
+                        hnode.in_edges.iter().copied().find(|&ei| {
+                            edge_alive[ei]
+                                && self.edges[ei]
+                                    .operands
+                                    .iter()
+                                    .all(|&u| node_alive[u] && in_core[u])
+                        })
+                    };
+                    if let Some(keep_ei) = keep_opt {
+                        for &ei in &hnode.in_edges {
+                            if edge_alive[ei] && ei != keep_ei {
+                                edge_alive[ei] = false;
+                                stats.dominated_edges_removed += 1;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !changed {
+                break;
+            }
+        }
+
+        if stats.proven_infeasible {
+            let mut nodes = Vec::new();
+            let mut val_to_node = HashMap::new();
+            let mut target_nodes = Vec::new();
+            for hnode in &self.nodes {
+                if hnode.is_root || hnode.is_target {
+                    let idx = nodes.len();
+                    val_to_node.insert(hnode.val, idx);
+                    if hnode.is_target {
+                        target_nodes.push(idx);
+                    }
+                    nodes.push(HNode {
+                        val: hnode.val,
+                        is_root: hnode.is_root,
+                        root_reg: hnode.root_reg,
+                        is_target: hnode.is_target,
+                        in_edges: Vec::new(),
+                        out_edges: Vec::new(),
+                    });
+                }
+            }
+            stats.final_nodes = nodes.len();
+            stats.final_edges = 0;
+            return (
+                Self {
+                    nodes,
+                    edges: Vec::new(),
+                    target_nodes,
+                    truncated: self.truncated,
+                    val_to_node,
+                    edge_lookup: HashMap::new(),
+                },
+                stats,
+            );
+        }
+
+        // Compact surviving alive nodes and edges.
+        let mut old_to_new = vec![usize::MAX; n];
+        let mut nodes = Vec::with_capacity(n);
+        for (v, hnode) in self.nodes.iter().enumerate() {
+            if hnode.is_root {
+                old_to_new[v] = nodes.len();
+                nodes.push(HNode {
+                    val: hnode.val,
+                    is_root: true,
+                    root_reg: hnode.root_reg,
+                    is_target: hnode.is_target,
+                    in_edges: Vec::new(),
+                    out_edges: Vec::new(),
+                });
+            }
+        }
+        for (v, hnode) in self.nodes.iter().enumerate() {
+            if node_alive[v] && !hnode.is_root {
+                old_to_new[v] = nodes.len();
+                nodes.push(HNode {
+                    val: hnode.val,
+                    is_root: false,
+                    root_reg: None,
+                    is_target: hnode.is_target,
+                    in_edges: Vec::new(),
+                    out_edges: Vec::new(),
+                });
+            }
+        }
+        let mut val_to_node = HashMap::with_capacity(nodes.len());
+        let mut target_nodes = Vec::with_capacity(self.target_nodes.len());
+        for (idx, hnode) in nodes.iter().enumerate() {
+            val_to_node.insert(hnode.val, idx);
+            if hnode.is_target {
+                target_nodes.push(idx);
+            }
+        }
+        let mut edges = Vec::with_capacity(m);
+        let mut edge_lookup = HashMap::with_capacity(m);
+        for (ei, e) in self.edges.iter().enumerate() {
+            if !edge_alive[ei] {
+                continue;
+            }
+            let head = old_to_new[e.head];
+            let left = old_to_new[e.left];
+            let right = old_to_new[e.right];
+            if head == usize::MAX || left == usize::MAX || right == usize::MAX {
+                continue;
+            }
+            let mut operands: SmallVec<[usize; 2]> = SmallVec::new();
+            operands.push(left);
+            if right != left {
+                operands.push(right);
+            }
+            let new_ei = edges.len();
+            let key = EdgeKey::new(e.op, nodes[left].val, nodes[right].val, nodes[head].val);
+            edge_lookup.insert(key, new_ei);
+            nodes[head].in_edges.push(new_ei);
+            for &u in &operands {
+                nodes[u].out_edges.push(new_ei);
+            }
+            edges.push(HEdge {
+                head,
+                op: e.op,
+                left,
+                right,
+                operands,
+                provenance: e.provenance.clone(),
+            });
+        }
+        stats.final_nodes = nodes.len();
+        stats.final_edges = edges.len();
+        (
+            Self {
+                nodes,
+                edges,
+                target_nodes,
+                truncated: self.truncated,
+                val_to_node,
+                edge_lookup,
+            },
+            stats,
+        )
     }
 }
 

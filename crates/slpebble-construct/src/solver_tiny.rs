@@ -291,6 +291,7 @@ pub fn solve_tiny_ida(puzzle: &Puzzle, max_nodes: usize) -> Option<TinySolveResu
         time_limit_secs: 0.4,
         num_workers: 1,
         seed: 42,
+        ..SolveConfig::default()
     };
     let (mut dag, optimal) = solve_tiny_exact(puzzle, 16, &BackendChoice::Microlp, &cfg)?;
     let pebble_res = canonicalize_pebble_safe(puzzle, &mut dag).ok()?;

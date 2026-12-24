@@ -769,6 +769,7 @@ fn solve_multiplicative_vasc_exact(
         time_limit_secs: 0.25,
         num_workers: 1,
         seed: 42,
+        ..SolveConfig::default()
     };
     let steps = solve_vasc_exact(
         &decomp.basis,

@@ -20,7 +20,8 @@ The total competition score is $`\sum_{p=1}^{1000} \lvert \text{program}_p \rver
 | Value-set `triwalk` annealing and `mc_split` crossover (`slpebble triwalk`) | 155,061 | 1,335,318 | 89.60% | 2 | 154 | 342 | 4,869 | Rust + Python pass |
 | Deep-rebuild `triwalk` (`(2,2)` lateral split + Horner chains, cooldown-gated) | 154,804 | 1,335,575 | 89.61% | 2 | 154 | 342 | 4,869 | Rust + Python pass |
 | Bonoron-pruned OR-Tools recombination + `AddCumulative` oracle (`slpebble recombine`) | 154,784 | 1,335,595 | 89.61% | 2 | 154 | 342 | 4,869 | Rust + Python pass |
-| Register-aware `triwalk` and upgraded Tier 2B rematerialization (`slpebble triwalk`) | **154,561** | **1,335,818** | **89.63%** | **2** | **154** | **342** | **4,837** | Rust + Python pass |
+| Register-aware `triwalk` and upgraded Tier 2B rematerialization (`slpebble triwalk`) | 154,561 | 1,335,818 | 89.63% | 2 | 154 | 342 | 4,837 | Rust + Python pass |
+| Multi-lineage pre-seeding and v2 two-level bandit (240 s OR-Tools `slpebble run`) | **154,421** | **1,335,958** | **89.64%** | **2** | **154** | **342** | **4,837** | Rust + Python pass |
 
 Scored `slpebble construct` execution details after adding `beam_dict.rs`:
 
@@ -219,21 +220,46 @@ Evaluated on isolated snapshots (`--workers 8 --seed 2028`) with exact RBW `span
   Per-family highlights for `reg_aware = true` versus `--no-reg-aware`: `independent/hard` improved `31,989 -> 31,530` (`31 -> 39` wins, `92.86%`), `shared/hard` improved `13,060 -> 12,981` (`42` wins), `mixed/hard` moved `25,709 -> 25,787` (`38 -> 40` wins), and `multiplicative/hard` moved `5,014 -> 5,025` (`38 / 38` wins, `max_peak = 47`). Throughput rose `+12.9%` (`3,487 -> 3,937 steps/s`) because `reg_cost` pruned high-overflow states early and lowered Tier 2B rescues from `59` to `14`.
 - **Scored Partition (`--time-limit 1.8`, `245.90 s`):** `154,784 -> 154,561` (`-223` ops saved, `152 / 986` active wins, `1` `mc_split` win, `2,903` elites added, `1,346,465` steps, `46,617` accepted, `417` uphill, `sched_lt150 = 1,477 / 1,477` (`100.00%`), `sched_ge150 = 686 / 733` (`93.59%`, up `+41.44` percentage points from `52.15%`), `excursions = 1`, `repairs = 61`, `tier2b_rescues = 40`, `max_peak = 48`).
 
+### 5.9 Multi-Lineage Pre-Seeding and v2 Two-Level Bandit Campaigns
+
+Evaluated inside `slpebble-ortools` (`--backend ortools --lineage-frac 0.20 --fast-workers 6 --heavy-workers 2 --gpu-workers 1 --solver-workers 2 --max-elites 10 --seed 2029 --export-interval-secs 0`) after adding `extract_preseed_hubs`, `generate_diverse_lineage`, `OPERATOR_VERSION = 2`, `PuzzleBucket` two-level dispatch across all `13` arms, flipped staleness exploration plus separate novelty reheating, wall-second cost normalization, baseline-protected `credit_only` attribution, bridge-only `AffineScan`, and `DeepRebuildBridge`:
+
+- **Practice Campaign (`--practice --seconds 45`, `elapsed_sec = 61.99`):** `103,535 -> 80,030` (`-23,505` ops saved), `498` jobs completed, `318` improved (`63.9%`), `lineage_jobs = 115` (`lineage_wall_secs = 51.98 s`), `1,050` elites added, `5,437` bridges added, `PRAGMA integrity_check == ok`. Queue dispatch: `fast_cpu = 402`, `gpu = 63`, `heavy_cpu = 33`. All `13` arms executed, with `triwalk` (`79 / 72 / 5,310.42`), `construct_reseed` (`115 / 29 / 4,436.00`), `triwalk_reg_aware` (`66 / 55 / 3,911.00`), `deep_rebuild` (`55 / 46 / 3,643.65`), `lns_cone` (`64 / 51 / 2,631.08`), `memetic_burst` (`32 / 26 / 2,517.50`), `lns_prune` (`41 / 22 / 768.00`), `mc_split` (`25 / 10 / 119.35`), `lns_hub` (`5 / 3 / 81.00`), `lns_window` (`4 / 2 / 78.00`), `lns_egraph` (`3 / 2 / 9.00`), `affine_scan` (`8 / 0 / 0.00`), and `recombine` (`1 / 0 / 0.00`). Sum across `arm_credit_sum`: `23,505.0` (exact diff `0.0`).
+- **Scored Campaign (`--seconds 240`, `elapsed_sec = 247.41`, `7.41 s` tail drain):** `154,561 -> 154,421` (`-140` ops saved), `11,101` jobs completed, `113` improved, `lineage_jobs = 76` (`lineage_wall_secs = 308.54 s`), `8,100` elites added, `372,345` bridges added, `PRAGMA integrity_check == ok`. Queue dispatch: `fast_cpu = 9,171`, `gpu = 1,325`, `heavy_cpu = 605`.
+
+| Bandit Arm | Queue | Jobs | Direct Wins | Attributed Credit ($\Delta L$) |
+| :--- | :--- | ---: | ---: | ---: |
+| `lns_egraph` | `FastCpu` | 1,498 | 20 | 23.175 |
+| `deep_rebuild` | `Gpu` | 270 | 16 | 21.750 |
+| `triwalk_reg_aware` | `FastCpu` | 159 | 15 | 19.000 |
+| `lns_cone` | `FastCpu` | 515 | 13 | 18.994 |
+| `memetic_burst` | `HeavyCpu` | 312 | 19 | 16.250 |
+| `triwalk` | `FastCpu` | 232 | 12 | 13.033 |
+| `construct_reseed` | `FastCpu` | 76 | 3 | 10.000 |
+| `lns_window` | `FastCpu` | 279 | 6 | 7.322 |
+| `mc_split` | `FastCpu` | 2,478 | 6 | 6.933 |
+| `lns_prune` | `FastCpu` | 3,778 | 3 | 3.000 |
+| `affine_scan` | `Gpu` | 1,055 | 0 | 0.375 |
+| `lns_hub` | `FastCpu` | 156 | 0 | 0.167 |
+| `recombine` | `HeavyCpu` | 293 | 0 | 0.000 |
+
+Sum across `arm_credit_sum`: `140.0` (exact diff `0.0` against `ops_saved = 140`), with delayed provenance credit flowing to both `affine_scan` (`0.375`) and `lns_hub` (`0.167`) without false attribution to pre-existing baseline edges.
+
 ## 6. Final Archive Status and Zero-Trust Dual Verification
 
-- **SQLite Archive (`submissions/slpebble.db`):** (`PRACTICE` remains at `103,535` ops with updated `hard_lb = 5,669`; isolated practice benchmark totals appear in Sections 2, 5.5, 5.6, 5.7, and 5.8.)
+- **SQLite Archive (`submissions/slpebble.db`):** (`PRACTICE` remains at `103,535` ops with updated `hard_lb = 5,669`; isolated practice benchmark totals appear in Sections 2, 5.5, 5.6, 5.7, 5.8, and 5.9.)
   - `PRAGMA integrity_check`: `ok`
-  - Stored rows: `bandit_stats = 4,674`, `elite_archive = 21,557`, `hypergraph_bridges = 352,319`
-  - `SCORED count=1000 solved=1000 total_ops=154561 hard_lb=28905 max_ops=342 max_bytes=4837 max_peak=48`
+  - Stored rows: `bandit_stats = 7,426`, `elite_archive = 29,612`, `hypergraph_bridges = 724,664`
+  - `SCORED count=1000 solved=1000 total_ops=154421 hard_lb=28905 max_ops=342 max_bytes=4837 max_peak=48`
   - `PRACTICE count=200 solved=200 total_ops=103535 hard_lb=5669 max_ops=1914 max_bytes=26359 max_peak=48`
 - **Standalone Rust Verifier (`./target/release/slpebble-verify`):**
 
 ```text
-VERIFIED rows=1000 total_score=154561 min=2 med=154 max=342 max_cell_bytes=4837
+VERIFIED rows=1000 total_score=154421 min=2 med=154 max=342 max_cell_bytes=4837
 ```
 
 - **Independent Pure-Python Arbitrary-Precision Verifier (`.venv/bin/python scripts/verify_submission.py`):**
 
 ```text
-PYTHON_VERIFIED rows=1000 total_score=154561 min=2 med=154 max=342 max_cell_bytes=4837
+PYTHON_VERIFIED rows=1000 total_score=154421 min=2 med=154 max=342 max_cell_bytes=4837
 ```

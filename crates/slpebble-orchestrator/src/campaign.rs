@@ -1,5 +1,6 @@
 //! Layer 4 3-queue heterogeneous campaign dispatcher, single SQLite WAL writer, telemetry, and atomic rolling export.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -16,13 +17,15 @@ use rand::{RngExt, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use serde::Serialize;
 use slpebble_construct::{
-    ConstructConfig, ConstructWorkspace, compact_entropy_pool, construct_portfolio_with,
+    ConstructWorkspace, DiverseLineageConfig, analyze_puzzle, compact_entropy_pool,
+    generate_diverse_lineage, solve_tiny_ida,
 };
-use slpebble_core::{CandidateDag, Op, Puzzle, checked_apply};
+use slpebble_core::{CandidateDag, Op, Puzzle, checked_apply, lift_program_to_dag};
 use slpebble_cpsat::{BackendChoice, RecombineConfig, recombine_candidates};
 use slpebble_lns::{
-    LnsOpKind, LnsWorkspace, MAX_MITM_POOL, MemeticConfig, compute_cone_costs, hub_perturb_with,
-    materialize_from_scratch, run_memetic, run_single_operator,
+    LnsOpKind, LnsWorkspace, MAX_MITM_POOL, MemeticConfig, TriwalkConfig, compute_cone_costs,
+    materialize_from_scratch, mc_split_archive, mc_split_crossover_any, run_memetic,
+    run_single_operator, run_triwalk,
 };
 use slpebble_mitm_cpu::{AffineFilter, AffineScanner, FrontierScratch, PathStep, build_frontiers};
 use slpebble_mitm_gpu::{CpuAffineScanner, select_hot_f3_entries};
@@ -31,12 +34,13 @@ use slpebble_store::{BanditArmRow, HypergraphBridge, Store};
 use tracing::{info, warn};
 
 use crate::bandit::{
-    ArmKind, ArmState, OPERATOR_VERSION, PuzzlePrecond, QueueKind, canonical_edge_key,
-    check_precondition, record_dag_edge_origins, split_delayed_credit,
+    ArmKind, ArmState, OPERATOR_VERSION, PuzzleBucket, PuzzlePrecond, QueueKind,
+    canonical_edge_key, check_precondition, record_dag_edge_origins, seed_baseline_edges,
+    split_delayed_credit,
 };
 use crate::bounds::{PuzzleFeatures, compute_hard_lb};
 use crate::calibrate::{CalibrationArtifact, calibrate_store};
-use crate::{DeferredElite, load_candidates_with_deferred};
+use crate::{DeepRebuildBridge, DeferredElite, load_candidates_with_deferred};
 
 const MAX_EDGE_ORIGINS_PER_PUZZLE: usize = 2_048;
 static STAGING_EXPORT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -66,8 +70,10 @@ pub struct CampaignConfig {
     pub seed: u64,
     /// Novelty reheating amplitude `theta_fresh`.
     pub theta_fresh: f64,
-    /// Novelty reheating decay time constant `tau_fresh` (in puzzle quanta).
+    /// Novelty reheating decay time constant `tau_fresh` (in puzzle wall-seconds).
     pub tau_fresh: f64,
+    /// Fraction of `FastCpu` wall-seconds dedicated to new-lineage generation (`ConstructReseed`).
+    pub lineage_frac: f64,
     /// Trigger an atomic rolling CSV export whenever this many net instructions are saved
     /// (used only when `export_interval_secs <= 0.0`).
     pub export_every_saved: usize,
@@ -105,6 +111,7 @@ impl Default for CampaignConfig {
             seed: 2026,
             theta_fresh: 0.45,
             tau_fresh: 8.0,
+            lineage_frac: 0.20,
             export_every_saved: 5,
             export_interval_secs: 120.0,
             puzzles_csv: None,
@@ -132,6 +139,8 @@ pub struct CampaignTelemetry {
     pub elites_added: usize,
     pub bridges_added: usize,
     pub exports_completed: usize,
+    pub lineage_jobs: usize,
+    pub lineage_wall_secs: f64,
     pub cuda_active: bool,
     pub queue_jobs: BTreeMap<String, usize>,
     pub arm_jobs: BTreeMap<String, usize>,
@@ -153,10 +162,13 @@ pub struct CampaignSummary {
     pub elites_added: usize,
     pub bridges_added: usize,
     pub exports_completed: usize,
+    pub lineage_jobs: usize,
+    pub lineage_wall_secs: f64,
     pub cuda_active: bool,
     pub elapsed_sec: f64,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct PuzzleRuntime {
     puzzle: Puzzle,
     hard_lb: usize,
@@ -167,10 +179,11 @@ struct PuzzleRuntime {
     bridge_count: usize,
     is_tiny: bool,
     has_novel_since_recombine: bool,
+    has_novel_since_mc_split: bool,
     puzzle_clock: f64,
     arms: [ArmState; ArmKind::COUNT],
     in_flight: bool,
-    edge_origins: HashMap<(Op, u64, u64, u64), ArmKind>,
+    edge_origins: HashMap<(Op, u64, u64, u64), Option<ArmKind>>,
 }
 
 struct WorkerJob {
@@ -338,7 +351,7 @@ fn execute_fast_job(
     scanner: &dyn AffineScanner,
     construct_ws: &mut ConstructWorkspace,
     lns_ws: &mut LnsWorkspace,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> WorkerResult {
     if cancel.load(Ordering::Acquire) || Instant::now() >= job.deadline {
         return cancelled_worker_result(job);
@@ -347,19 +360,65 @@ fn execute_fast_job(
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(job.seed);
 
     if job.arm == ArmKind::ConstructReseed {
-        let ccfg = ConstructConfig {
-            tiny_max_nodes: 300_000,
-            enable_cross_family_portfolio: true,
-            seed: job.seed | 1,
-            beam_restarts: 1,
-        };
-        let out = construct_portfolio_with(&job.puzzle, Some(scanner), &ccfg, construct_ws);
-        let best_cand = out.candidates.first().cloned();
-        let extra_elites = out.candidates.into_iter().take(4).collect();
+        let profile = analyze_puzzle(&job.puzzle);
+        let mut best_cand: Option<CandidateDag> = None;
+        let mut extra_elites: Vec<CandidateDag> = Vec::new();
+        if profile.is_tiny {
+            if let Some(tiny) = solve_tiny_ida(&job.puzzle, 300_000) {
+                let mut c = tiny.candidate;
+                ArmKind::ConstructReseed
+                    .as_str()
+                    .clone_into(&mut c.provenance);
+                extra_elites.push(c.clone());
+                best_cand = Some(c);
+            }
+        } else {
+            let lcfg = DiverseLineageConfig {
+                seed: job.seed,
+                max_beam_width: 96,
+                allow_preseed: true,
+                tag: "construct_reseed",
+            };
+            let mut lineage =
+                generate_diverse_lineage(&job.puzzle, &profile, &lcfg, &mut construct_ws.tscratch);
+            if lineage.is_none() && !cancel.load(Ordering::Acquire) && Instant::now() < job.deadline
+            {
+                let retry_cfg = DiverseLineageConfig {
+                    seed: job.seed ^ 0x9E37_79B9_7F4A_7C15,
+                    ..lcfg
+                };
+                lineage = generate_diverse_lineage(
+                    &job.puzzle,
+                    &profile,
+                    &retry_cfg,
+                    &mut construct_ws.tscratch,
+                );
+            }
+            if let Some(mut lin) = lineage {
+                ArmKind::ConstructReseed
+                    .as_str()
+                    .clone_into(&mut lin.provenance);
+                if let Some(inc) = job.candidates.first()
+                    && let Some(mut hybrid) = mc_split_crossover_any(&job.puzzle, inc, &lin)
+                    && (hybrid.program.len(), hybrid.peak_regs, hybrid.dag.bit_sum())
+                        < (lin.program.len(), lin.peak_regs, lin.dag.bit_sum())
+                {
+                    ArmKind::ConstructReseed
+                        .as_str()
+                        .clone_into(&mut hybrid.provenance);
+                    extra_elites.push(hybrid.clone());
+                    best_cand = Some(hybrid);
+                }
+                if best_cand.is_none() {
+                    best_cand = Some(lin.clone());
+                }
+                extra_elites.push(lin);
+            }
+        }
         return WorkerResult {
             puzzle_idx: job.puzzle_idx,
             arm: job.arm,
-            cost_quanta: (start.elapsed().as_secs_f64() / 0.5).clamp(0.25, 4.0),
+            cost_quanta: start.elapsed().as_secs_f64().max(0.005),
             best_cand,
             extra_elites,
             bridges: Vec::new(),
@@ -373,8 +432,87 @@ fn execute_fast_job(
         &job.deferred_elites,
         &mut candidates,
         job.deadline,
-        cancel,
+        cancel.as_ref(),
     );
+
+    if matches!(job.arm, ArmKind::Triwalk | ArmKind::TriwalkRegAware) {
+        let Some(start_cand) = candidates.first() else {
+            return WorkerResult {
+                puzzle_idx: job.puzzle_idx,
+                arm: job.arm,
+                cost_quanta: start.elapsed().as_secs_f64().max(0.005),
+                best_cand: None,
+                extra_elites: Vec::new(),
+                bridges: Vec::new(),
+                cancelled: false,
+            };
+        };
+        let rem = job
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs_f64();
+        if rem < 0.02 {
+            return cancelled_worker_result(job);
+        }
+        let reg_aware = job.arm == ArmKind::TriwalkRegAware;
+        let tw_cfg = TriwalkConfig {
+            time_limit_secs: rem.min(if reg_aware { 0.8 } else { 0.6 }),
+            reg_aware,
+            max_overflow: 3,
+            lambda_reg: 0.03,
+            seed: job.seed,
+            deadline: Some(job.deadline),
+            cancel: Some(Arc::clone(cancel)),
+            ..TriwalkConfig::default()
+        };
+        let tw = run_triwalk(&job.puzzle, start_cand, None, &tw_cfg, lns_ws);
+        let best_cand = tw.improved.then(|| {
+            let mut b = tw.best;
+            job.arm.as_str().clone_into(&mut b.provenance);
+            b
+        });
+        return WorkerResult {
+            puzzle_idx: job.puzzle_idx,
+            arm: job.arm,
+            cost_quanta: start.elapsed().as_secs_f64().max(0.005),
+            best_cand,
+            extra_elites: tw.elites,
+            bridges: Vec::new(),
+            cancelled: false,
+        };
+    }
+
+    if job.arm == ArmKind::McSplit {
+        let children = mc_split_archive(&job.puzzle, &candidates, 8);
+        let inc_key = candidates
+            .first()
+            .map_or((usize::MAX, u8::MAX, u64::MAX), |c| {
+                (c.program.len(), c.peak_regs, c.dag.bit_sum())
+            });
+        let mut best_cand: Option<CandidateDag> = None;
+        let mut extra_elites = Vec::with_capacity(children.len());
+        for mut ch in children {
+            ArmKind::McSplit.as_str().clone_into(&mut ch.provenance);
+            let k = (ch.program.len(), ch.peak_regs, ch.dag.bit_sum());
+            if k < inc_key
+                && best_cand
+                    .as_ref()
+                    .is_none_or(|b| k < (b.program.len(), b.peak_regs, b.dag.bit_sum()))
+            {
+                best_cand = Some(ch.clone());
+            }
+            extra_elites.push(ch);
+        }
+        return WorkerResult {
+            puzzle_idx: job.puzzle_idx,
+            arm: job.arm,
+            cost_quanta: start.elapsed().as_secs_f64().max(0.005),
+            best_cand,
+            extra_elites,
+            bridges: Vec::new(),
+            cancelled: false,
+        };
+    }
 
     let op = match job.arm {
         ArmKind::LnsHub => LnsOpKind::HubPerturb,
@@ -422,7 +560,7 @@ fn execute_fast_job(
     WorkerResult {
         puzzle_idx: job.puzzle_idx,
         arm: job.arm,
-        cost_quanta: (start.elapsed().as_secs_f64() / 0.25).clamp(0.15, 3.0),
+        cost_quanta: start.elapsed().as_secs_f64().max(0.005),
         best_cand,
         extra_elites,
         bridges,
@@ -481,7 +619,7 @@ fn execute_heavy_job(
         return WorkerResult {
             puzzle_idx: job.puzzle_idx,
             arm: job.arm,
-            cost_quanta: (start.elapsed().as_secs_f64() / 0.6).clamp(0.4, 5.0),
+            cost_quanta: start.elapsed().as_secs_f64().max(0.005),
             best_cand,
             extra_elites: extra,
             bridges: Vec::new(),
@@ -493,7 +631,7 @@ fn execute_heavy_job(
         return WorkerResult {
             puzzle_idx: job.puzzle_idx,
             arm: job.arm,
-            cost_quanta: 0.25,
+            cost_quanta: start.elapsed().as_secs_f64().max(0.005),
             best_cand: None,
             extra_elites: Vec::new(),
             bridges: Vec::new(),
@@ -538,7 +676,7 @@ fn execute_heavy_job(
     WorkerResult {
         puzzle_idx: job.puzzle_idx,
         arm: job.arm,
-        cost_quanta: (start.elapsed().as_secs_f64() / 0.6).clamp(0.4, 5.0),
+        cost_quanta: start.elapsed().as_secs_f64().max(0.005),
         best_cand,
         extra_elites: out.elites,
         bridges: out.bridges,
@@ -563,16 +701,16 @@ fn push_step_bridges(steps: &[PathStep], value_limit: u64, bridges: &mut Vec<Hyp
 fn execute_gpu_job(
     job: &WorkerJob,
     scanner: &dyn AffineScanner,
+    deep_bridge: &DeepRebuildBridge,
     scratch: &mut FrontierScratch,
     lns_ws: &mut LnsWorkspace,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> WorkerResult {
     if cancel.load(Ordering::Acquire) || Instant::now() >= job.deadline {
         return cancelled_worker_result(job);
     }
     let start = Instant::now();
     let mut bridges = Vec::new();
-    let mut rng = Xoshiro256PlusPlus::seed_from_u64(job.seed);
     let req = job.puzzle.required_targets();
 
     let mut candidates = job.candidates.clone();
@@ -582,20 +720,55 @@ fn execute_gpu_job(
             &job.deferred_elites,
             &mut candidates,
             job.deadline,
-            cancel,
+            cancel.as_ref(),
         );
     }
     let Some(inc) = candidates.first() else {
         return WorkerResult {
             puzzle_idx: job.puzzle_idx,
             arm: job.arm,
-            cost_quanta: 0.2,
+            cost_quanta: start.elapsed().as_secs_f64().max(0.005),
             best_cand: None,
             extra_elites: Vec::new(),
             bridges,
             cancelled: false,
         };
     };
+
+    if job.arm == ArmKind::DeepRebuild {
+        let rem = job
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs_f64();
+        if rem < 0.02 {
+            return cancelled_worker_result(job);
+        }
+        let tw_cfg = TriwalkConfig {
+            time_limit_secs: rem.min(1.0),
+            reg_aware: true,
+            max_overflow: 3,
+            lambda_reg: 0.03,
+            seed: job.seed,
+            deadline: Some(job.deadline),
+            cancel: Some(Arc::clone(cancel)),
+            ..TriwalkConfig::default()
+        };
+        let tw = run_triwalk(&job.puzzle, inc, Some(deep_bridge), &tw_cfg, lns_ws);
+        let best_cand = tw.improved.then(|| {
+            let mut b = tw.best;
+            ArmKind::DeepRebuild.as_str().clone_into(&mut b.provenance);
+            b
+        });
+        return WorkerResult {
+            puzzle_idx: job.puzzle_idx,
+            arm: job.arm,
+            cost_quanta: start.elapsed().as_secs_f64().max(0.005),
+            best_cand,
+            extra_elites: tw.elites,
+            bridges: Vec::new(),
+            cancelled: false,
+        };
+    }
 
     let raw_pool: Vec<u64> = inc.dag.nodes.iter().map(|n| n.val).collect();
     let pool = compact_entropy_pool(&raw_pool, job.puzzle.value_limit, MAX_MITM_POOL);
@@ -692,31 +865,13 @@ fn execute_gpu_job(
         });
     }
 
-    let best_cand = if !cancel.load(Ordering::Acquire) && Instant::now() < job.deadline {
-        let mv = hub_perturb_with(
-            &job.puzzle,
-            &inc.dag,
-            Some(scanner),
-            &mut rng,
-            lns_ws,
-            false,
-        );
-        bridges.extend(mv.bridges);
-        mv.candidate.map(|mut c| {
-            ArmKind::AffineScan.as_str().clone_into(&mut c.provenance);
-            c
-        })
-    } else {
-        None
-    };
-    let extra = best_cand.iter().cloned().collect();
-
+    // AffineScan harvests verified cofactor bridges only; LnsHub handles hub perturbations.
     WorkerResult {
         puzzle_idx: job.puzzle_idx,
         arm: job.arm,
-        cost_quanta: (start.elapsed().as_secs_f64() / 0.25).clamp(0.15, 3.0),
-        best_cand,
-        extra_elites: extra,
+        cost_quanta: start.elapsed().as_secs_f64().max(0.005),
+        best_cand: None,
+        extra_elites: Vec::new(),
         bridges,
         cancelled: false,
     }
@@ -928,10 +1083,19 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
                 .remove(&(puzzle.id.clone(), arm.as_str().to_owned()))
                 .map_or_else(
                     || ArmState::new_prior(prior_alpha, beta_0),
-                    |row| ArmState::from_row(&row, OPERATOR_VERSION),
+                    |row| {
+                        ArmState::from_row_with_priors(&row, prior_alpha, beta_0, OPERATOR_VERSION)
+                    },
                 );
             puzzle_clock = puzzle_clock.max(state.last_spent_quanta);
             arms[arm.index()] = state;
+        }
+
+        let mut edge_origins = HashMap::new();
+        if let Ok(Some((bkp_prog, _))) = store.load_bkp(&puzzle.id)
+            && let Ok(bkp_dag) = lift_program_to_dag(&puzzle, &bkp_prog)
+        {
+            seed_baseline_edges(&bkp_dag, &mut edge_origins, MAX_EDGE_ORIGINS_PER_PUZZLE / 2);
         }
 
         runtimes.push(PuzzleRuntime {
@@ -944,10 +1108,11 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
             bridge_count,
             is_tiny,
             has_novel_since_recombine: elite_count >= 2,
+            has_novel_since_mc_split: elite_count >= 2,
             puzzle_clock,
             arms,
             in_flight: false,
-            edge_origins: HashMap::new(),
+            edge_origins,
         });
     }
 
@@ -956,6 +1121,7 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
     }
 
     let (scanner, cuda_active) = build_scanner(cfg.use_cuda);
+    let deep_bridge = Arc::new(DeepRebuildBridge::new(cfg.use_cuda));
     let fast_n = cfg.fast_workers.max(1);
     let heavy_n = cfg.heavy_workers;
     let gpu_n = cfg.gpu_workers;
@@ -972,10 +1138,21 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
     let mut bridges_added = 0usize;
     let mut exports_completed = 0usize;
     let mut saved_since_export = 0usize;
+    let mut lineage_jobs = 0usize;
+    let mut lineage_wall_secs = 0.0f64;
+    let mut total_fast_wall_secs = 0.0f64;
     let mut queue_jobs_arr = [0usize; 3];
     let mut arm_jobs_arr = [0usize; ArmKind::COUNT];
     let mut arm_wins_arr = [0usize; ArmKind::COUNT];
     let mut arm_credit_arr = [0.0f64; ArmKind::COUNT];
+    let mut bucket_arms: [[ArmState; ArmKind::COUNT]; PuzzleBucket::COUNT] =
+        core::array::from_fn(|_| {
+            core::array::from_fn(|ai| {
+                let arm = ArmKind::ALL[ai];
+                ArmState::new_prior(0.4, arm.default_beta0())
+            })
+        });
+    let mut bucket_clock = [0.0f64; PuzzleBucket::COUNT];
 
     let cancel = Arc::new(AtomicBool::new(false));
     let use_bg_export = cfg.export_path.is_some() && cfg.export_interval_secs > 0.0;
@@ -1060,13 +1237,8 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
                 let mut c_ws = ConstructWorkspace::default();
                 let mut l_ws = LnsWorkspace::default();
                 while let Ok(job) = rx.recv() {
-                    let res = execute_fast_job(
-                        &job,
-                        sc.as_ref(),
-                        &mut c_ws,
-                        &mut l_ws,
-                        cancel_flag.as_ref(),
-                    );
+                    let res =
+                        execute_fast_job(&job, sc.as_ref(), &mut c_ws, &mut l_ws, &cancel_flag);
                     if tx.send(res).is_err() {
                         break;
                     }
@@ -1105,6 +1277,7 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
             let rx = gpu_rx.clone();
             let tx = res_tx.clone();
             let sc = Arc::clone(&scanner);
+            let db = Arc::clone(&deep_bridge);
             let cancel_flag = Arc::clone(&cancel);
             scope.spawn(move || {
                 let mut scratch = FrontierScratch::default();
@@ -1113,9 +1286,10 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
                     let res = execute_gpu_job(
                         &job,
                         sc.as_ref(),
+                        db.as_ref(),
                         &mut scratch,
                         &mut l_ws,
-                        cancel_flag.as_ref(),
+                        &cancel_flag,
                     );
                     if tx.send(res).is_err() {
                         break;
@@ -1169,87 +1343,207 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
                 ] {
                     let qi = queue_idx(q);
                     while in_flight_q[qi] < cap {
-                        let mut best_pick: Option<(f64, usize, ArmKind)> = None;
-                        let scan_count = n_puz.min(96);
-                        let offset = rng.random_range(0..n_puz);
+                        let mut best_pick: Option<(usize, ArmKind)> = None;
 
-                        for step in 0..scan_count {
-                            let idx = (offset + step * stride) % n_puz;
-                            let rt = &runtimes[idx];
-                            if rt.in_flight {
-                                continue;
-                            }
-                            let precond = PuzzlePrecond {
-                                bkp_ops: rt.bkp_ops,
-                                hard_lb: rt.hard_lb,
-                                elite_count: rt.elite_count,
-                                bridge_count: rt.bridge_count,
-                                is_tiny: rt.is_tiny,
-                                has_novel_since_recombine: rt.has_novel_since_recombine,
-                            };
-                            let headroom_gap = if rt.bkp_ops == usize::MAX {
-                                10.0
-                            } else {
-                                ((rt.bkp_ops as f64) - rt.ach_floor).max(0.5)
-                            };
-                            for arm in ArmKind::ALL {
-                                if arm.queue() != q || !check_precondition(arm, &precond) {
-                                    continue;
-                                }
-                                let s = rt.arms[arm.index()].sample_score(
-                                    &mut rng,
-                                    rt.puzzle_clock,
-                                    headroom_gap,
-                                    cfg.theta_fresh,
-                                    cfg.tau_fresh,
-                                );
-                                if best_pick.is_none_or(|(bs, _, _)| s > bs) {
-                                    best_pick = Some((s, idx, arm));
-                                }
-                            }
-                        }
-
-                        if best_pick.is_none() && n_puz > scan_count {
-                            for (idx, rt) in runtimes.iter().enumerate() {
+                        if q == QueueKind::FastCpu
+                            && cfg.lineage_frac > 0.0
+                            && lineage_wall_secs < cfg.lineage_frac * (total_fast_wall_secs + 1.0)
+                        {
+                            let scan_count = n_puz.min(48);
+                            let offset = rng.random_range(0..n_puz);
+                            let mut lin_best: Option<((usize, Reverse<usize>), usize)> = None;
+                            for step in 0..scan_count {
+                                let idx = (offset + step * stride) % n_puz;
+                                let rt = &runtimes[idx];
                                 if rt.in_flight {
                                     continue;
                                 }
                                 let precond = PuzzlePrecond {
                                     bkp_ops: rt.bkp_ops,
                                     hard_lb: rt.hard_lb,
+                                    peak_regs: rt.peak_regs,
                                     elite_count: rt.elite_count,
                                     bridge_count: rt.bridge_count,
                                     is_tiny: rt.is_tiny,
                                     has_novel_since_recombine: rt.has_novel_since_recombine,
+                                    has_novel_since_mc_split: rt.has_novel_since_mc_split,
                                 };
-                                let headroom_gap = if rt.bkp_ops == usize::MAX {
+                                if check_precondition(ArmKind::ConstructReseed, &precond) {
+                                    let gap = if rt.bkp_ops == usize::MAX {
+                                        10usize
+                                    } else {
+                                        rt.bkp_ops.saturating_sub(rt.hard_lb)
+                                    };
+                                    let key = (rt.elite_count, Reverse(gap / 4));
+                                    if lin_best.is_none_or(|(bk, _)| key < bk) {
+                                        lin_best = Some((key, idx));
+                                    }
+                                }
+                            }
+                            if let Some((_, idx)) = lin_best {
+                                best_pick = Some((idx, ArmKind::ConstructReseed));
+                            }
+                        }
+
+                        if best_pick.is_none() {
+                            let mut eligible_ba = [[0usize; ArmKind::COUNT]; PuzzleBucket::COUNT];
+                            let mut bucket_gap_sum = [0.0f64; PuzzleBucket::COUNT];
+                            let mut bucket_puz_cnt = [0usize; PuzzleBucket::COUNT];
+                            let mut distinct_arms: Vec<ArmKind> =
+                                Vec::with_capacity(ArmKind::COUNT);
+                            let mut seen_arm = [false; ArmKind::COUNT];
+
+                            for rt in &runtimes {
+                                if rt.in_flight {
+                                    continue;
+                                }
+                                let b =
+                                    PuzzleBucket::classify(rt.is_tiny, rt.bkp_ops, rt.peak_regs);
+                                let bi = b.index();
+                                let gap = if rt.bkp_ops == usize::MAX {
                                     10.0
                                 } else {
                                     ((rt.bkp_ops as f64) - rt.ach_floor).max(0.5)
                                 };
+                                bucket_gap_sum[bi] += gap;
+                                bucket_puz_cnt[bi] += 1;
+                                let precond = PuzzlePrecond {
+                                    bkp_ops: rt.bkp_ops,
+                                    hard_lb: rt.hard_lb,
+                                    peak_regs: rt.peak_regs,
+                                    elite_count: rt.elite_count,
+                                    bridge_count: rt.bridge_count,
+                                    is_tiny: rt.is_tiny,
+                                    has_novel_since_recombine: rt.has_novel_since_recombine,
+                                    has_novel_since_mc_split: rt.has_novel_since_mc_split,
+                                };
                                 for arm in ArmKind::ALL {
-                                    if arm.queue() != q || !check_precondition(arm, &precond) {
+                                    if arm.queue() != q
+                                        || (cfg.lineage_frac > 0.0 && arm.is_lineage_arm())
+                                        || !check_precondition(arm, &precond)
+                                    {
                                         continue;
                                     }
-                                    let s = rt.arms[arm.index()].sample_score(
+                                    eligible_ba[bi][arm.index()] += 1;
+                                    if !seen_arm[arm.index()] {
+                                        seen_arm[arm.index()] = true;
+                                        distinct_arms.push(arm);
+                                    }
+                                }
+                            }
+
+                            let selected_ba: Option<(PuzzleBucket, ArmKind)> = if distinct_arms
+                                .is_empty()
+                            {
+                                None
+                            } else if rng.random_bool(0.10) {
+                                let arm = distinct_arms[rng.random_range(0..distinct_arms.len())];
+                                let total_w: usize = PuzzleBucket::ALL
+                                    .iter()
+                                    .map(|b| eligible_ba[b.index()][arm.index()])
+                                    .sum();
+                                let mut draw = rng.random_range(0..total_w.max(1));
+                                let mut chosen_b = PuzzleBucket::LargeTight150Plus;
+                                for b in PuzzleBucket::ALL {
+                                    let w = eligible_ba[b.index()][arm.index()];
+                                    if w > 0 {
+                                        if draw < w {
+                                            chosen_b = b;
+                                            break;
+                                        }
+                                        draw -= w;
+                                    }
+                                }
+                                Some((chosen_b, arm))
+                            } else {
+                                let mut top_ba: Option<(f64, PuzzleBucket, ArmKind)> = None;
+                                for b in PuzzleBucket::ALL {
+                                    let bi = b.index();
+                                    if bucket_puz_cnt[bi] == 0 {
+                                        continue;
+                                    }
+                                    let avg_gap =
+                                        (bucket_gap_sum[bi] / (bucket_puz_cnt[bi] as f64)).max(0.5);
+                                    for &arm in &distinct_arms {
+                                        if eligible_ba[bi][arm.index()] == 0 {
+                                            continue;
+                                        }
+                                        let s = bucket_arms[bi][arm.index()].sample_score(
+                                            &mut rng,
+                                            bucket_clock[bi],
+                                            avg_gap,
+                                            cfg.theta_fresh,
+                                            cfg.tau_fresh,
+                                        );
+                                        if top_ba.is_none_or(|(bs, _, _)| s > bs) {
+                                            top_ba = Some((s, b, arm));
+                                        }
+                                    }
+                                }
+                                top_ba.map(|(_, b, a)| (b, a))
+                            };
+
+                            if let Some((sel_bucket, sel_arm)) = selected_ba {
+                                let scan_cap = 32usize;
+                                let mut checked = 0usize;
+                                let offset = rng.random_range(0..n_puz);
+                                let mut top_puz: Option<(f64, usize)> = None;
+                                for step in 0..n_puz {
+                                    let idx = (offset + step * stride) % n_puz;
+                                    let rt = &runtimes[idx];
+                                    if rt.in_flight {
+                                        continue;
+                                    }
+                                    if PuzzleBucket::classify(rt.is_tiny, rt.bkp_ops, rt.peak_regs)
+                                        != sel_bucket
+                                    {
+                                        continue;
+                                    }
+                                    let precond = PuzzlePrecond {
+                                        bkp_ops: rt.bkp_ops,
+                                        hard_lb: rt.hard_lb,
+                                        peak_regs: rt.peak_regs,
+                                        elite_count: rt.elite_count,
+                                        bridge_count: rt.bridge_count,
+                                        is_tiny: rt.is_tiny,
+                                        has_novel_since_recombine: rt.has_novel_since_recombine,
+                                        has_novel_since_mc_split: rt.has_novel_since_mc_split,
+                                    };
+                                    if !check_precondition(sel_arm, &precond) {
+                                        continue;
+                                    }
+                                    let headroom_gap = if rt.bkp_ops == usize::MAX {
+                                        10.0
+                                    } else {
+                                        ((rt.bkp_ops as f64) - rt.ach_floor).max(0.5)
+                                    };
+                                    let s = rt.arms[sel_arm.index()].sample_score(
                                         &mut rng,
                                         rt.puzzle_clock,
                                         headroom_gap,
                                         cfg.theta_fresh,
                                         cfg.tau_fresh,
                                     );
-                                    if best_pick.is_none_or(|(bs, _, _)| s > bs) {
-                                        best_pick = Some((s, idx, arm));
+                                    if top_puz.is_none_or(|(bs, _)| s > bs) {
+                                        top_puz = Some((s, idx));
                                     }
+                                    checked += 1;
+                                    if checked >= scan_cap {
+                                        break;
+                                    }
+                                }
+                                if let Some((_, idx)) = top_puz {
+                                    best_pick = Some((idx, sel_arm));
                                 }
                             }
                         }
 
-                        let Some((_, idx, arm)) = best_pick else {
+                        let Some((idx, arm)) = best_pick else {
                             break;
                         };
-                        let max_elites_load = if q == QueueKind::HeavyCpu {
-                            cfg.max_elites.max(2)
+                        let max_elites_load = if q == QueueKind::HeavyCpu || arm == ArmKind::McSplit
+                        {
+                            cfg.max_elites.max(6)
                         } else {
                             2
                         };
@@ -1303,10 +1597,12 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
                         let pre = PuzzlePrecond {
                             bkp_ops: rt.bkp_ops,
                             hard_lb: rt.hard_lb,
+                            peak_regs: rt.peak_regs,
                             elite_count: rt.elite_count,
                             bridge_count: rt.bridge_count,
                             is_tiny: rt.is_tiny,
                             has_novel_since_recombine: rt.has_novel_since_recombine,
+                            has_novel_since_mc_split: rt.has_novel_since_mc_split,
                         };
                         rt.bkp_ops <= rt.hard_lb
                             || !ArmKind::ALL.iter().any(|&a| check_precondition(a, &pre))
@@ -1346,10 +1642,20 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
                     continue;
                 }
 
+                let cost_sec = res.cost_quanta.max(0.005);
+                let bi = PuzzleBucket::classify(rt.is_tiny, rt.bkp_ops, rt.peak_regs).index();
                 jobs_completed += 1;
                 queue_jobs_arr[qi] += 1;
                 arm_jobs_arr[res.arm.index()] += 1;
-                rt.puzzle_clock += res.cost_quanta;
+                if res.arm.is_lineage_arm() {
+                    lineage_jobs += 1;
+                    lineage_wall_secs += cost_sec;
+                }
+                if res.arm.queue() == QueueKind::FastCpu {
+                    total_fast_wall_secs += cost_sec;
+                }
+                rt.puzzle_clock += cost_sec;
+                bucket_clock[bi] += cost_sec;
 
                 let mut novelty_discovered = false;
                 let mut delta_l = 0usize;
@@ -1410,47 +1716,58 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
                             if rt.edge_origins.len() < MAX_EDGE_ORIGINS_PER_PUZZLE {
                                 let key =
                                     canonical_edge_key(b.op, b.left_val, b.right_val, b.result_val);
-                                rt.edge_origins.entry(key).or_insert(res.arm);
+                                rt.edge_origins.entry(key).or_insert(Some(res.arm));
                             }
                         }
                     }
                 }
 
-                if res.arm == ArmKind::Recombine {
+                if matches!(res.arm, ArmKind::Recombine | ArmKind::MemeticBurst) {
                     rt.has_novel_since_recombine = false;
+                }
+                if res.arm == ArmKind::McSplit {
+                    rt.has_novel_since_mc_split = false;
                 }
                 if novelty_discovered {
                     rt.has_novel_since_recombine = true;
+                    rt.has_novel_since_mc_split = true;
                     rt.arms[ArmKind::Recombine.index()].reheat(0.75, rt.puzzle_clock);
                     rt.arms[ArmKind::MemeticBurst.index()].reheat(0.50, rt.puzzle_clock);
-                    dirty_bandit.insert(
-                        (res.puzzle_idx, ArmKind::Recombine.index()),
-                        rt.arms[ArmKind::Recombine.index()]
-                            .to_row(&rt.puzzle.id, ArmKind::Recombine),
-                    );
-                    dirty_bandit.insert(
-                        (res.puzzle_idx, ArmKind::MemeticBurst.index()),
-                        rt.arms[ArmKind::MemeticBurst.index()]
-                            .to_row(&rt.puzzle.id, ArmKind::MemeticBurst),
-                    );
+                    rt.arms[ArmKind::McSplit.index()].reheat(0.60, rt.puzzle_clock);
+                    for reheat_arm in [ArmKind::Recombine, ArmKind::MemeticBurst, ArmKind::McSplit]
+                    {
+                        dirty_bandit.insert(
+                            (res.puzzle_idx, reheat_arm.index()),
+                            rt.arms[reheat_arm.index()].to_row(&rt.puzzle.id, reheat_arm),
+                        );
+                    }
                 }
 
                 if delta_l > 0
                     && let Some(ref best) = res.best_cand
                 {
-                    let credits = if res.arm == ArmKind::Recombine {
+                    let credits = if matches!(
+                        res.arm,
+                        ArmKind::Recombine | ArmKind::MemeticBurst | ArmKind::McSplit
+                    ) {
                         split_delayed_credit(delta_l, res.arm, &best.dag, &rt.edge_origins)
                     } else {
                         vec![(res.arm, delta_l as f64)]
                     };
                     for (c_arm, share) in credits {
-                        let cost = if c_arm == res.arm {
-                            res.cost_quanta
-                        } else {
-                            0.1
-                        };
                         let ai = c_arm.index();
-                        rt.arms[ai].update(share, cost, c_arm.discount(), rt.puzzle_clock);
+                        if c_arm == res.arm {
+                            rt.arms[ai].update(share, cost_sec, c_arm.discount(), rt.puzzle_clock);
+                            bucket_arms[bi][ai].update(
+                                share,
+                                cost_sec,
+                                c_arm.discount(),
+                                bucket_clock[bi],
+                            );
+                        } else {
+                            rt.arms[ai].credit_only(share);
+                            bucket_arms[bi][ai].credit_only(share);
+                        }
                         arm_credit_arr[ai] += share;
                         dirty_bandit.insert(
                             (res.puzzle_idx, ai),
@@ -1459,7 +1776,8 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
                     }
                 } else {
                     let ai = res.arm.index();
-                    rt.arms[ai].update(0.0, res.cost_quanta, res.arm.discount(), rt.puzzle_clock);
+                    rt.arms[ai].update(0.0, cost_sec, res.arm.discount(), rt.puzzle_clock);
+                    bucket_arms[bi][ai].update(0.0, cost_sec, res.arm.discount(), bucket_clock[bi]);
                     dirty_bandit.insert(
                         (res.puzzle_idx, ai),
                         rt.arms[ai].to_row(&rt.puzzle.id, res.arm),
@@ -1511,6 +1829,8 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
                     elites_added,
                     bridges_added,
                     exp_cnt,
+                    lineage_jobs,
+                    lineage_wall_secs,
                     cuda_active,
                     &queue_jobs_arr,
                     &arm_jobs_arr,
@@ -1569,6 +1889,8 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
         elites_added,
         bridges_added,
         exports_completed,
+        lineage_jobs,
+        lineage_wall_secs,
         cuda_active,
         &queue_jobs_arr,
         &arm_jobs_arr,
@@ -1591,6 +1913,8 @@ pub fn run_campaign(db_path: &Path, cfg: &CampaignConfig) -> Result<CampaignSumm
         elites_added,
         bridges_added,
         exports_completed,
+        lineage_jobs,
+        lineage_wall_secs,
         cuda_active,
         elapsed_sec: start.elapsed().as_secs_f64(),
     })
@@ -1608,6 +1932,8 @@ fn build_telemetry(
     elites_added: usize,
     bridges_added: usize,
     exports_completed: usize,
+    lineage_jobs: usize,
+    lineage_wall_secs: f64,
     cuda_active: bool,
     queue_jobs_arr: &[usize; 3],
     arm_jobs_arr: &[usize; ArmKind::COUNT],
@@ -1639,6 +1965,8 @@ fn build_telemetry(
         elites_added,
         bridges_added,
         exports_completed,
+        lineage_jobs,
+        lineage_wall_secs,
         cuda_active,
         queue_jobs,
         arm_jobs,

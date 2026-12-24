@@ -6,7 +6,10 @@ use hashbrown::{HashMap, HashSet};
 use slpebble_core::zobrist::splitmix64;
 use slpebble_core::{CandidateDag, MAX_INSTRUCTIONS, NodeKind, Op, Puzzle, checked_apply};
 use slpebble_mitm_cpu::{PathStep, SynthesizedPath, TargetScratch, U64BuildHasher};
-use slpebble_num::{enumerate_divisors_into, factor_into, icbrt_u64, is_prime_u64, isqrt_u64};
+use slpebble_num::{
+    enumerate_divisors_into, factor_into, find_simultaneous_diophantine_base, gcd_u64, icbrt_u64,
+    is_prime_u64, isqrt_u64,
+};
 use smallvec::SmallVec;
 
 use crate::builder::DagBuilder;
@@ -30,7 +33,7 @@ pub enum TargetOrder {
 }
 
 /// Configuration controlling a single Backward Beam-Dictionary construction pass.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct BeamDictConfig {
     /// Maximum active states kept per backward beam round.
     pub beam_width: usize,
@@ -56,6 +59,8 @@ pub struct BeamDictConfig {
     pub span_weight: f32,
     /// Deterministic seed used for `TargetOrder::SeededShuffle`.
     pub seed: u64,
+    /// Optional middle-layer hubs pre-seeded before initializing the main dictionary.
+    pub preseed_hubs: SmallVec<[u64; 4]>,
     /// Provenance label recorded on finalized [`CandidateDag`] results.
     pub tag: &'static str,
 }
@@ -75,7 +80,32 @@ impl Default for BeamDictConfig {
             warm_seed: false,
             span_weight: 0.01,
             seed: 0,
+            preseed_hubs: SmallVec::new(),
             tag: "beam_dict",
+        }
+    }
+}
+
+/// Configuration for generating a single randomized diverse `beam_dict` lineage.
+#[derive(Clone, Copy, Debug)]
+pub struct DiverseLineageConfig {
+    /// Deterministic PRNG seed controlling ordering, width, entropy rate, window, and hubs.
+    pub seed: u64,
+    /// Upper bound on randomized beam width (clamped to `>= 64`).
+    pub max_beam_width: usize,
+    /// Include pairwise-GCD, smooth factor-base, and multi-anchor LLL hubs when seeding.
+    pub allow_preseed: bool,
+    /// Provenance tag stored on the returned [`CandidateDag`].
+    pub tag: &'static str,
+}
+
+impl Default for DiverseLineageConfig {
+    fn default() -> Self {
+        Self {
+            seed: 2026,
+            max_beam_width: 192,
+            allow_preseed: true,
+            tag: "beam_dict_lineage",
         }
     }
 }
@@ -3219,6 +3249,253 @@ fn drain_trivial_targets(
     }
 }
 
+#[inline]
+fn bit_len_u64(v: u64) -> usize {
+    (64 - v.leading_zeros()) as usize
+}
+
+/// Extracts up to 8 high-utility middle-layer pre-seed hubs from pairwise `>= 10`-bit GCDs,
+/// shared smooth prime-power / composite factors, and multi-anchor LLL / shifted-target hidden bases.
+#[must_use]
+pub fn extract_preseed_hubs(puzzle: &Puzzle, profile: &PuzzleProfile) -> Vec<u64> {
+    let vl = puzzle.value_limit;
+    let req = &profile.required_targets;
+    if req.is_empty() || vl < 2 {
+        return Vec::new();
+    }
+
+    let starts_set: HashSet<u64, U64BuildHasher> = puzzle.starting_values.iter().copied().collect();
+    let targets_set: HashSet<u64, U64BuildHasher> = req.iter().copied().collect();
+    let mut scores: HashMap<u64, usize, U64BuildHasher> =
+        HashMap::with_capacity_and_hasher(64, U64BuildHasher::default());
+
+    let bump = |map: &mut HashMap<u64, usize, U64BuildHasher>, val: u64, score: usize| {
+        if val >= 2 && val <= vl && !starts_set.contains(&val) {
+            let entry = map.entry(val).or_insert(0);
+            if score > *entry {
+                *entry = score;
+            }
+        }
+    };
+
+    // 1. Pairwise >= 10-bit target GCDs (excluding exact targets and starting values).
+    let mut gcd_cands: HashSet<u64, U64BuildHasher> =
+        HashSet::with_capacity_and_hasher(32, U64BuildHasher::default());
+    for i in 0..req.len() {
+        for j in (i + 1)..req.len() {
+            let g = gcd_u64(req[i], req[j]);
+            if g >= 1_024 && g <= vl && !starts_set.contains(&g) && !targets_set.contains(&g) {
+                gcd_cands.insert(g);
+            }
+        }
+    }
+    for g in gcd_cands {
+        let div_cnt = req.iter().filter(|&&t| t.is_multiple_of(g)).count();
+        if div_cnt >= 2 {
+            bump(&mut scores, g, div_cnt * bit_len_u64(g) * 2);
+        }
+    }
+
+    // 2. Shared smooth prime powers (5 <= p <= 100_000, p^k <= 1e9) and small composites.
+    let mut pp_counts: HashMap<u64, usize, U64BuildHasher> =
+        HashMap::with_capacity_and_hasher(64, U64BuildHasher::default());
+    let mut comp_counts: HashMap<u64, usize, U64BuildHasher> =
+        HashMap::with_capacity_and_hasher(64, U64BuildHasher::default());
+    for diag in &profile.target_diags {
+        let mut seen_pp: SmallVec<[u64; 16]> = SmallVec::new();
+        let mut small_primes: SmallVec<[u64; 8]> = SmallVec::new();
+        for &(p, exp) in &diag.factors {
+            if (5..=100_000).contains(&p) {
+                small_primes.push(p);
+                let mut cur = 1u64;
+                for _ in 0..exp {
+                    let Some(next) = cur.checked_mul(p) else {
+                        break;
+                    };
+                    if next > 1_000_000_000 || next > vl {
+                        break;
+                    }
+                    cur = next;
+                    if cur >= 5 && !seen_pp.contains(&cur) {
+                        seen_pp.push(cur);
+                        *pp_counts.entry(cur).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let lim = small_primes.len().min(6);
+        let mut seen_comp: SmallVec<[u64; 16]> = SmallVec::new();
+        for a in 0..lim {
+            for b in (a + 1)..lim {
+                if let Some(prod) = small_primes[a].checked_mul(small_primes[b])
+                    && prod <= 1_000_000_000
+                    && prod <= vl
+                    && !seen_comp.contains(&prod)
+                {
+                    seen_comp.push(prod);
+                    *comp_counts.entry(prod).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    for (val, cnt) in pp_counts {
+        if cnt >= 2 && !targets_set.contains(&val) {
+            bump(&mut scores, val, cnt * bit_len_u64(val));
+        }
+    }
+    for (val, cnt) in comp_counts {
+        if cnt >= 3 && !targets_set.contains(&val) {
+            bump(&mut scores, val, cnt * bit_len_u64(val));
+        }
+    }
+
+    // 3. Multi-anchor LLL hidden bases, nearby difference GCDs, and shifted-target GCDs.
+    let count_inliers = |lb: &slpebble_num::LatentBaseMatch| -> usize {
+        let tol = u128::from((lb.base / 1_000).clamp(16, (lb.base / 8).max(16)));
+        lb.multipliers
+            .iter()
+            .zip(&lb.remainders)
+            .filter(|&(&m, &r)| m >= 1 && r.unsigned_abs() <= tol)
+            .count()
+            .max(2)
+    };
+    if let Some(ref lb) = profile.latent_base
+        && lb.base >= 16
+    {
+        bump(
+            &mut scores,
+            lb.base,
+            count_inliers(lb) * bit_len_u64(lb.base) * 3,
+        );
+    }
+    if let Some(dh) = profile.diff_gcd_hub
+        && dh >= 16
+    {
+        bump(&mut scores, dh, bit_len_u64(dh) * 6);
+    }
+    if profile.latent_base.is_none() && req.len() >= 4 {
+        let start = req.len().saturating_sub(12);
+        if let Some(lb) = find_simultaneous_diophantine_base(&req[start..], 1_000_000)
+            && lb.base >= 16
+        {
+            bump(
+                &mut scores,
+                lb.base,
+                count_inliers(&lb) * bit_len_u64(lb.base) * 3,
+            );
+        }
+    }
+
+    let mut diffs: Vec<u64> = Vec::with_capacity(64);
+    for i in 0..req.len() {
+        for j in (i + 1)..req.len().min(i + 4) {
+            let d = req[j].abs_diff(req[i]);
+            if d >= 1_024 {
+                diffs.push(d);
+            }
+            if diffs.len() >= 64 {
+                break;
+            }
+        }
+        if diffs.len() >= 64 {
+            break;
+        }
+    }
+    let mut diff_gcds: HashMap<u64, usize, U64BuildHasher> =
+        HashMap::with_capacity_and_hasher(32, U64BuildHasher::default());
+    for i in 0..diffs.len() {
+        for j in (i + 1)..diffs.len() {
+            let g = gcd_u64(diffs[i], diffs[j]);
+            if g >= 1_024 && g <= vl && !starts_set.contains(&g) && !targets_set.contains(&g) {
+                *diff_gcds.entry(g).or_insert(0) += 1;
+            }
+        }
+    }
+    for (g, cnt) in diff_gcds {
+        bump(&mut scores, g, (cnt + 1) * bit_len_u64(g) * 2);
+    }
+
+    let mut shifted_gcds: HashMap<u64, usize, U64BuildHasher> =
+        HashMap::with_capacity_and_hasher(32, U64BuildHasher::default());
+    for &s in puzzle.starting_values.iter().take(4) {
+        if s == 0 {
+            continue;
+        }
+        let mut shifted: SmallVec<[u64; 32]> = SmallVec::new();
+        for &t in req.iter().take(16) {
+            if let Some(sp) = t.checked_add(s)
+                && sp <= vl
+            {
+                shifted.push(sp);
+            }
+            if t > s {
+                shifted.push(t - s);
+            }
+        }
+        for i in 0..shifted.len() {
+            for j in (i + 1)..shifted.len() {
+                let g = gcd_u64(shifted[i], shifted[j]);
+                if g >= 1_024 && g <= vl && !starts_set.contains(&g) && !targets_set.contains(&g) {
+                    *shifted_gcds.entry(g).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    for (g, cnt) in shifted_gcds {
+        if cnt >= 2 {
+            bump(&mut scores, g, cnt * bit_len_u64(g));
+        }
+    }
+
+    let mut ranked: Vec<(usize, u64)> = scores.into_iter().map(|(v, sc)| (sc, v)).collect();
+    ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    ranked.truncate(8);
+    ranked.into_iter().map(|(_, v)| v).collect()
+}
+
+fn seed_preseed_hubs(
+    builder: &mut DagBuilder<'_>,
+    hubs: &[u64],
+    max_hubs: usize,
+    tscratch: &mut TargetScratch,
+) {
+    if hubs.is_empty() || max_hubs == 0 {
+        return;
+    }
+    let mut dict = DynamicDict::from_builder(builder, None, 24_576, 512);
+    let cfg = BeamDictConfig {
+        beam_width: 24,
+        max_rounds: 8,
+        factor_budget: 8,
+        max_e1: 24_576,
+        max_mod_scan: 512,
+        ..BeamDictConfig::default()
+    };
+    let mut used_buf = Vec::with_capacity(16);
+    let mut seeded = 0usize;
+    for &hub in hubs {
+        if seeded >= max_hubs {
+            break;
+        }
+        if hub < 2 || hub > builder.puzzle.value_limit || builder.contains(hub) {
+            continue;
+        }
+        if let Some(path) = search_target_beam(&dict, hub, &cfg, tscratch)
+            && path.steps.len() <= 10
+            && builder.op_count() + path.steps.len() < MAX_INSTRUCTIONS
+            && builder.apply_path(&path)
+        {
+            used_buf.clear();
+            for &s in &path.steps {
+                used_buf.push(s.left);
+                used_buf.push(s.right);
+            }
+            dict.sync_from_builder(builder, &used_buf, &[]);
+            seeded += 1;
+        }
+    }
+}
+
 /// Synthesizes `targets` into `builder` using [`DynamicDict`] and backward beam search,
 /// usable standalone or chained onto an existing Phase 1 structured backbone.
 pub fn solve_beam_dict_into(
@@ -3236,6 +3513,9 @@ pub fn solve_beam_dict_into(
     let max_t = ordered.iter().copied().max().unwrap_or(0);
     if cfg.warm_seed && builder.pool.len() < 8 && ordered.len() >= 6 && max_t > (1 << 20) {
         seed_warm_ladder(builder);
+    }
+    if !cfg.preseed_hubs.is_empty() {
+        seed_preseed_hubs(builder, &cfg.preseed_hubs, cfg.preseed_hubs.len(), tscratch);
     }
 
     let mut remaining = ordered.clone();
@@ -3261,7 +3541,8 @@ pub fn solve_beam_dict_into(
                 beam_width: 8,
                 max_rounds: 4,
                 factor_budget: 4,
-                ..*cfg
+                preseed_hubs: SmallVec::new(),
+                ..cfg.clone()
             };
             let mut best_idx = 0usize;
             let mut best_key = (u16::MAX, f64::INFINITY);
@@ -3466,6 +3747,27 @@ pub fn solve_beam_dict_portfolio(
         }
     }
 
+    let preseed_all = extract_preseed_hubs(puzzle, profile);
+    if !preseed_all.is_empty() {
+        let mut preseed_hubs: SmallVec<[u64; 4]> = SmallVec::new();
+        preseed_hubs.extend_from_slice(&preseed_all[..preseed_all.len().min(3)]);
+        let pcfg = BeamDictConfig {
+            beam_width: 48,
+            max_rounds: 12,
+            entropy_rate: 8.0,
+            active_v_window: if full_feasible { None } else { Some(64) },
+            target_order: TargetOrder::Ascending,
+            warm_seed: true,
+            factor_budget: 16,
+            preseed_hubs,
+            tag: "beam_dict_preseed",
+            ..BeamDictConfig::default()
+        };
+        if let Some(cand) = run_beam_dict_variant(puzzle, profile, &pcfg, tscratch) {
+            candidates.push(cand);
+        }
+    }
+
     let rates = [6.5f64, 7.2, 8.0, 8.8, 9.5];
     let restart_wins = [None, Some(64), Some(48)];
     if beam_restarts > 1 {
@@ -3505,4 +3807,128 @@ pub fn solve_beam_dict_portfolio(
     }
 
     candidates
+}
+
+/// Generates a single randomized diverse Backward Beam-Dictionary lineage varying target order,
+/// beam width (`64..=max_beam_width`), entropy rate (`6.5..=9.5`), working-set window, and
+/// 1 to 3 GCD/smooth/LLL or mid-scale structural hubs.
+#[must_use]
+pub fn generate_diverse_lineage(
+    puzzle: &Puzzle,
+    profile: &PuzzleProfile,
+    cfg: &DiverseLineageConfig,
+    tscratch: &mut TargetScratch,
+) -> Option<CandidateDag> {
+    const WIDTHS: [usize; 5] = [64, 96, 128, 160, 192];
+    const WINDOWS: [Option<usize>; 6] = [None, Some(96), Some(76), Some(64), Some(52), Some(44)];
+    if profile.required_targets.is_empty() {
+        return None;
+    }
+    let mut rng = SplitMixRng::new(cfg.seed);
+
+    let ord_roll = rng.next_u64() % 100;
+    let target_order = if ord_roll < 60 {
+        TargetOrder::SeededShuffle
+    } else if ord_roll < 75 {
+        TargetOrder::Descending
+    } else if ord_roll < 90 {
+        TargetOrder::ProfileOrdered
+    } else {
+        TargetOrder::Ascending
+    };
+
+    let width_cap = cfg.max_beam_width.max(64);
+    let beam_width = WIDTHS[(rng.next_u64() as usize) % WIDTHS.len()].min(width_cap);
+
+    let unit = (rng.next_u64() as f64) / (u64::MAX as f64);
+    let entropy_rate = 6.5 + 3.0 * unit;
+
+    let active_v_window = WINDOWS[(rng.next_u64() as usize) % WINDOWS.len()];
+
+    let target_hub_cnt = 1 + ((rng.next_u64() as usize) % 3);
+    let mut hub_pool: Vec<u64> = if cfg.allow_preseed {
+        extract_preseed_hubs(puzzle, profile)
+    } else {
+        Vec::new()
+    };
+
+    let req = &profile.required_targets;
+    let starts_set: HashSet<u64, U64BuildHasher> = puzzle.starting_values.iter().copied().collect();
+    let mut mid_cands: Vec<u64> = Vec::with_capacity(32);
+    for &t in req.iter().take(16) {
+        for cand in [isqrt_u64(t), icbrt_u64(t)] {
+            let bl = bit_len_u64(cand);
+            if (12..=36).contains(&bl) && cand <= puzzle.value_limit && !starts_set.contains(&cand)
+            {
+                mid_cands.push(cand);
+            }
+        }
+        let m = 2 + (rng.next_u64() % 15);
+        let q = t / m;
+        let qbl = bit_len_u64(q);
+        if (12..=36).contains(&qbl) && q <= puzzle.value_limit && !starts_set.contains(&q) {
+            mid_cands.push(q);
+        }
+    }
+    if req.len() >= 2 {
+        for _ in 0..8 {
+            let i = (rng.next_u64() as usize) % req.len();
+            let j = (rng.next_u64() as usize) % req.len();
+            if i != j {
+                let d = req[i].abs_diff(req[j]);
+                let bl = bit_len_u64(d);
+                if (12..=36).contains(&bl) && d <= puzzle.value_limit && !starts_set.contains(&d) {
+                    mid_cands.push(d);
+                }
+            }
+        }
+    }
+    mid_cands.sort_unstable();
+    mid_cands.dedup();
+    rng.shuffle(&mut mid_cands);
+
+    let mut preseed_hubs: SmallVec<[u64; 4]> = SmallVec::new();
+    for h in hub_pool.drain(..) {
+        if preseed_hubs.len() >= target_hub_cnt {
+            break;
+        }
+        if !preseed_hubs.contains(&h) {
+            preseed_hubs.push(h);
+        }
+    }
+    for h in mid_cands {
+        if preseed_hubs.len() >= target_hub_cnt {
+            break;
+        }
+        if !preseed_hubs.contains(&h) {
+            preseed_hubs.push(h);
+        }
+    }
+
+    let warm_seed = (rng.next_u64() & 1) == 0;
+    let shuffle_seed = rng.next_u64();
+    let bcfg = BeamDictConfig {
+        beam_width,
+        max_rounds: 12,
+        entropy_rate,
+        active_v_window,
+        target_order,
+        warm_seed,
+        factor_budget: 16,
+        seed: shuffle_seed,
+        preseed_hubs,
+        tag: cfg.tag,
+        ..BeamDictConfig::default()
+    };
+    if let Some(cand) = run_beam_dict_variant(puzzle, profile, &bcfg, tscratch) {
+        return Some(cand);
+    }
+    if active_v_window.is_none() {
+        let retry = BeamDictConfig {
+            active_v_window: Some(54),
+            ..bcfg
+        };
+        return run_beam_dict_variant(puzzle, profile, &retry, tscratch);
+    }
+    None
 }

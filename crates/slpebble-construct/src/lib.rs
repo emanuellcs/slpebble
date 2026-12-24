@@ -17,7 +17,8 @@ use slpebble_mitm_cpu::{AffineScanner, FrontierScratch, TargetScratch};
 
 pub use baseline::build_baseline_candidate;
 pub use beam_dict::{
-    BeamDictConfig, DictOrigin, DynamicDict, TargetOrder, search_target_beam, solve_beam_dict_into,
+    BeamDictConfig, DictOrigin, DiverseLineageConfig, DynamicDict, TargetOrder,
+    extract_preseed_hubs, generate_diverse_lineage, search_target_beam, solve_beam_dict_into,
     solve_beam_dict_portfolio,
 };
 pub use builder::{DagBuilder, compact_entropy_pool, compact_entropy_pool_weighted};

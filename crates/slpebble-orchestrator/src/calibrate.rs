@@ -241,6 +241,10 @@ fn default_family_operator_prior(family: &str) -> BTreeMap<String, f64> {
             m.insert("lns_window".to_owned(), 0.45);
             m.insert("construct_reseed".to_owned(), 0.35);
             m.insert("affine_scan".to_owned(), 0.25);
+            m.insert("triwalk".to_owned(), 0.80);
+            m.insert("triwalk_reg_aware".to_owned(), 0.60);
+            m.insert("mc_split".to_owned(), 0.65);
+            m.insert("deep_rebuild".to_owned(), 0.60);
         }
         "shared" => {
             m.insert("lns_hub".to_owned(), 0.85);
@@ -252,6 +256,10 @@ fn default_family_operator_prior(family: &str) -> BTreeMap<String, f64> {
             m.insert("lns_egraph".to_owned(), 0.50);
             m.insert("affine_scan".to_owned(), 0.45);
             m.insert("construct_reseed".to_owned(), 0.30);
+            m.insert("triwalk".to_owned(), 0.85);
+            m.insert("triwalk_reg_aware".to_owned(), 0.85);
+            m.insert("mc_split".to_owned(), 0.70);
+            m.insert("deep_rebuild".to_owned(), 0.75);
         }
         "independent" => {
             m.insert("lns_cone".to_owned(), 0.90);
@@ -263,6 +271,10 @@ fn default_family_operator_prior(family: &str) -> BTreeMap<String, f64> {
             m.insert("memetic_burst".to_owned(), 0.65);
             m.insert("lns_egraph".to_owned(), 0.45);
             m.insert("construct_reseed".to_owned(), 0.35);
+            m.insert("triwalk".to_owned(), 0.85);
+            m.insert("triwalk_reg_aware".to_owned(), 0.90);
+            m.insert("mc_split".to_owned(), 0.70);
+            m.insert("deep_rebuild".to_owned(), 0.80);
         }
         _ => {
             m.insert("lns_cone".to_owned(), 0.85);
@@ -274,6 +286,10 @@ fn default_family_operator_prior(family: &str) -> BTreeMap<String, f64> {
             m.insert("affine_scan".to_owned(), 0.60);
             m.insert("lns_egraph".to_owned(), 0.55);
             m.insert("construct_reseed".to_owned(), 0.35);
+            m.insert("triwalk".to_owned(), 0.85);
+            m.insert("triwalk_reg_aware".to_owned(), 0.85);
+            m.insert("mc_split".to_owned(), 0.70);
+            m.insert("deep_rebuild".to_owned(), 0.75);
         }
     }
     m

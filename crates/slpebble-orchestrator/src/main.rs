@@ -261,6 +261,9 @@ enum Commands {
         /// Enable CUDA hardware scanning when compiled with `--features cuda`.
         #[arg(long, default_value_t = false)]
         cuda: bool,
+        /// Fraction of `FastCpu` wall-seconds dedicated to new-lineage generation.
+        #[arg(long, default_value_t = 0.20)]
+        lineage_frac: f64,
         /// Deterministic PRNG seed.
         #[arg(long, default_value_t = 2026)]
         seed: u64,
@@ -758,6 +761,7 @@ fn main() -> Result<()> {
             subprocess_cmd,
             max_elites,
             cuda,
+            lineage_frac,
             seed,
             export_every_saved,
             export_interval_secs,
@@ -788,6 +792,7 @@ fn main() -> Result<()> {
                 backend: chosen,
                 max_elites,
                 use_cuda: cuda,
+                lineage_frac,
                 seed,
                 export_every_saved,
                 export_interval_secs,
@@ -802,7 +807,7 @@ fn main() -> Result<()> {
             };
             let summary = run_campaign(&db, &cfg)?;
             println!(
-                "CAMPAIGN_SUMMARY puzzles={} initial_total={} final_total={} saved={} hard_lb={} ach_floor={:.1} jobs={} improved={} elites_added={} bridges_added={} exports={} cuda={} elapsed_sec={:.2}",
+                "CAMPAIGN_SUMMARY puzzles={} initial_total={} final_total={} saved={} hard_lb={} ach_floor={:.1} jobs={} improved={} lineage_jobs={} lineage_sec={:.2} elites_added={} bridges_added={} exports={} cuda={} elapsed_sec={:.2}",
                 summary.puzzles,
                 summary.initial_total_ops,
                 summary.final_total_ops,
@@ -811,6 +816,8 @@ fn main() -> Result<()> {
                 summary.total_ach_floor,
                 summary.jobs_completed,
                 summary.jobs_improved,
+                summary.lineage_jobs,
+                summary.lineage_wall_secs,
                 summary.elites_added,
                 summary.bridges_added,
                 summary.exports_completed,

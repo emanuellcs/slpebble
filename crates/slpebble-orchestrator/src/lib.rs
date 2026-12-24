@@ -33,8 +33,8 @@ use slpebble_pebble::{
 use slpebble_store::Store;
 
 pub use bandit::{
-    ArmKind, ArmState, OPERATOR_VERSION, PuzzlePrecond, QueueKind, check_precondition,
-    split_delayed_credit,
+    ArmKind, ArmState, OPERATOR_VERSION, PuzzleBucket, PuzzlePrecond, QueueKind,
+    check_precondition, seed_baseline_edges, split_delayed_credit,
 };
 pub use bounds::{ClusterFeature, PuzzleFeatures, compute_hard_lb, extract_features};
 pub use calibrate::{
@@ -1140,14 +1140,14 @@ struct TriwalkTaskOutput {
     tier2b_rescues: usize,
 }
 
-struct DeepRebuildBridge {
+pub(crate) struct DeepRebuildBridge {
     cpu: slpebble_mitm_gpu::CpuDeepRebuilder,
     #[cfg(feature = "cuda")]
     cuda: Option<slpebble_mitm_gpu::CudaDeepRebuilder>,
 }
 
 impl DeepRebuildBridge {
-    fn new(use_cuda: bool) -> Self {
+    pub(crate) fn new(use_cuda: bool) -> Self {
         let cpu = slpebble_mitm_gpu::CpuDeepRebuilder::new(
             slpebble_mitm_gpu::DeepRebuildConfig::fast_cpu(),
         );

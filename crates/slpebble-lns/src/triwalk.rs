@@ -9,10 +9,14 @@ use hashbrown::{HashMap, HashSet};
 use rand::{RngExt, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use slpebble_core::{
-    CandidateDag, MAX_INSTRUCTIONS, Op, Puzzle, ValueDag, checked_apply, verify_dag, verify_program,
+    CandidateDag, MAX_INSTRUCTIONS, MAX_REGS, Op, Puzzle, ValueDag, checked_apply, verify_dag,
+    verify_program,
 };
 use slpebble_mitm_cpu::{MitmConfig, PathStep, U64BuildHasher, build_frontiers, search_target};
-use slpebble_pebble::{DEFAULT_MAX_SPLITS, canonicalize_pebble_safe, rematerialize_bottleneck};
+use slpebble_pebble::{
+    DEFAULT_MAX_SPLITS, OrderEval, PebbleResult, canonicalize_pebble_safe,
+    eval_tier1a_best_unchecked, eval_tier1a_or_1b_best_unchecked, rematerialize_bottleneck,
+};
 
 use crate::context::{LnsWorkspace, find_one_step_in_context, select_subpool};
 
@@ -54,6 +58,12 @@ pub struct TriwalkConfig {
     pub p_up_end: f64,
     /// Periodic 48-register scheduling check interval (in accepted moves) when `cur_ops <= best`.
     pub schedule_check_every: usize,
+    /// Enable register-aware energy using Bonoron `reg_cost` and bottleneck repair.
+    pub reg_aware: bool,
+    /// Maximum temporary register overflow above `MAX_REGS` permitted during annealing.
+    pub max_overflow: usize,
+    /// Base penalty weight on `reg_cost` inside the combined Metropolis energy.
+    pub lambda_reg: f64,
     /// Deterministic PRNG seed.
     pub seed: u64,
     /// Optional external hard wall-clock deadline.
@@ -70,6 +80,9 @@ impl Default for TriwalkConfig {
             p_up_start: 0.02,
             p_up_end: 0.0005,
             schedule_check_every: 32,
+            reg_aware: true,
+            max_overflow: 3,
+            lambda_reg: 0.03,
             seed: 2026,
             deadline: None,
             cancel: None,
@@ -96,6 +109,12 @@ pub struct TriwalkOutcome {
     pub schedule_checks: usize,
     /// Count of pebbling checks that succeeded within 48 registers.
     pub schedule_feasible: usize,
+    /// Count of accepted transitions moving from `<= 48` registers into `> 48` registers.
+    pub overflow_excursions: usize,
+    /// Count of accepted transitions repairing from `> 48` registers back to `<= 48` registers.
+    pub overflow_repairs: usize,
+    /// Count of strictly valid Tier 2B rematerialization rescues recorded.
+    pub tier2b_rescues: usize,
     /// Minimum live non-root value-set op count observed during the walk (pre-pebbling).
     pub best_vset_ops: usize,
 }
@@ -921,28 +940,195 @@ fn find_bridge_for_w2(
     None
 }
 
+const REG_TIGHT_PEAK_THRESHOLD: usize = 42;
+const REG_TIGHT_OP_THRESHOLD: usize = 90;
+const MAX_STUCK_OVERFLOW_STEPS: usize = 120;
+const SWAP_REG_EVAL_LIMIT: usize = 4;
+
+fn zero_order_eval(peak: usize) -> OrderEval {
+    OrderEval {
+        peak,
+        worst_step: 0,
+        worst_live: Vec::new(),
+        overflow_steps: usize::from(peak > MAX_REGS),
+        near_full_sum: peak.saturating_sub(46),
+        r_step: Vec::new(),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AcceptCtx {
+    max_overflow: usize,
+    lambda_eff: f64,
+    temp: f64,
+    neutral_accept_prob: f64,
+}
+
+#[inline]
+fn lambda_eff(cfg: &TriwalkConfig, prog: f64) -> f64 {
+    if prog > 0.85 {
+        cfg.lambda_reg * (1.0 + 2.0 * (prog - 0.85) / 0.15)
+    } else {
+        cfg.lambda_reg
+    }
+}
+
+#[inline]
+fn combined_energy(ops: usize, reg_cost: usize, lambda: f64) -> f64 {
+    (ops as f64) + lambda * (reg_cost as f64)
+}
+
+#[derive(Clone, Copy)]
+struct RegMetrics<'a> {
+    ops: usize,
+    eval: &'a OrderEval,
+    bits: u64,
+}
+
+#[inline]
+fn accept_reg_transition(
+    old: RegMetrics<'_>,
+    new: RegMetrics<'_>,
+    ctx: AcceptCtx,
+    rng: &mut Xoshiro256PlusPlus,
+) -> (bool, bool) {
+    if new.eval.peak > MAX_REGS + ctx.max_overflow {
+        return (false, false);
+    }
+    let old_rc = old.eval.reg_cost();
+    let new_rc = new.eval.reg_cost();
+    if old_rc == 0 && new_rc == 0 {
+        if new.ops < old.ops {
+            return (true, false);
+        }
+        if new.ops == old.ops {
+            let allow = new.bits <= old.bits
+                || new.eval.peak < old.eval.peak
+                || rng.random_bool(ctx.neutral_accept_prob);
+            return (allow, false);
+        }
+        if new.ops == old.ops + 1 {
+            let prob = (-1.0 / ctx.temp).exp().clamp(0.0, 1.0);
+            return (rng.random_bool(prob), true);
+        }
+        return (false, false);
+    }
+
+    let delta_e = combined_energy(new.ops, new_rc, ctx.lambda_eff)
+        - combined_energy(old.ops, old_rc, ctx.lambda_eff);
+    if delta_e < -1e-9 {
+        return (true, new.ops > old.ops);
+    }
+    if delta_e.abs() <= 1e-9 {
+        let allow = new.eval.peak < old.eval.peak
+            || new_rc < old_rc
+            || (new_rc == old_rc
+                && (new.bits <= old.bits || rng.random_bool(ctx.neutral_accept_prob)));
+        return (allow, new.ops > old.ops);
+    }
+    let prob = (-delta_e / ctx.temp).exp().clamp(0.0, 1.0);
+    (rng.random_bool(prob), new.ops > old.ops || delta_e > 0.0)
+}
+
+fn eval_walk_reg(
+    puzzle: &Puzzle,
+    st: &TriState,
+    bfs: &BfsScratch,
+    max_overflow: usize,
+) -> Option<(OrderEval, Vec<u64>)> {
+    let dag = st.build_value_dag(puzzle, bfs)?;
+    let (_, mut ev) = eval_tier1a_best_unchecked(&dag).ok()?;
+    let ceil = MAX_REGS + max_overflow;
+    if ev.peak > ceil
+        && ev.peak <= ceil + 4
+        && let Ok((_, ev1b)) = eval_tier1a_or_1b_best_unchecked(&dag, 16)
+        && (ev1b.peak, ev1b.overflow_steps, ev1b.reg_cost())
+            < (ev.peak, ev.overflow_steps, ev.reg_cost())
+    {
+        ev = ev1b;
+    }
+    let worst_live_vals: Vec<u64> = ev
+        .worst_live
+        .iter()
+        .map(|&id| dag.nodes[id.index()].val)
+        .collect();
+    Some((ev, worst_live_vals))
+}
+
+struct RegSweepGuard<'a> {
+    puzzle: &'a Puzzle,
+    max_overflow: usize,
+    lambda_eff: f64,
+    cur_eval: OrderEval,
+    cur_worst_vals: Vec<u64>,
+}
+
+struct SweepHit {
+    node: usize,
+    ops: usize,
+    eval_state: Option<(OrderEval, Vec<u64>)>,
+}
+
+struct SwapRegCand {
+    key: (usize, usize, u64),
+    val: u64,
+    eval: OrderEval,
+    worst_vals: Vec<u64>,
+}
+
 fn greedy_one_for_zero_sweep(
     st: &mut TriState,
     base_bfs: &mut BfsScratch,
     trial_bfs: &mut BfsScratch,
     cur_ops: &mut usize,
+    mut reg_guard: Option<&mut RegSweepGuard<'_>>,
 ) -> usize {
     let mut dropped = 0usize;
     loop {
         let rem = st.removable_live_nodes(&base_bfs.live);
-        let mut hit = None;
+        let mut hit: Option<SweepHit> = None;
         for u in rem {
             if let Some(new_ops) = st.forward_bfs(&[u], trial_bfs)
                 && new_ops < *cur_ops
             {
-                hit = Some((u, new_ops));
+                if let Some(ref g) = reg_guard {
+                    let Some((new_ev, new_worst)) =
+                        eval_walk_reg(g.puzzle, st, trial_bfs, g.max_overflow)
+                    else {
+                        continue;
+                    };
+                    if new_ev.peak > MAX_REGS + g.max_overflow {
+                        continue;
+                    }
+                    let old_e = combined_energy(*cur_ops, g.cur_eval.reg_cost(), g.lambda_eff);
+                    let new_e = combined_energy(new_ops, new_ev.reg_cost(), g.lambda_eff);
+                    if new_e > old_e + 1e-9 {
+                        continue;
+                    }
+                    hit = Some(SweepHit {
+                        node: u,
+                        ops: new_ops,
+                        eval_state: Some((new_ev, new_worst)),
+                    });
+                    break;
+                }
+                hit = Some(SweepHit {
+                    node: u,
+                    ops: new_ops,
+                    eval_state: None,
+                });
                 break;
             }
         }
-        if let Some((u, new_ops)) = hit {
-            st.commit_removals_and_prune(&[u], &trial_bfs.live);
-            let verified = st.forward_bfs(&[], base_bfs).unwrap_or(new_ops);
+        if let Some(h) = hit {
+            let live_copy = trial_bfs.live.clone();
+            st.commit_removals_and_prune(&[h.node], &live_copy);
+            let verified = st.forward_bfs(&[], base_bfs).unwrap_or(h.ops);
             *cur_ops = verified;
+            if let (Some(g), Some((new_ev, new_worst))) = (reg_guard.as_deref_mut(), h.eval_state) {
+                g.cur_eval = new_ev;
+                g.cur_worst_vals = new_worst;
+            }
             dropped += 1;
         } else {
             break;
@@ -995,8 +1181,10 @@ struct FeasibleTracker {
     best_feasible: CandidateDag,
     elites: Vec<CandidateDag>,
     seen_hashes: HashSet<u64, U64BuildHasher>,
+    seen_infeasible_hashes: HashSet<u64, U64BuildHasher>,
     schedule_checks: usize,
     schedule_feasible: usize,
+    tier2b_rescues: usize,
 }
 
 fn check_and_record_feasible(
@@ -1015,13 +1203,27 @@ fn check_and_record_feasible(
     let Ok(mut res) = canonicalize_pebble_safe(puzzle, &mut dag) else {
         return false;
     };
+    let mut was_remat = false;
     if !res.is_feasible()
         && dag.op_count() < tracker.best_feasible.program.len()
-        && let Ok((split_dag, split_res)) =
-            rematerialize_bottleneck(puzzle, &dag, None, DEFAULT_MAX_SPLITS)
+        && !tracker.seen_infeasible_hashes.contains(&dag.edge_hash)
     {
-        dag = split_dag;
-        res = split_res;
+        if let Ok((split_dag, split_res)) =
+            rematerialize_bottleneck(puzzle, &dag, None, DEFAULT_MAX_SPLITS)
+        {
+            if matches!(split_res, PebbleResult::Rematerialized { .. }) {
+                was_remat = true;
+                dag = split_dag;
+                res = split_res;
+            } else if split_res.is_feasible() {
+                dag = split_dag;
+                res = split_res;
+            } else {
+                tracker.seen_infeasible_hashes.insert(dag.edge_hash);
+            }
+        } else {
+            tracker.seen_infeasible_hashes.insert(dag.edge_hash);
+        }
     }
     let Some((program, peak_regs)) = res.into_program() else {
         return false;
@@ -1030,6 +1232,9 @@ fn check_and_record_feasible(
         return false;
     }
     tracker.schedule_feasible += 1;
+    if was_remat {
+        tracker.tier2b_rescues += 1;
+    }
     let cand = CandidateDag {
         dag,
         program,
@@ -1310,67 +1515,51 @@ fn try_apply_candidate_steps(
     None
 }
 
-fn compute_rebuild_skip(
+fn target_cone_skip(st: &TriState, base_bfs: &BfsScratch, t_idx: usize) -> Option<Vec<usize>> {
+    let n = st.vals.len();
+    let non_root_targets: Vec<usize> = st
+        .req_targets
+        .iter()
+        .filter_map(|&tv| {
+            st.val_to_idx
+                .get(&tv)
+                .copied()
+                .filter(|&i| i < n && st.alive[i] && !st.is_root[i] && base_bfs.live[i])
+        })
+        .collect();
+    let mut keep_by_other = vec![false; n];
+    let mut stack = Vec::new();
+    for &oi in &non_root_targets {
+        if oi != t_idx {
+            stack.push(oi);
+        }
+    }
+    while let Some(v) = stack.pop() {
+        if keep_by_other[v] || st.is_root[v] {
+            continue;
+        }
+        keep_by_other[v] = true;
+        if let Some(ReachEdge::Op { left, right, .. }) = base_bfs.parent[v] {
+            if !st.is_root[left] && !keep_by_other[left] {
+                stack.push(left);
+            }
+            if right != left && !st.is_root[right] && !keep_by_other[right] {
+                stack.push(right);
+            }
+        }
+    }
+    let skip: Vec<usize> = (0..n)
+        .filter(|&i| st.alive[i] && base_bfs.live[i] && !st.is_root[i] && !keep_by_other[i])
+        .collect();
+    (skip.len() >= 2).then_some(skip)
+}
+
+fn hub_cone_skip(
     st: &TriState,
     base_bfs: &BfsScratch,
-    rng: &mut Xoshiro256PlusPlus,
-) -> Option<(usize, Vec<usize>, Vec<usize>)> {
+    x_idx: usize,
+) -> Option<(Vec<usize>, Vec<usize>)> {
     let n = st.vals.len();
-    let mode_target = rng.random_bool(0.5);
-    if mode_target {
-        // Mode 3a: Target exclusive cone K.
-        let non_root_targets: Vec<usize> = st
-            .req_targets
-            .iter()
-            .filter_map(|&tv| {
-                st.val_to_idx
-                    .get(&tv)
-                    .copied()
-                    .filter(|&i| i < n && st.alive[i] && !st.is_root[i] && base_bfs.live[i])
-            })
-            .collect();
-        if non_root_targets.is_empty() {
-            return None;
-        }
-        let t_idx = non_root_targets[rng.random_range(0..non_root_targets.len())];
-        let mut keep_by_other = vec![false; n];
-        let mut stack = Vec::new();
-        for &oi in &non_root_targets {
-            if oi != t_idx {
-                stack.push(oi);
-            }
-        }
-        while let Some(v) = stack.pop() {
-            if keep_by_other[v] || st.is_root[v] {
-                continue;
-            }
-            keep_by_other[v] = true;
-            if let Some(ReachEdge::Op { left, right, .. }) = base_bfs.parent[v] {
-                if !st.is_root[left] && !keep_by_other[left] {
-                    stack.push(left);
-                }
-                if right != left && !st.is_root[right] && !keep_by_other[right] {
-                    stack.push(right);
-                }
-            }
-        }
-        let skip: Vec<usize> = (0..n)
-            .filter(|&i| st.alive[i] && base_bfs.live[i] && !st.is_root[i] && !keep_by_other[i])
-            .collect();
-        if skip.len() < 2 {
-            return None;
-        }
-        return Some((t_idx, skip.clone(), skip));
-    }
-
-    // Mode 3b: Non-descendant hub private incoming cone K_in(x) U {x}; keep excludes Desc(x).
-    let live_nodes: Vec<usize> = (0..n)
-        .filter(|&i| st.alive[i] && base_bfs.live[i] && !st.is_root[i])
-        .collect();
-    if live_nodes.is_empty() {
-        return None;
-    }
-    let x_idx = live_nodes[rng.random_range(0..live_nodes.len())];
     let mut children = vec![Vec::new(); n];
     for i in 0..n {
         if st.alive[i]
@@ -1397,7 +1586,6 @@ fn compute_rebuild_skip(
             }
         }
     }
-    // Mark nodes needed by any non-root target outside x_idx's subtree (ignoring x_idx's parents).
     let mut needed_outside = vec![false; n];
     let mut ostack: Vec<usize> = (0..n)
         .filter(|&i| st.alive[i] && base_bfs.live[i] && st.is_target[i] && !st.is_root[i])
@@ -1435,11 +1623,105 @@ fn compute_rebuild_skip(
             keep_excl.push(i);
         }
     }
+    Some((skip, keep_excl))
+}
+
+fn compute_bottleneck_rebuild_skip(
+    st: &TriState,
+    base_bfs: &BfsScratch,
+    bottleneck_live: &[usize],
+    rng: &mut Xoshiro256PlusPlus,
+) -> Option<(usize, Vec<usize>, Vec<usize>)> {
+    if bottleneck_live.is_empty() {
+        return compute_rebuild_skip(st, base_bfs, rng);
+    }
+    let n = st.vals.len();
+    let mut has_bn_anc = vec![false; n];
+    for &b in bottleneck_live {
+        if b < n && st.alive[b] && base_bfs.live[b] && !st.is_root[b] {
+            has_bn_anc[b] = true;
+        }
+    }
+    for &v in &base_bfs.queue {
+        if v >= n || st.is_root[v] || !base_bfs.live[v] {
+            continue;
+        }
+        if let Some(ReachEdge::Op { left, right, .. }) = base_bfs.parent[v]
+            && (has_bn_anc[left] || has_bn_anc[right])
+        {
+            has_bn_anc[v] = true;
+        }
+    }
+    let bn_targets: Vec<usize> = st
+        .req_targets
+        .iter()
+        .filter_map(|&tv| {
+            st.val_to_idx.get(&tv).copied().filter(|&i| {
+                i < n && st.alive[i] && !st.is_root[i] && base_bfs.live[i] && has_bn_anc[i]
+            })
+        })
+        .collect();
+    let bn_hubs: Vec<usize> = bottleneck_live
+        .iter()
+        .copied()
+        .filter(|&i| i < n && st.alive[i] && base_bfs.live[i] && !st.is_root[i])
+        .collect();
+
+    if !bn_targets.is_empty() && (bn_hubs.is_empty() || rng.random_bool(0.5)) {
+        let t_idx = bn_targets[rng.random_range(0..bn_targets.len())];
+        if let Some(skip) = target_cone_skip(st, base_bfs, t_idx) {
+            return Some((t_idx, skip.clone(), skip));
+        }
+    }
+    if !bn_hubs.is_empty() {
+        let x_idx = bn_hubs[rng.random_range(0..bn_hubs.len())];
+        if let Some((skip, keep_excl)) = hub_cone_skip(st, base_bfs, x_idx) {
+            return Some((x_idx, skip, keep_excl));
+        }
+    }
+    compute_rebuild_skip(st, base_bfs, rng)
+}
+
+fn compute_rebuild_skip(
+    st: &TriState,
+    base_bfs: &BfsScratch,
+    rng: &mut Xoshiro256PlusPlus,
+) -> Option<(usize, Vec<usize>, Vec<usize>)> {
+    let n = st.vals.len();
+    let mode_target = rng.random_bool(0.5);
+    if mode_target {
+        let non_root_targets: Vec<usize> = st
+            .req_targets
+            .iter()
+            .filter_map(|&tv| {
+                st.val_to_idx
+                    .get(&tv)
+                    .copied()
+                    .filter(|&i| i < n && st.alive[i] && !st.is_root[i] && base_bfs.live[i])
+            })
+            .collect();
+        if non_root_targets.is_empty() {
+            return None;
+        }
+        let t_idx = non_root_targets[rng.random_range(0..non_root_targets.len())];
+        let skip = target_cone_skip(st, base_bfs, t_idx)?;
+        return Some((t_idx, skip.clone(), skip));
+    }
+
+    let live_nodes: Vec<usize> = (0..n)
+        .filter(|&i| st.alive[i] && base_bfs.live[i] && !st.is_root[i])
+        .collect();
+    if live_nodes.is_empty() {
+        return None;
+    }
+    let x_idx = live_nodes[rng.random_range(0..live_nodes.len())];
+    let (skip, keep_excl) = hub_cone_skip(st, base_bfs, x_idx)?;
     Some((x_idx, skip, keep_excl))
 }
 
 /// Runs value-set triple simulated annealing (`triwalk`) starting from `initial`,
 /// optionally invoking `hook` for accelerated deep-rebuild candidates.
+#[allow(clippy::too_many_lines)]
 pub fn run_triwalk(
     puzzle: &Puzzle,
     initial: &CandidateDag,
@@ -1454,8 +1736,10 @@ pub fn run_triwalk(
         best_feasible: initial.clone(),
         elites: vec![initial.clone()],
         seen_hashes,
+        seen_infeasible_hashes: HashSet::with_capacity_and_hasher(16, U64BuildHasher::default()),
         schedule_checks: 0,
         schedule_feasible: 0,
+        tier2b_rescues: 0,
     };
 
     let req = puzzle.required_targets();
@@ -1469,6 +1753,9 @@ pub fn run_triwalk(
             uphill_accepted: 0,
             schedule_checks: 0,
             schedule_feasible: 0,
+            overflow_excursions: 0,
+            overflow_repairs: 0,
+            tier2b_rescues: 0,
             best_vset_ops: initial.dag.op_count(),
         };
     }
@@ -1486,11 +1773,23 @@ pub fn run_triwalk(
             uphill_accepted: 0,
             schedule_checks: 0,
             schedule_feasible: 0,
+            overflow_excursions: 0,
+            overflow_repairs: 0,
+            tier2b_rescues: 0,
             best_vset_ops: initial.dag.op_count(),
         };
     };
     st.commit_removals_and_prune(&[], &base_bfs.live.clone());
     cur_ops = st.forward_bfs(&[], &mut base_bfs).unwrap_or(cur_ops);
+
+    let (mut cur_eval, mut cur_worst_vals) = if cfg.reg_aware {
+        eval_walk_reg(puzzle, &st, &base_bfs, cfg.max_overflow)
+            .unwrap_or_else(|| (zero_order_eval(usize::from(initial.peak_regs)), Vec::new()))
+    } else {
+        (zero_order_eval(usize::from(initial.peak_regs)), Vec::new())
+    };
+    let mut reg_tight = cfg.reg_aware
+        && (cur_eval.peak >= REG_TIGHT_PEAK_THRESHOLD || cur_ops >= REG_TIGHT_OP_THRESHOLD);
 
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(cfg.seed);
     let start = Instant::now();
@@ -1504,12 +1803,37 @@ pub fn run_triwalk(
     let mut steps_attempted = 0usize;
     let mut moves_accepted = 0usize;
     let mut uphill_accepted = 0usize;
+    let mut overflow_excursions = 0usize;
+    let mut overflow_repairs = 0usize;
     let mut best_vset_ops = cur_ops;
     let mut best_vset_state: Option<(TriState, BfsScratch)> = None;
+    let mut best_tight_state: Option<((usize, usize, usize), TriState, BfsScratch)> = None;
     let mut accepted_since_check = 0usize;
+    let mut accepted_since_reg_refresh = 0usize;
+    let mut steps_in_overflow = 0usize;
+    let mut best_overflow_key: Option<(usize, usize)> = None;
 
-    let dropped_init =
-        greedy_one_for_zero_sweep(&mut st, &mut base_bfs, &mut trial_bfs, &mut cur_ops);
+    let dropped_init = if reg_tight {
+        let mut guard = RegSweepGuard {
+            puzzle,
+            max_overflow: cfg.max_overflow,
+            lambda_eff: cfg.lambda_reg,
+            cur_eval: cur_eval.clone(),
+            cur_worst_vals: cur_worst_vals.clone(),
+        };
+        let d = greedy_one_for_zero_sweep(
+            &mut st,
+            &mut base_bfs,
+            &mut trial_bfs,
+            &mut cur_ops,
+            Some(&mut guard),
+        );
+        cur_eval = guard.cur_eval;
+        cur_worst_vals = guard.cur_worst_vals;
+        d
+    } else {
+        greedy_one_for_zero_sweep(&mut st, &mut base_bfs, &mut trial_bfs, &mut cur_ops, None)
+    };
     if dropped_init > 0 {
         moves_accepted += dropped_init;
         accepted_since_check += dropped_init;
@@ -1545,6 +1869,55 @@ pub fn run_triwalk(
         let prog_step = (step as f64) / (max_steps as f64);
         let prog = prog_time.max(prog_step).clamp(0.0, 1.0);
         let p_up = (cfg.p_up_start * ratio.powf(prog)).clamp(0.0, 1.0);
+        let lam = lambda_eff(cfg, prog);
+        let temp = 1.0 / (-p_up.clamp(1e-9, 0.999_999).ln());
+
+        let in_overflow = cfg.reg_aware && cur_eval.peak > MAX_REGS;
+        let mut bottleneck_live: Vec<usize> = Vec::new();
+        let mut bottleneck_removable: Vec<usize> = Vec::new();
+        if in_overflow {
+            for &bv in &cur_worst_vals {
+                if let Some(&bi) = st.val_to_idx.get(&bv)
+                    && bi < st.vals.len()
+                    && st.alive[bi]
+                    && base_bfs.live[bi]
+                    && !st.is_root[bi]
+                {
+                    bottleneck_live.push(bi);
+                    if !st.is_target[bi] {
+                        bottleneck_removable.push(bi);
+                    }
+                }
+            }
+            let cur_ov_key = (cur_eval.peak, cur_eval.reg_cost());
+            if best_overflow_key.is_none_or(|bk| cur_ov_key < bk) {
+                best_overflow_key = Some(cur_ov_key);
+                steps_in_overflow = 0;
+            } else {
+                steps_in_overflow += 1;
+            }
+            if steps_in_overflow >= MAX_STUCK_OVERFLOW_STEPS {
+                st = TriState::from_dag(puzzle, &tracker.best_feasible.dag);
+                if let Some(ops) = st.forward_bfs(&[], &mut base_bfs) {
+                    let live_copy = base_bfs.live.clone();
+                    st.commit_removals_and_prune(&[], &live_copy);
+                    cur_ops = st.forward_bfs(&[], &mut base_bfs).unwrap_or(ops);
+                }
+                if let Some((ev, wv)) = eval_walk_reg(puzzle, &st, &base_bfs, cfg.max_overflow) {
+                    cur_eval = ev;
+                    cur_worst_vals = wv;
+                } else {
+                    cur_eval = zero_order_eval(usize::from(tracker.best_feasible.peak_regs));
+                    cur_worst_vals.clear();
+                }
+                steps_in_overflow = 0;
+                best_overflow_key = None;
+                continue;
+            }
+        } else {
+            steps_in_overflow = 0;
+            best_overflow_key = None;
+        }
 
         steps_attempted += 1;
         steps_since_improve += 1;
@@ -1554,25 +1927,82 @@ pub fn run_triwalk(
         let mut was_uphill = false;
         let mut dropped = false;
         let old_ops = cur_ops;
+        let old_peak = cur_eval.peak;
         let old_bits = st.live_bit_sum(&base_bfs.live);
 
-        if roll < 40 {
-            // Move 1: Swap (1-for-0 / 1-for-1).
+        let (swap_end, bridge_end, use_bn_rebuild) = if in_overflow {
+            (30u8, 45u8, (45..75).contains(&roll))
+        } else {
+            (40u8, 60u8, false)
+        };
+
+        let pick_removable = |rng: &mut Xoshiro256PlusPlus| -> Option<usize> {
+            if in_overflow && !bottleneck_removable.is_empty() && rng.random_bool(0.75) {
+                return Some(bottleneck_removable[rng.random_range(0..bottleneck_removable.len())]);
+            }
             let rem = st.removable_live_nodes(&base_bfs.live);
-            if !rem.is_empty() {
-                let u = rem[rng.random_range(0..rem.len())];
+            if rem.is_empty() {
+                None
+            } else {
+                Some(rem[rng.random_range(0..rem.len())])
+            }
+        };
+
+        if roll < swap_end {
+            // Move 1: Swap (1-for-0 / 1-for-1).
+            if let Some(u) = pick_removable(&mut rng) {
+                let ctx = AcceptCtx {
+                    max_overflow: cfg.max_overflow,
+                    lambda_eff: lam,
+                    temp,
+                    neutral_accept_prob: 0.35,
+                };
                 if let Some(new_ops) = st.forward_bfs(&[u], &mut trial_bfs) {
-                    let live_copy = trial_bfs.live.clone();
-                    st.commit_removals_and_prune(&[u], &live_copy);
-                    cur_ops = st.forward_bfs(&[], &mut base_bfs).unwrap_or(new_ops);
-                    accepted = true;
-                    dropped = cur_ops < old_ops;
+                    if reg_tight {
+                        if new_ops <= old_ops + 1
+                            && let Some((new_ev, new_worst)) =
+                                eval_walk_reg(puzzle, &st, &trial_bfs, cfg.max_overflow)
+                        {
+                            let nb = st.live_bit_sum(&trial_bfs.live);
+                            let (allow, up) = accept_reg_transition(
+                                RegMetrics {
+                                    ops: old_ops,
+                                    eval: &cur_eval,
+                                    bits: old_bits,
+                                },
+                                RegMetrics {
+                                    ops: new_ops,
+                                    eval: &new_ev,
+                                    bits: nb,
+                                },
+                                ctx,
+                                &mut rng,
+                            );
+                            if allow {
+                                let live_copy = trial_bfs.live.clone();
+                                st.commit_removals_and_prune(&[u], &live_copy);
+                                cur_ops = st.forward_bfs(&[], &mut base_bfs).unwrap_or(new_ops);
+                                cur_eval = new_ev;
+                                cur_worst_vals = new_worst;
+                                accepted = true;
+                                was_uphill = up;
+                                dropped = cur_ops < old_ops;
+                            }
+                        }
+                    } else {
+                        let live_copy = trial_bfs.live.clone();
+                        st.commit_removals_and_prune(&[u], &live_copy);
+                        cur_ops = st.forward_bfs(&[], &mut base_bfs).unwrap_or(new_ops);
+                        accepted = true;
+                        dropped = cur_ops < old_ops;
+                    }
                 } else {
                     let frontier = compute_frontier_for_removed(&st, u, &base_bfs, &trial_bfs);
                     let r_vals = st.reached_values(&trial_bfs.reached);
                     let r_set: HashSet<u64, U64BuildHasher> = r_vals.iter().copied().collect();
                     let votes = collect_b1_votes(&frontier, &r_vals, &r_set, vl, 24);
                     let mut best_neutral: Option<(u64, u64)> = None;
+                    let mut neutral_reg_cands: Vec<(u64, u64)> = Vec::new();
                     for w in votes {
                         if !is_in_e1(w, &r_vals, &r_set, vl) {
                             continue;
@@ -1582,51 +2012,225 @@ pub fn run_triwalk(
                         };
                         if let Some(new_ops) = st.forward_bfs(&[u], &mut trial_bfs) {
                             if new_ops < old_ops {
-                                let live_copy = trial_bfs.live.clone();
-                                st.commit_removals_and_prune(&[u], &live_copy);
-                                cur_ops = st.forward_bfs(&[], &mut base_bfs).unwrap_or(new_ops);
-                                accepted = true;
-                                dropped = true;
-                                break;
-                            }
-                            if new_ops == old_ops {
+                                if reg_tight {
+                                    if let Some((new_ev, new_worst)) =
+                                        eval_walk_reg(puzzle, &st, &trial_bfs, cfg.max_overflow)
+                                    {
+                                        let nb = st.live_bit_sum(&trial_bfs.live);
+                                        let (allow, up) = accept_reg_transition(
+                                            RegMetrics {
+                                                ops: old_ops,
+                                                eval: &cur_eval,
+                                                bits: old_bits,
+                                            },
+                                            RegMetrics {
+                                                ops: new_ops,
+                                                eval: &new_ev,
+                                                bits: nb,
+                                            },
+                                            ctx,
+                                            &mut rng,
+                                        );
+                                        if allow {
+                                            let live_copy = trial_bfs.live.clone();
+                                            st.commit_removals_and_prune(&[u], &live_copy);
+                                            cur_ops = st
+                                                .forward_bfs(&[], &mut base_bfs)
+                                                .unwrap_or(new_ops);
+                                            cur_eval = new_ev;
+                                            cur_worst_vals = new_worst;
+                                            accepted = true;
+                                            was_uphill = up;
+                                            dropped = cur_ops < old_ops;
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    let live_copy = trial_bfs.live.clone();
+                                    st.commit_removals_and_prune(&[u], &live_copy);
+                                    cur_ops = st.forward_bfs(&[], &mut base_bfs).unwrap_or(new_ops);
+                                    accepted = true;
+                                    dropped = true;
+                                    break;
+                                }
+                            } else if new_ops == old_ops {
                                 let nb = st.live_bit_sum(&trial_bfs.live);
-                                if best_neutral.is_none_or(|(_, bb)| nb < bb) {
+                                if reg_tight && in_overflow {
+                                    neutral_reg_cands.push((nb, w));
+                                } else if best_neutral.is_none_or(|(_, bb)| nb < bb) {
                                     best_neutral = Some((w, nb));
                                 }
                             }
                         }
                         st.rollback_trial(undo);
                     }
-                    if !accepted
+                    if !accepted && reg_tight && in_overflow && !neutral_reg_cands.is_empty() {
+                        neutral_reg_cands.sort_unstable_by_key(|&(nb, _)| nb);
+                        neutral_reg_cands.truncate(SWAP_REG_EVAL_LIMIT);
+                        let mut best_reg_cand: Option<SwapRegCand> = None;
+                        for (nb, w) in neutral_reg_cands {
+                            let Some(undo) = st.insert_val_trial(w) else {
+                                continue;
+                            };
+                            if let Some(new_ops) = st.forward_bfs(&[u], &mut trial_bfs)
+                                && new_ops <= old_ops
+                                && let Some((new_ev, new_worst)) =
+                                    eval_walk_reg(puzzle, &st, &trial_bfs, cfg.max_overflow)
+                                && new_ev.peak <= MAX_REGS + cfg.max_overflow
+                            {
+                                let key = (new_ev.peak, new_ev.reg_cost(), nb);
+                                if best_reg_cand.as_ref().is_none_or(|b| key < b.key) {
+                                    best_reg_cand = Some(SwapRegCand {
+                                        key,
+                                        val: w,
+                                        eval: new_ev,
+                                        worst_vals: new_worst,
+                                    });
+                                }
+                            }
+                            st.rollback_trial(undo);
+                        }
+                        if let Some(bc) = best_reg_cand {
+                            let nb = bc.key.2;
+                            let improves_reg = (bc.eval.peak, bc.eval.reg_cost())
+                                < (cur_eval.peak, cur_eval.reg_cost());
+                            let (allow, up) = if improves_reg {
+                                (true, false)
+                            } else {
+                                accept_reg_transition(
+                                    RegMetrics {
+                                        ops: old_ops,
+                                        eval: &cur_eval,
+                                        bits: old_bits,
+                                    },
+                                    RegMetrics {
+                                        ops: old_ops,
+                                        eval: &bc.eval,
+                                        bits: nb,
+                                    },
+                                    ctx,
+                                    &mut rng,
+                                )
+                            };
+                            if allow && let Some(undo) = st.insert_val_trial(bc.val) {
+                                if let Some(new_ops) = st.forward_bfs(&[u], &mut trial_bfs)
+                                    && new_ops <= old_ops
+                                {
+                                    let live_copy = trial_bfs.live.clone();
+                                    st.commit_removals_and_prune(&[u], &live_copy);
+                                    cur_ops = st.forward_bfs(&[], &mut base_bfs).unwrap_or(new_ops);
+                                    cur_eval = bc.eval;
+                                    cur_worst_vals = bc.worst_vals;
+                                    accepted = true;
+                                    was_uphill = up;
+                                    dropped = cur_ops < old_ops;
+                                } else {
+                                    st.rollback_trial(undo);
+                                }
+                            }
+                        }
+                    } else if !accepted
                         && let Some((w, nb)) = best_neutral
-                        && (nb <= old_bits || rng.random_bool(0.35))
+                        && (reg_tight || nb <= old_bits || rng.random_bool(0.35))
                         && let Some(undo) = st.insert_val_trial(w)
                     {
                         if let Some(new_ops) = st.forward_bfs(&[u], &mut trial_bfs)
                             && new_ops <= old_ops
                         {
-                            let live_copy = trial_bfs.live.clone();
-                            st.commit_removals_and_prune(&[u], &live_copy);
-                            cur_ops = st.forward_bfs(&[], &mut base_bfs).unwrap_or(new_ops);
-                            accepted = true;
+                            if reg_tight {
+                                if let Some((new_ev, new_worst)) =
+                                    eval_walk_reg(puzzle, &st, &trial_bfs, cfg.max_overflow)
+                                {
+                                    let (allow, up) = accept_reg_transition(
+                                        RegMetrics {
+                                            ops: old_ops,
+                                            eval: &cur_eval,
+                                            bits: old_bits,
+                                        },
+                                        RegMetrics {
+                                            ops: new_ops,
+                                            eval: &new_ev,
+                                            bits: nb,
+                                        },
+                                        ctx,
+                                        &mut rng,
+                                    );
+                                    if allow {
+                                        let live_copy = trial_bfs.live.clone();
+                                        st.commit_removals_and_prune(&[u], &live_copy);
+                                        cur_ops =
+                                            st.forward_bfs(&[], &mut base_bfs).unwrap_or(new_ops);
+                                        cur_eval = new_ev;
+                                        cur_worst_vals = new_worst;
+                                        accepted = true;
+                                        was_uphill = up;
+                                        dropped = cur_ops < old_ops;
+                                    } else {
+                                        st.rollback_trial(undo);
+                                    }
+                                } else {
+                                    st.rollback_trial(undo);
+                                }
+                            } else {
+                                let live_copy = trial_bfs.live.clone();
+                                st.commit_removals_and_prune(&[u], &live_copy);
+                                cur_ops = st.forward_bfs(&[], &mut base_bfs).unwrap_or(new_ops);
+                                accepted = true;
+                            }
                         } else {
                             st.rollback_trial(undo);
                         }
                     }
                 }
             }
-        } else if roll < 60 {
-            // Move 2: Bridge Swap (1-for-2, uphill annealing allowed with p_up).
-            let rem = st.removable_live_nodes(&base_bfs.live);
-            if !rem.is_empty() {
-                let u = rem[rng.random_range(0..rem.len())];
+        } else if roll < bridge_end {
+            // Move 2: Bridge Swap (1-for-2, uphill annealing allowed with p_up / reg_cost).
+            if let Some(u) = pick_removable(&mut rng) {
+                let ctx = AcceptCtx {
+                    max_overflow: cfg.max_overflow,
+                    lambda_eff: lam,
+                    temp,
+                    neutral_accept_prob: 1.0,
+                };
                 if let Some(new_ops) = st.forward_bfs(&[u], &mut trial_bfs) {
-                    let live_copy = trial_bfs.live.clone();
-                    st.commit_removals_and_prune(&[u], &live_copy);
-                    cur_ops = st.forward_bfs(&[], &mut base_bfs).unwrap_or(new_ops);
-                    accepted = true;
-                    dropped = cur_ops < old_ops;
+                    if reg_tight {
+                        if new_ops <= old_ops + 1
+                            && let Some((new_ev, new_worst)) =
+                                eval_walk_reg(puzzle, &st, &trial_bfs, cfg.max_overflow)
+                        {
+                            let nb = st.live_bit_sum(&trial_bfs.live);
+                            let (allow, up) = accept_reg_transition(
+                                RegMetrics {
+                                    ops: old_ops,
+                                    eval: &cur_eval,
+                                    bits: old_bits,
+                                },
+                                RegMetrics {
+                                    ops: new_ops,
+                                    eval: &new_ev,
+                                    bits: nb,
+                                },
+                                ctx,
+                                &mut rng,
+                            );
+                            if allow {
+                                let live_copy = trial_bfs.live.clone();
+                                st.commit_removals_and_prune(&[u], &live_copy);
+                                cur_ops = st.forward_bfs(&[], &mut base_bfs).unwrap_or(new_ops);
+                                cur_eval = new_ev;
+                                cur_worst_vals = new_worst;
+                                accepted = true;
+                                was_uphill = up;
+                                dropped = cur_ops < old_ops;
+                            }
+                        }
+                    } else {
+                        let live_copy = trial_bfs.live.clone();
+                        st.commit_removals_and_prune(&[u], &live_copy);
+                        cur_ops = st.forward_bfs(&[], &mut base_bfs).unwrap_or(new_ops);
+                        accepted = true;
+                        dropped = cur_ops < old_ops;
+                    }
                 } else {
                     let frontier = compute_frontier_for_removed(&st, u, &base_bfs, &trial_bfs);
                     let r_vals = st.reached_values(&trial_bfs.reached);
@@ -1642,10 +2246,38 @@ pub fn run_triwalk(
                             let u1 = st.insert_val_trial(w1);
                             let u2 = st.insert_val_trial(w2);
                             let mut commit = false;
-                            if let Some(new_ops) = st.forward_bfs(&[u], &mut trial_bfs) {
-                                if new_ops <= old_ops {
+                            let mut commit_eval: Option<(OrderEval, Vec<u64>)> = None;
+                            if let Some(new_ops) = st.forward_bfs(&[u], &mut trial_bfs)
+                                && new_ops <= old_ops + 1
+                            {
+                                if reg_tight {
+                                    if let Some((new_ev, new_worst)) =
+                                        eval_walk_reg(puzzle, &st, &trial_bfs, cfg.max_overflow)
+                                    {
+                                        let nb = st.live_bit_sum(&trial_bfs.live);
+                                        let (allow, up) = accept_reg_transition(
+                                            RegMetrics {
+                                                ops: old_ops,
+                                                eval: &cur_eval,
+                                                bits: old_bits,
+                                            },
+                                            RegMetrics {
+                                                ops: new_ops,
+                                                eval: &new_ev,
+                                                bits: nb,
+                                            },
+                                            ctx,
+                                            &mut rng,
+                                        );
+                                        if allow {
+                                            commit = true;
+                                            was_uphill = up;
+                                            commit_eval = Some((new_ev, new_worst));
+                                        }
+                                    }
+                                } else if new_ops <= old_ops {
                                     commit = true;
-                                } else if new_ops == old_ops + 1 && rng.random_bool(p_up) {
+                                } else if rng.random_bool(p_up) {
                                     commit = true;
                                     was_uphill = true;
                                 }
@@ -1654,6 +2286,10 @@ pub fn run_triwalk(
                                 let live_copy = trial_bfs.live.clone();
                                 st.commit_removals_and_prune(&[u], &live_copy);
                                 cur_ops = st.forward_bfs(&[], &mut base_bfs).unwrap_or(old_ops);
+                                if let Some((new_ev, new_worst)) = commit_eval {
+                                    cur_eval = new_ev;
+                                    cur_worst_vals = new_worst;
+                                }
                                 accepted = true;
                                 dropped = cur_ops < old_ops;
                                 break;
@@ -1671,15 +2307,23 @@ pub fn run_triwalk(
                     }
                 }
             }
-        } else if let Some((x_idx, skip, keep_excl)) =
+        } else if let Some((x_idx, skip, keep_excl)) = if use_bn_rebuild {
+            compute_bottleneck_rebuild_skip(&st, &base_bfs, &bottleneck_live, &mut rng)
+        } else {
             compute_rebuild_skip(&st, &base_bfs, &mut rng)
-        {
+        } {
             // Move 3: Rebuild (k-to-m) via Mode 3a target cone or Mode 3b hub private cone.
             let target_x = st.vals[x_idx];
             let k = skip.len();
             let max_rebuild = k + 1;
             let v_keep = st.live_values_except(&keep_excl, &base_bfs.live);
             let v_set: HashSet<u64, U64BuildHasher> = v_keep.iter().copied().collect();
+            let ctx = AcceptCtx {
+                max_overflow: cfg.max_overflow,
+                lambda_eff: lam,
+                temp,
+                neutral_accept_prob: 1.0,
+            };
 
             let mut step_cands: Vec<Vec<PathStep>> =
                 qr_rebuild_candidates(target_x, &v_keep, &v_set, vl, max_rebuild);
@@ -1735,18 +2379,47 @@ pub fn run_triwalk(
                     &mut trial_bfs,
                     old_ops + 1,
                 ) {
-                    let allow = if new_ops <= old_ops {
-                        true
+                    let mut allow = false;
+                    let mut commit_eval: Option<(OrderEval, Vec<u64>)> = None;
+                    if reg_tight {
+                        if let Some((new_ev, new_worst)) =
+                            eval_walk_reg(puzzle, &st, &trial_bfs, cfg.max_overflow)
+                        {
+                            let nb = st.live_bit_sum(&trial_bfs.live);
+                            let (ok, up) = accept_reg_transition(
+                                RegMetrics {
+                                    ops: old_ops,
+                                    eval: &cur_eval,
+                                    bits: old_bits,
+                                },
+                                RegMetrics {
+                                    ops: new_ops,
+                                    eval: &new_ev,
+                                    bits: nb,
+                                },
+                                ctx,
+                                &mut rng,
+                            );
+                            if ok {
+                                allow = true;
+                                was_uphill = up;
+                                commit_eval = Some((new_ev, new_worst));
+                            }
+                        }
+                    } else if new_ops <= old_ops {
+                        allow = true;
                     } else if new_ops == old_ops + 1 && rng.random_bool(p_up) {
                         was_uphill = true;
-                        true
-                    } else {
-                        false
-                    };
+                        allow = true;
+                    }
                     if allow {
                         let live_copy = trial_bfs.live.clone();
                         st.commit_removals_and_prune(&skip, &live_copy);
                         cur_ops = st.forward_bfs(&[], &mut base_bfs).unwrap_or(new_ops);
+                        if let Some((new_ev, new_worst)) = commit_eval {
+                            cur_eval = new_ev;
+                            cur_worst_vals = new_worst;
+                        }
                         accepted = true;
                         dropped = cur_ops < old_ops;
                         break;
@@ -1759,25 +2432,92 @@ pub fn run_triwalk(
         }
 
         if accepted {
+            if cfg.reg_aware && !reg_tight {
+                accepted_since_reg_refresh += 1;
+                if (accepted_since_reg_refresh >= 4 || cur_ops < best_vset_ops)
+                    && let Some((ev, wv)) = eval_walk_reg(puzzle, &st, &base_bfs, cfg.max_overflow)
+                {
+                    cur_eval = ev;
+                    cur_worst_vals = wv;
+                    accepted_since_reg_refresh = 0;
+                    if cur_eval.peak >= REG_TIGHT_PEAK_THRESHOLD
+                        || cur_ops >= REG_TIGHT_OP_THRESHOLD
+                    {
+                        reg_tight = true;
+                    }
+                }
+            }
             moves_accepted += 1;
             accepted_since_check += 1;
             if was_uphill {
                 uphill_accepted += 1;
             }
             if dropped {
-                let extra =
-                    greedy_one_for_zero_sweep(&mut st, &mut base_bfs, &mut trial_bfs, &mut cur_ops);
+                let extra = if reg_tight {
+                    let mut guard = RegSweepGuard {
+                        puzzle,
+                        max_overflow: cfg.max_overflow,
+                        lambda_eff: lam,
+                        cur_eval: cur_eval.clone(),
+                        cur_worst_vals: cur_worst_vals.clone(),
+                    };
+                    let d = greedy_one_for_zero_sweep(
+                        &mut st,
+                        &mut base_bfs,
+                        &mut trial_bfs,
+                        &mut cur_ops,
+                        Some(&mut guard),
+                    );
+                    cur_eval = guard.cur_eval;
+                    cur_worst_vals = guard.cur_worst_vals;
+                    d
+                } else {
+                    greedy_one_for_zero_sweep(
+                        &mut st,
+                        &mut base_bfs,
+                        &mut trial_bfs,
+                        &mut cur_ops,
+                        None,
+                    )
+                };
                 moves_accepted += extra;
                 accepted_since_check += extra;
+            }
+            if cfg.reg_aware {
+                if old_peak <= MAX_REGS && cur_eval.peak > MAX_REGS {
+                    overflow_excursions += 1;
+                } else if old_peak > MAX_REGS && cur_eval.peak <= MAX_REGS {
+                    overflow_repairs += 1;
+                }
             }
             if cur_ops < best_vset_ops {
                 best_vset_ops = cur_ops;
                 best_vset_state = Some((st.clone(), base_bfs.clone()));
                 steps_since_improve = 0;
             }
-            let force_check = cur_ops < tracker.best_feasible.program.len();
-            let periodic_check = accepted_since_check >= check_every
-                && cur_ops <= tracker.best_feasible.program.len();
+            if cfg.reg_aware && cur_eval.peak <= MAX_REGS + 2 {
+                let tkey = (cur_ops, cur_eval.peak, cur_eval.reg_cost());
+                if best_tight_state
+                    .as_ref()
+                    .is_none_or(|(bk, _, _)| tkey < *bk)
+                {
+                    best_tight_state = Some((tkey, st.clone(), base_bfs.clone()));
+                }
+            }
+            let best_len = tracker.best_feasible.program.len();
+            let (force_check, periodic_check) = if cfg.reg_aware {
+                let f = (cur_ops < best_len && cur_eval.peak <= MAX_REGS + 2)
+                    || (cur_ops + 2 < best_len && cur_eval.peak <= MAX_REGS + cfg.max_overflow);
+                let p = accepted_since_check >= check_every
+                    && cur_ops <= best_len
+                    && cur_eval.peak <= MAX_REGS + 2;
+                (f, p)
+            } else {
+                (
+                    cur_ops < best_len,
+                    accepted_since_check >= check_every && cur_ops <= best_len,
+                )
+            };
             if force_check || periodic_check {
                 accepted_since_check = 0;
                 let _ = check_and_record_feasible(puzzle, &st, &base_bfs, &mut tracker);
@@ -1785,9 +2525,12 @@ pub fn run_triwalk(
         }
     }
 
-    // Final feasibility check on the lowest value-set op state observed.
+    // Final feasibility check on the shortest overall and tight-register states observed.
     if let Some((ref bst, ref bbfs)) = best_vset_state {
         let _ = check_and_record_feasible(puzzle, bst, bbfs, &mut tracker);
+    }
+    if let Some((_, ref tst, ref tbfs)) = best_tight_state {
+        let _ = check_and_record_feasible(puzzle, tst, tbfs, &mut tracker);
     }
 
     let initial_key = (
@@ -1809,6 +2552,115 @@ pub fn run_triwalk(
         uphill_accepted,
         schedule_checks: tracker.schedule_checks,
         schedule_feasible: tracker.schedule_feasible,
+        overflow_excursions,
+        overflow_repairs,
+        tier2b_rescues: tracker.tier2b_rescues,
         best_vset_ops,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accept_reg_transition_enforces_ceiling_and_guides_repair() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
+        let ctx_zero = AcceptCtx {
+            max_overflow: 0,
+            lambda_eff: 0.03,
+            temp: 1.0,
+            neutral_accept_prob: 1.0,
+        };
+        let ev48 = zero_order_eval(48);
+        let ev49 = zero_order_eval(49);
+        assert_eq!(
+            accept_reg_transition(
+                RegMetrics {
+                    ops: 100,
+                    eval: &ev48,
+                    bits: 500
+                },
+                RegMetrics {
+                    ops: 99,
+                    eval: &ev49,
+                    bits: 490
+                },
+                ctx_zero,
+                &mut rng
+            ),
+            (false, false)
+        );
+
+        let ctx_ov3 = AcceptCtx {
+            max_overflow: 3,
+            lambda_eff: 0.03,
+            temp: 0.25,
+            neutral_accept_prob: 1.0,
+        };
+        let ev52 = zero_order_eval(52);
+        assert_eq!(
+            accept_reg_transition(
+                RegMetrics {
+                    ops: 100,
+                    eval: &ev48,
+                    bits: 500
+                },
+                RegMetrics {
+                    ops: 95,
+                    eval: &ev52,
+                    bits: 400
+                },
+                ctx_ov3,
+                &mut rng
+            ),
+            (false, false)
+        );
+
+        // Repairing 49 -> 48 at equal ops strictly lowers combined energy and is accepted deterministically.
+        assert!(
+            accept_reg_transition(
+                RegMetrics {
+                    ops: 100,
+                    eval: &ev49,
+                    bits: 500
+                },
+                RegMetrics {
+                    ops: 100,
+                    eval: &ev48,
+                    bits: 510
+                },
+                ctx_ov3,
+                &mut rng
+            )
+            .0
+        );
+
+        // Dropping peak 49 -> 48 with a strong reg_cost reduction accepts +0 ops or even +1 ops at high lambda.
+        let mut high_ev49 = zero_order_eval(49);
+        high_ev49.near_full_sum = 40;
+        let ctx_high = AcceptCtx {
+            max_overflow: 3,
+            lambda_eff: 0.09,
+            temp: 0.05,
+            neutral_accept_prob: 0.0,
+        };
+        // energy(100, 56, 0.09) = 105.04 > energy(101, 0, 0.09) = 101.00
+        let (ok, up) = accept_reg_transition(
+            RegMetrics {
+                ops: 100,
+                eval: &high_ev49,
+                bits: 500,
+            },
+            RegMetrics {
+                ops: 101,
+                eval: &ev48,
+                bits: 500,
+            },
+            ctx_high,
+            &mut rng,
+        );
+        assert!(ok);
+        assert!(up);
     }
 }

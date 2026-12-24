@@ -1039,6 +1039,12 @@ pub struct TriwalkPartitionConfig {
     pub enable_deep_rebuild: bool,
     /// Prefer CUDA deep-rebuild kernels when compiled with `--features cuda`.
     pub use_cuda: bool,
+    /// Enable register-aware energy (`reg_cost`) and bottleneck repair inside `triwalk`.
+    pub reg_aware: bool,
+    /// Maximum temporary register overflow above 48 permitted inside `triwalk`.
+    pub max_overflow: usize,
+    /// Base penalty weight on `reg_cost` inside `triwalk`.
+    pub lambda_reg: f64,
     /// Skip puzzles whose incumbent op count is strictly below `min_ops`.
     pub min_ops: usize,
 }
@@ -1056,6 +1062,9 @@ impl Default for TriwalkPartitionConfig {
             enable_mc_split: true,
             enable_deep_rebuild: true,
             use_cuda: false,
+            reg_aware: true,
+            max_overflow: 3,
+            lambda_reg: 0.03,
             min_ops: 0,
         }
     }
@@ -1088,6 +1097,12 @@ pub struct TriwalkRunSummary {
     pub checks_ge150: usize,
     /// Feasible 48-register schedule checks across `>= 150`-op incumbents.
     pub feasible_ge150: usize,
+    /// Accepted transitions moving from `<= 48` registers into `> 48` registers.
+    pub overflow_excursions: usize,
+    /// Accepted transitions repairing from `> 48` registers back to `<= 48` registers.
+    pub overflow_repairs: usize,
+    /// Strictly valid Tier 2B rematerialization rescues recorded.
+    pub tier2b_rescues: usize,
     /// Sum of certified Tier A lower bounds.
     pub total_hard_lb: usize,
     /// Total ops across the partition before `triwalk`.
@@ -1120,6 +1135,9 @@ struct TriwalkTaskOutput {
     uphill_accepted: usize,
     schedule_checks: usize,
     schedule_feasible: usize,
+    overflow_excursions: usize,
+    overflow_repairs: usize,
+    tier2b_rescues: usize,
 }
 
 struct DeepRebuildBridge {
@@ -1266,6 +1284,9 @@ pub fn triwalk_store_partition(
                     uphill_accepted: 0,
                     schedule_checks: 0,
                     schedule_feasible: 0,
+                    overflow_excursions: 0,
+                    overflow_repairs: 0,
+                    tier2b_rescues: 0,
                 };
 
                 let skip = task.family == Some(Family::Tiny)
@@ -1303,6 +1324,9 @@ pub fn triwalk_store_partition(
                         time_limit_secs: cfg.time_limit_secs,
                         p_up_start: cfg.p_up_start,
                         p_up_end: cfg.p_up_end,
+                        reg_aware: cfg.reg_aware,
+                        max_overflow: cfg.max_overflow,
+                        lambda_reg: cfg.lambda_reg,
                         seed: splitmix64(cfg.seed ^ (idx as u64)),
                         ..TriwalkConfig::default()
                     };
@@ -1312,6 +1336,9 @@ pub fn triwalk_store_partition(
                     out.uphill_accepted = tw.uphill_accepted;
                     out.schedule_checks = tw.schedule_checks;
                     out.schedule_feasible = tw.schedule_feasible;
+                    out.overflow_excursions = tw.overflow_excursions;
+                    out.overflow_repairs = tw.overflow_repairs;
+                    out.tier2b_rescues = tw.tier2b_rescues;
                     out.elites.extend(extra_elites);
                     out.elites.extend(tw.elites);
 
@@ -1353,6 +1380,9 @@ pub fn triwalk_store_partition(
     let mut feasible_lt150 = 0usize;
     let mut checks_ge150 = 0usize;
     let mut feasible_ge150 = 0usize;
+    let mut overflow_excursions = 0usize;
+    let mut overflow_repairs = 0usize;
+    let mut tier2b_rescues = 0usize;
     let mut total_hard_lb = 0usize;
     let mut before_total_ops = 0usize;
     let mut after_total_ops = 0usize;
@@ -1377,6 +1407,9 @@ pub fn triwalk_store_partition(
             checks_ge150 += row.schedule_checks;
             feasible_ge150 += row.schedule_feasible;
         }
+        overflow_excursions += row.overflow_excursions;
+        overflow_repairs += row.overflow_repairs;
+        tier2b_rescues += row.tier2b_rescues;
         if row.mc_split_won {
             mc_split_wins += 1;
         }
@@ -1419,6 +1452,9 @@ pub fn triwalk_store_partition(
         feasible_lt150,
         checks_ge150,
         feasible_ge150,
+        overflow_excursions,
+        overflow_repairs,
+        tier2b_rescues,
         total_hard_lb,
         before_total_ops,
         after_total_ops,

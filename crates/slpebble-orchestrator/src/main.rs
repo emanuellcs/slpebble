@@ -177,6 +177,12 @@ enum Commands {
         /// Disable `mc_split` lineage crossover before `triwalk`.
         #[arg(long, default_value_t = false)]
         no_mc_split: bool,
+        /// Disable `(2,2)` lateral split and Horner chain deep-rebuild hook during `triwalk`.
+        #[arg(long, default_value_t = false)]
+        no_deep_rebuild: bool,
+        /// Enable CUDA deep-rebuild kernels when compiled with `--features cuda`.
+        #[arg(long, default_value_t = false)]
+        cuda: bool,
         /// Skip puzzles with incumbent op count strictly below `min_ops`.
         #[arg(long, default_value_t = 0)]
         min_ops: usize,
@@ -613,6 +619,8 @@ fn main() -> Result<()> {
             p_up_start,
             p_up_end,
             no_mc_split,
+            no_deep_rebuild,
+            cuda,
             min_ops,
             export,
         } => {
@@ -625,6 +633,8 @@ fn main() -> Result<()> {
                 p_up_start,
                 p_up_end,
                 enable_mc_split: !no_mc_split,
+                enable_deep_rebuild: !no_deep_rebuild,
+                use_cuda: cuda,
                 min_ops,
             };
             let summary = triwalk_store_partition(&db, &cfg)?;

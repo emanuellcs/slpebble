@@ -756,3 +756,81 @@ fn triwalk_store_partition_improves_and_promotes_deterministically() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn triwalk_store_partition_with_deep_rebuild_runs_and_verifies() {
+    let dir = unique_test_dir("triwalk_deep_rebuild");
+    let puzzle = Puzzle {
+        id: "tw_deep_0".to_owned(),
+        starting_values: vec![2, 3, 7, 19],
+        targets: vec![2_514, 1_737],
+        value_limit: 100_000_000,
+        registers: 48,
+    };
+    let (mut dag, mut map) = ValueDag::with_roots(&puzzle);
+    let steps = [
+        (Op::Mul, 2, 3, 6),
+        (Op::Add, 6, 6, 12),
+        (Op::Add, 12, 12, 24),
+        (Op::Add, 24, 24, 48),
+        (Op::Add, 48, 48, 96),
+        (Op::Add, 96, 96, 192),
+        (Op::Add, 192, 192, 384),
+        (Op::Add, 384, 384, 768),
+        (Op::Add, 768, 768, 1_536),
+        (Op::Add, 1_536, 192, 1_728),
+        (Op::Add, 1_728, 7, 1_735),
+        (Op::Add, 1_735, 2, 1_737),
+        (Op::Add, 1_737, 768, 2_505),
+        (Op::Add, 2_505, 7, 2_512),
+        (Op::Add, 2_512, 2, 2_514),
+    ];
+    for (op, l, r, out) in steps {
+        let id = dag.push_op(out, op, map[&l], map[&r]);
+        map.entry(out).or_insert(id);
+    }
+    dag.recompute_hashes();
+    let slpebble_pebble::PebbleResult::Feasible { program, peak_regs } =
+        schedule_tier1a(&puzzle, &dag).unwrap()
+    else {
+        panic!("expected feasible seed");
+    };
+    let seed = CandidateDag {
+        dag,
+        program,
+        peak_regs,
+        provenance: "seed".to_owned(),
+        discovery_cost_sec: 0.0,
+    };
+
+    let db_path = dir.join("deep.db");
+    let mut store = Store::open(&db_path).unwrap();
+    store.upsert_puzzle(&puzzle, 2).unwrap();
+    assert!(store.promote_bkp(&puzzle, &seed).unwrap());
+    drop(store);
+
+    let cfg = TriwalkPartitionConfig {
+        practice: false,
+        time_limit_secs: 0.4,
+        workers: 1,
+        max_elites: 8,
+        seed: 2027,
+        enable_mc_split: false,
+        enable_deep_rebuild: true,
+        use_cuda: false,
+        min_ops: 0,
+        ..TriwalkPartitionConfig::default()
+    };
+    let summary = triwalk_store_partition(&db_path, &cfg).unwrap();
+    assert_eq!(summary.puzzles, 1);
+    assert_eq!(summary.active_puzzles, 1);
+    assert!(summary.after_total_ops <= summary.before_total_ops);
+    assert_eq!(
+        Store::open_readonly(&db_path)
+            .unwrap()
+            .integrity_check()
+            .unwrap(),
+        "ok"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

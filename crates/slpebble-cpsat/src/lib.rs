@@ -11,11 +11,12 @@ pub mod vasc_exact;
 #[cfg(feature = "ortools")]
 pub use backend::OrToolsBackend;
 pub use backend::{
-    BackendChoice, ExactModel, ExactSolverBackend, MicrolpBackend, PumpkinBackend, SolveConfig,
-    SolveOutput, SolveStatus, SubprocessBackend, VarSpec, solve_with_choice,
+    BackendChoice, BoolLit, ExactModel, ExactSolverBackend, GlobalConstraintSpec, IntervalSpec,
+    LinearExprSpec, MicrolpBackend, PumpkinBackend, SolveConfig, SolveOutput, SolveStatus,
+    SubprocessBackend, VarSpec, solve_with_choice,
 };
 pub use error::CpsatError;
-pub use hypergraph::{HEdge, HNode, MineConfig, UnionHypergraph};
+pub use hypergraph::{BonoronPruneStats, HEdge, HNode, MineConfig, UnionHypergraph};
 pub use recombine::{PebbleOrderOracle, RecombineConfig, RecombineOutcome, recombine_candidates};
 pub use scc::{tarjan_sccs, topo_or_cycles};
 pub use tiny_exact::solve_tiny_exact;

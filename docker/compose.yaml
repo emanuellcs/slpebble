@@ -28,3 +28,19 @@ services:
     volumes:
       - ..:/workspace
       - ${HOME}/.cargo/registry:/workspace/target-docker-cuda/cargo-home/registry
+
+  cluster:
+    build:
+      context: ..
+      dockerfile: docker/cluster.Dockerfile
+    image: slpebble-cluster:latest
+    working_dir: /workspace
+    user: "${UID:-1000}:${GID:-1000}"
+    environment:
+      CARGO_TARGET_DIR: /workspace/target-docker-cluster
+      CARGO_HOME: /workspace/target-docker-cluster/cargo-home
+      ORTOOLS_PREFIX: /opt/ortools
+      LD_LIBRARY_PATH: /opt/ortools/lib
+    volumes:
+      - ..:/workspace
+      - ${HOME}/.cargo/registry:/workspace/target-docker-cluster/cargo-home/registry

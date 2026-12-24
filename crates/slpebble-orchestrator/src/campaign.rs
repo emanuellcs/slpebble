@@ -24,7 +24,7 @@ use slpebble_lns::{
     LnsOpKind, LnsWorkspace, MAX_MITM_POOL, MemeticConfig, compute_cone_costs, hub_perturb_with,
     materialize_from_scratch, run_memetic, run_single_operator,
 };
-use slpebble_mitm_cpu::{AffineScanner, FrontierScratch, PathStep, build_frontiers};
+use slpebble_mitm_cpu::{AffineFilter, AffineScanner, FrontierScratch, PathStep, build_frontiers};
 use slpebble_mitm_gpu::{CpuAffineScanner, select_hot_f3_entries};
 use slpebble_pebble::{DEFAULT_BEAM_WIDTH, PebbleResult, schedule_tier1b};
 use slpebble_store::{BanditArmRow, HypergraphBridge, Store};
@@ -609,7 +609,26 @@ fn execute_gpu_job(
         .iter()
         .map(|e| (e.val, e.steps.as_slice()))
         .collect();
-    let hits = scanner.scan_affine(&u_cands, &f2_vals, &req, job.puzzle.value_limit, 16);
+    let w_total = pool.len() + scratch.f1.len() + scratch.f2.len();
+    let w_allowed_buf: Option<Vec<u64>> = (w_total <= 262_144).then(|| {
+        let mut buf = Vec::with_capacity(w_total);
+        buf.extend_from_slice(&pool);
+        buf.extend(scratch.f1.iter().map(|e| e.val));
+        buf.extend(scratch.f2.iter().map(|e| e.val));
+        buf
+    });
+    let filter = AffineFilter {
+        max_w_bits: None,
+        w_allowed: w_allowed_buf.as_deref(),
+    };
+    let hits = scanner.scan_affine_filtered(
+        &u_cands,
+        &f2_vals,
+        &req,
+        job.puzzle.value_limit,
+        16,
+        &filter,
+    );
     let pool_set: HashSet<u64> = pool.iter().copied().collect();
     let mut v_steps = Vec::with_capacity(4);
     let mut w_steps = Vec::with_capacity(4);

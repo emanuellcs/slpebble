@@ -26,6 +26,11 @@ pub struct DeepRebuildCandidate {
 /// Optional accelerator hook (e.g., GPU `(2,2)` lateral split and Horner chain search)
 /// invoked by `triwalk` during `k`-to-`m` cone rebuild moves.
 pub trait DeepRebuildHook: Send + Sync {
+    /// Returns `true` when backed by an offloaded accelerator (such as CUDA) that can run on every deep cone.
+    fn is_accelerated(&self) -> bool {
+        false
+    }
+
     /// Searches for up to `max_steps`-op paths reaching `target` from `v_keep` under `value_limit`.
     fn rebuild_value(
         &self,
@@ -1523,6 +1528,8 @@ pub fn run_triwalk(
     };
     let max_steps = cfg.max_steps.max(1);
     let check_every = cfg.schedule_check_every.max(1);
+    let mut steps_since_improve = 0usize;
+    let mut steps_since_hook = 24usize;
 
     for step in 0..max_steps {
         let now = Instant::now();
@@ -1540,6 +1547,8 @@ pub fn run_triwalk(
         let p_up = (cfg.p_up_start * ratio.powf(prog)).clamp(0.0, 1.0);
 
         steps_attempted += 1;
+        steps_since_improve += 1;
+        steps_since_hook += 1;
         let roll: u8 = rng.random_range(0..100);
         let mut accepted = false;
         let mut was_uphill = false;
@@ -1672,23 +1681,25 @@ pub fn run_triwalk(
             let v_keep = st.live_values_except(&keep_excl, &base_bfs.live);
             let v_set: HashSet<u64, U64BuildHasher> = v_keep.iter().copied().collect();
 
-            let mut step_cands: Vec<Vec<PathStep>> = Vec::new();
-            if let Some(h) = hook {
+            let mut step_cands: Vec<Vec<PathStep>> =
+                qr_rebuild_candidates(target_x, &v_keep, &v_set, vl, max_rebuild);
+            if let Some(h) = hook
+                && max_rebuild >= 3
+                && step_cands.iter().all(|c| c.len() >= k)
+                && (h.is_accelerated() || (steps_since_improve >= 48 && steps_since_hook >= 24))
+            {
+                steps_since_hook = 0;
                 for dc in h.rebuild_value(&v_keep, target_x, vl, max_rebuild) {
                     if !dc.steps.is_empty() && dc.steps.len() <= max_rebuild {
                         step_cands.push(dc.steps);
                     }
                 }
             }
-            step_cands.extend(qr_rebuild_candidates(
-                target_x,
-                &v_keep,
-                &v_set,
-                vl,
-                max_rebuild,
-            ));
 
-            if step_cands.iter().all(|c| c.len() > 3) && !v_keep.is_empty() {
+            if step_cands.iter().all(|c| c.len() >= k)
+                && step_cands.iter().all(|c| c.len() > 3)
+                && !v_keep.is_empty()
+            {
                 let zero_deg: HashMap<u64, usize, U64BuildHasher> = HashMap::default();
                 let subpool = select_subpool(puzzle, &v_keep, &zero_deg, &[target_x]);
                 if !subpool.is_empty() {
@@ -1706,6 +1717,7 @@ pub fn run_triwalk(
                 }
             }
             if k >= 4
+                && step_cands.iter().all(|c| c.len() >= k)
                 && step_cands.iter().all(|c| c.len() > 3)
                 && let Some(bs) = mini_qr_beam_rebuild(target_x, &v_keep, &v_set, vl, k)
             {
@@ -1761,6 +1773,7 @@ pub fn run_triwalk(
             if cur_ops < best_vset_ops {
                 best_vset_ops = cur_ops;
                 best_vset_state = Some((st.clone(), base_bfs.clone()));
+                steps_since_improve = 0;
             }
             let force_check = cur_ops < tracker.best_feasible.program.len();
             let periodic_check = accepted_since_check >= check_every

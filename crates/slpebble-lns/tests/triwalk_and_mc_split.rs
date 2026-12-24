@@ -416,3 +416,68 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn reg_aware_triwalk_zero_overflow_and_bounded_excursions() {
+    // 47 roots with a redundant intermediate keeping peak <= 48 while offering swap/rebuild moves.
+    let mut starts: Vec<u64> = (0..47u64).map(|i| 10_000 + i * 37).collect();
+    starts.sort_unstable();
+    let mut steps: Vec<(Op, u64, u64, u64)> = Vec::new();
+    let mut acc = starts[0] + starts[1];
+    steps.push((Op::Add, starts[0], starts[1], acc));
+    let dup = starts[0] + starts[2];
+    steps.push((Op::Add, starts[0], starts[2], dup));
+    for &s in &starts[2..46] {
+        let next = acc + s;
+        steps.push((Op::Add, acc, s, next));
+        acc = next;
+    }
+    let next = acc + starts[46];
+    steps.push((Op::Add, acc, starts[46], next));
+    acc = next;
+    let final_val = acc + dup;
+    steps.push((Op::Add, acc, dup, final_val));
+
+    let puzzle = Puzzle {
+        id: "tw_reg_tight".to_owned(),
+        starting_values: starts,
+        targets: vec![final_val],
+        value_limit: 50_000_000,
+        registers: MAX_REGS as u8,
+    };
+    let init = build_cand(&puzzle, &steps, "reg_tight_init");
+    let mut ws = LnsWorkspace::default();
+
+    let cfg_zero = TriwalkConfig {
+        time_limit_secs: 0.25,
+        max_steps: 250,
+        reg_aware: true,
+        max_overflow: 0,
+        lambda_reg: 0.03,
+        seed: 101,
+        ..TriwalkConfig::default()
+    };
+    let out_zero = run_triwalk(&puzzle, &init, None, &cfg_zero, &mut ws);
+    assert_eq!(out_zero.overflow_excursions, 0);
+    assert!(out_zero.best.peak_regs <= MAX_REGS as u8);
+    assert!(out_zero.best.program.len() <= init.program.len());
+    verify_dag(&puzzle, &out_zero.best.dag).unwrap();
+    verify_program(&puzzle, &out_zero.best.program).unwrap();
+
+    let cfg_ov = TriwalkConfig {
+        time_limit_secs: 0.25,
+        max_steps: 250,
+        reg_aware: true,
+        max_overflow: 3,
+        lambda_reg: 0.01,
+        p_up_start: 0.5,
+        p_up_end: 0.05,
+        seed: 101,
+        ..TriwalkConfig::default()
+    };
+    let out_ov = run_triwalk(&puzzle, &init, None, &cfg_ov, &mut ws);
+    assert!(out_ov.best.peak_regs <= MAX_REGS as u8);
+    assert!(out_ov.best.program.len() <= init.program.len());
+    verify_dag(&puzzle, &out_ov.best.dag).unwrap();
+    verify_program(&puzzle, &out_ov.best.program).unwrap();
+}

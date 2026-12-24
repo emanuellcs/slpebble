@@ -16,14 +16,14 @@ use slpebble_core::{
     lift_program_to_dag, verify_program,
 };
 use slpebble_orchestrator::bandit::{
-    canonical_edge_key, record_dag_edge_origins, split_delayed_credit,
+    canonical_edge_key, record_dag_edge_origins, seed_baseline_edges, split_delayed_credit,
 };
 use slpebble_orchestrator::bounds::{ClusterFeature, PuzzleFeatures};
 use slpebble_orchestrator::calibrate::CalibrateRow;
 use slpebble_orchestrator::{
-    ArmKind, ArmState, CampaignConfig, OPERATOR_VERSION, PuzzlePrecond, TriwalkPartitionConfig,
-    check_precondition, compute_hard_lb, fit_within_family_artifact, load_candidates_for_puzzle,
-    predict_ach_floor, run_campaign, triwalk_store_partition,
+    ArmKind, ArmState, CampaignConfig, OPERATOR_VERSION, PuzzleBucket, PuzzlePrecond,
+    TriwalkPartitionConfig, check_precondition, compute_hard_lb, fit_within_family_artifact,
+    load_candidates_for_puzzle, predict_ach_floor, run_campaign, triwalk_store_partition,
 };
 use slpebble_pebble::schedule_tier1a;
 use slpebble_store::Store;
@@ -193,10 +193,13 @@ fn delayed_credit_splitting_conserves_total_and_credits_contributing_edges() {
     let n19 = dag.push_op(19, Op::Add, n15, n4);
 
     let _ = n19;
-    let mut origins: HashMap<(Op, u64, u64, u64), ArmKind> = HashMap::new();
-    origins.insert(canonical_edge_key(Op::Add, 2, 3, 5), ArmKind::LnsCone);
-    origins.insert(canonical_edge_key(Op::Mul, 5, 3, 15), ArmKind::AffineScan);
-    origins.insert(canonical_edge_key(Op::Mul, 2, 2, 4), ArmKind::LnsCone);
+    let mut origins: HashMap<(Op, u64, u64, u64), Option<ArmKind>> = HashMap::new();
+    origins.insert(canonical_edge_key(Op::Add, 2, 3, 5), Some(ArmKind::LnsCone));
+    origins.insert(
+        canonical_edge_key(Op::Mul, 5, 3, 15),
+        Some(ArmKind::AffineScan),
+    );
+    origins.insert(canonical_edge_key(Op::Mul, 2, 2, 4), Some(ArmKind::LnsCone));
 
     let credits = split_delayed_credit(10, ArmKind::Recombine, &dag, &origins);
     let total: f64 = credits.iter().map(|(_, s)| *s).sum();
@@ -225,51 +228,65 @@ fn preconditions_freshness_reheating_and_version_reset_behave_correctly() {
     let at_lb = PuzzlePrecond {
         bkp_ops: 12,
         hard_lb: 12,
+        peak_regs: 10,
         elite_count: 10,
         bridge_count: 20,
         is_tiny: false,
         has_novel_since_recombine: true,
+        has_novel_since_mc_split: true,
     };
     for arm in ArmKind::ALL {
         assert!(!check_precondition(arm, &at_lb));
     }
 
-    // Recombine requires >= 2 elites AND novelty since last recombine AND !is_tiny.
+    // Recombine and McSplit require >= 2 elites AND novelty AND !is_tiny.
     let one_elite = PuzzlePrecond {
         bkp_ops: 50,
         hard_lb: 20,
+        peak_regs: 20,
         elite_count: 1,
         bridge_count: 0,
         is_tiny: false,
         has_novel_since_recombine: true,
+        has_novel_since_mc_split: true,
     };
     assert!(!check_precondition(ArmKind::Recombine, &one_elite));
+    assert!(!check_precondition(ArmKind::McSplit, &one_elite));
     assert!(check_precondition(ArmKind::LnsCone, &one_elite));
+    assert!(check_precondition(ArmKind::Triwalk, &one_elite));
+    assert!(!check_precondition(ArmKind::TriwalkRegAware, &one_elite));
 
     let no_novelty = PuzzlePrecond {
         bkp_ops: 50,
         hard_lb: 20,
+        peak_regs: 44,
         elite_count: 5,
         bridge_count: 10,
         is_tiny: false,
         has_novel_since_recombine: false,
+        has_novel_since_mc_split: false,
     };
     assert!(!check_precondition(ArmKind::Recombine, &no_novelty));
+    assert!(!check_precondition(ArmKind::McSplit, &no_novelty));
+    assert!(check_precondition(ArmKind::TriwalkRegAware, &no_novelty));
 
-    // Tiny instances allow ConstructReseed when above LB, while gating Lns/AffineScan/Recombine.
+    // Tiny instances allow ConstructReseed when above LB, while gating Lns/AffineScan/Recombine/Triwalk.
     let tiny_subopt = PuzzlePrecond {
         bkp_ops: 5,
         hard_lb: 3,
+        peak_regs: 3,
         elite_count: 2,
         bridge_count: 0,
         is_tiny: true,
         has_novel_since_recombine: true,
+        has_novel_since_mc_split: true,
     };
     assert!(check_precondition(ArmKind::ConstructReseed, &tiny_subopt));
     assert!(!check_precondition(ArmKind::LnsCone, &tiny_subopt));
     assert!(!check_precondition(ArmKind::AffineScan, &tiny_subopt));
+    assert!(!check_precondition(ArmKind::DeepRebuild, &tiny_subopt));
 
-    // Freshness reheating lifts mean Thompson score over stale arm.
+    // Freshness reheating lifts mean Thompson score without overwriting last_spent_quanta.
     let stale = ArmState {
         alpha: 2.0,
         beta: 4.0,
@@ -282,6 +299,7 @@ fn preconditions_freshness_reheating_and_version_reset_behave_correctly() {
     let mut reheated = stale;
     reheated.reheat(1.5, 10.0);
     assert!(reheated.freshness > stale.freshness);
+    assert!((reheated.last_spent_quanta - stale.last_spent_quanta).abs() < 1e-12);
 
     let mut rng_a = Xoshiro256PlusPlus::seed_from_u64(42);
     let mut rng_b = Xoshiro256PlusPlus::seed_from_u64(42);
@@ -825,6 +843,170 @@ fn triwalk_store_partition_with_deep_rebuild_runs_and_verifies() {
     assert_eq!(summary.puzzles, 1);
     assert_eq!(summary.active_puzzles, 1);
     assert!(summary.after_total_ops <= summary.before_total_ops);
+    assert_eq!(
+        Store::open_readonly(&db_path)
+            .unwrap()
+            .integrity_check()
+            .unwrap(),
+        "ok"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bandit_v2_flipped_freshness_credit_only_baseline_edges_and_two_level_selection() {
+    assert_eq!(OPERATOR_VERSION, 2);
+    assert_eq!(PuzzleBucket::classify(true, 3, 2), PuzzleBucket::Tiny);
+    assert_eq!(
+        PuzzleBucket::classify(false, 50, 20),
+        PuzzleBucket::SmallLt80
+    );
+    assert_eq!(
+        PuzzleBucket::classify(false, 120, 40),
+        PuzzleBucket::Medium80To149
+    );
+    assert_eq!(
+        PuzzleBucket::classify(false, 120, 47),
+        PuzzleBucket::LargeTight150Plus
+    );
+    assert_eq!(
+        PuzzleBucket::classify(false, 180, 30),
+        PuzzleBucket::LargeTight150Plus
+    );
+
+    // Version reset overwrites stale persisted priors with fresh priors.
+    let mut stale_v1 = ArmState {
+        alpha: 50.0,
+        beta: 80.0,
+        alpha_floor: 0.1,
+        beta_0: 4.0,
+        freshness: 1.2,
+        last_spent_quanta: 77.0,
+        operator_version: 1,
+    };
+    assert!(stale_v1.maybe_reset_for_version_with_priors(OPERATOR_VERSION, 0.75, 0.5));
+    assert!((stale_v1.alpha_floor - 0.75).abs() < 1e-12);
+    assert!((stale_v1.beta_0 - 0.5).abs() < 1e-12);
+    assert!((stale_v1.alpha - 0.75).abs() < 1e-12);
+    assert!((stale_v1.beta - 0.5).abs() < 1e-12);
+    assert!((stale_v1.freshness - 0.0).abs() < 1e-12);
+    assert!((stale_v1.last_spent_quanta - 0.0).abs() < 1e-12);
+
+    // Flipped freshness: idle arm (age = 20) outscores recently executed arm (age = 0).
+    let recent = ArmState {
+        alpha: 2.0,
+        beta: 2.0,
+        alpha_floor: 0.5,
+        beta_0: 1.0,
+        freshness: 0.0,
+        last_spent_quanta: 20.0,
+        operator_version: OPERATOR_VERSION,
+    };
+    let idle = ArmState {
+        last_spent_quanta: 0.0,
+        ..recent
+    };
+    let mut ra = Xoshiro256PlusPlus::seed_from_u64(77);
+    let mut rb = Xoshiro256PlusPlus::seed_from_u64(77);
+    let mut s_recent = 0.0;
+    let mut s_idle = 0.0;
+    for _ in 0..2_000 {
+        s_recent += recent.sample_score(&mut ra, 20.0, 4.0, 0.6, 8.0);
+        s_idle += idle.sample_score(&mut rb, 20.0, 4.0, 0.6, 8.0);
+    }
+    assert!(
+        s_idle > s_recent * 1.4,
+        "idle={s_idle} vs recent={s_recent}"
+    );
+
+    // credit_only increases alpha without discounting alpha, charging beta, or touching last_spent_quanta.
+    let mut contrib = ArmState {
+        alpha: 4.0,
+        beta: 2.0,
+        alpha_floor: 0.5,
+        beta_0: 1.0,
+        freshness: 0.25,
+        last_spent_quanta: 12.0,
+        operator_version: OPERATOR_VERSION,
+    };
+    contrib.credit_only(1.5);
+    assert!((contrib.alpha - 5.5).abs() < 1e-12);
+    assert!((contrib.beta - 2.0).abs() < 1e-12);
+    assert!((contrib.last_spent_quanta - 12.0).abs() < 1e-12);
+
+    // Wall-second update accepts sub-0.15s cost without clamping distortion.
+    let mut fast_arm = ArmState::new_prior(0.5, 0.5);
+    fast_arm.update(0.0, 0.02, 1.0, 1.0);
+    assert!((fast_arm.beta - 0.52).abs() < 1e-12);
+
+    // Baseline edges (None) are preserved against overwrites and receive zero delayed credit.
+    let puzzle = Puzzle {
+        id: "base_credit".to_owned(),
+        starting_values: vec![2, 3],
+        targets: vec![19],
+        value_limit: 1_000,
+        registers: 48,
+    };
+    let (mut dag, roots) = ValueDag::with_roots(&puzzle);
+    let n5 = dag.push_op(5, Op::Add, roots[&2], roots[&3]);
+    let n15 = dag.push_op(15, Op::Mul, roots[&3], n5);
+    let n4 = dag.push_op(4, Op::Mul, roots[&2], roots[&2]);
+    let _n19 = dag.push_op(19, Op::Add, n15, n4);
+
+    let mut origins = HashMap::new();
+    seed_baseline_edges(&dag, &mut origins, 100);
+    record_dag_edge_origins(&dag, ArmKind::AffineScan, &mut origins, 100);
+    assert!(origins.values().all(Option::is_none));
+    let credits = split_delayed_credit(10, ArmKind::Recombine, &dag, &origins);
+    assert_eq!(credits, vec![(ArmKind::Recombine, 10.0)]);
+
+    // Short run_campaign smoke test with lineage_frac=0.20 and telemetry credit conservation.
+    let dir = unique_test_dir("bandit_v2_smoke");
+    let db_path = dir.join("smoke.db");
+    let tel_path = dir.join("tel.json");
+    let mut store = Store::open(&db_path).unwrap();
+    let sp = Puzzle {
+        id: "s_01".to_owned(),
+        starting_values: vec![2, 3, 5],
+        targets: vec![1_003, 2_007, 4_019],
+        value_limit: 1_000_000,
+        registers: 48,
+    };
+    store.upsert_puzzle(&sp, 3).unwrap();
+    let base = slpebble_construct::build_baseline_candidate(&sp).unwrap();
+    store.promote_bkp(&sp, &base).unwrap();
+    drop(store);
+
+    let cfg = CampaignConfig {
+        practice: false,
+        duration_secs: 1.5,
+        fast_workers: 2,
+        heavy_workers: 0,
+        gpu_workers: 1,
+        solver_workers: 1,
+        max_elites: 6,
+        lineage_frac: 0.20,
+        seed: 2029,
+        export_interval_secs: 0.0,
+        telemetry_path: Some(tel_path.clone()),
+        ..CampaignConfig::default()
+    };
+    let summary = run_campaign(&db_path, &cfg).unwrap();
+    assert!(summary.jobs_completed >= 1);
+    let tel_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&tel_path).unwrap()).unwrap();
+    let credit_sum: f64 = tel_json["arm_credit_sum"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|v| v.as_f64().unwrap())
+        .sum();
+    let ops_saved = tel_json["ops_saved"].as_u64().unwrap() as f64;
+    assert!(
+        (credit_sum - ops_saved).abs() < 1e-6,
+        "credit conservation mismatch: {credit_sum} vs {ops_saved}"
+    );
+    assert!(tel_json["lineage_jobs"].as_u64().unwrap() >= 1);
     assert_eq!(
         Store::open_readonly(&db_path)
             .unwrap()

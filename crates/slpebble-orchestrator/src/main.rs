@@ -183,6 +183,15 @@ enum Commands {
         /// Enable CUDA deep-rebuild kernels when compiled with `--features cuda`.
         #[arg(long, default_value_t = false)]
         cuda: bool,
+        /// Disable register-aware energy (`reg_cost`) and bottleneck repair during `triwalk`.
+        #[arg(long, default_value_t = false)]
+        no_reg_aware: bool,
+        /// Maximum temporary register overflow above 48 permitted during `triwalk`.
+        #[arg(long, default_value_t = 3)]
+        max_overflow: usize,
+        /// Base penalty weight on `reg_cost` inside `triwalk`.
+        #[arg(long, default_value_t = 0.03)]
+        lambda_reg: f64,
         /// Skip puzzles with incumbent op count strictly below `min_ops`.
         #[arg(long, default_value_t = 0)]
         min_ops: usize,
@@ -621,6 +630,9 @@ fn main() -> Result<()> {
             no_mc_split,
             no_deep_rebuild,
             cuda,
+            no_reg_aware,
+            max_overflow,
+            lambda_reg,
             min_ops,
             export,
         } => {
@@ -635,11 +647,14 @@ fn main() -> Result<()> {
                 enable_mc_split: !no_mc_split,
                 enable_deep_rebuild: !no_deep_rebuild,
                 use_cuda: cuda,
+                reg_aware: !no_reg_aware,
+                max_overflow,
+                lambda_reg,
                 min_ops,
             };
             let summary = triwalk_store_partition(&db, &cfg)?;
             println!(
-                "TRIWALK_SUMMARY puzzles={} active={} wins={} mc_split_wins={} elites_added={} steps={} accepted={} uphill={} sched_lt150={}/{} sched_ge150={}/{} before={} after={} saved={} hard_lb={} max_peak={} elapsed_sec={:.2}",
+                "TRIWALK_SUMMARY puzzles={} active={} wins={} mc_split_wins={} elites_added={} steps={} accepted={} uphill={} sched_lt150={}/{} sched_ge150={}/{} excursions={} repairs={} tier2b_rescues={} before={} after={} saved={} hard_lb={} max_peak={} elapsed_sec={:.2}",
                 summary.puzzles,
                 summary.active_puzzles,
                 summary.wins,
@@ -652,6 +667,9 @@ fn main() -> Result<()> {
                 summary.checks_lt150,
                 summary.feasible_ge150,
                 summary.checks_ge150,
+                summary.overflow_excursions,
+                summary.overflow_repairs,
+                summary.tier2b_rescues,
                 summary.before_total_ops,
                 summary.after_total_ops,
                 summary

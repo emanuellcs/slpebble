@@ -1016,6 +1016,7 @@ pub fn lns_store_partition(db_path: &Path, cfg: &LnsPartitionConfig) -> Result<L
 }
 
 /// Configuration for running `triwalk` (+ optional `mc_split`) across a stored DB partition.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug)]
 pub struct TriwalkPartitionConfig {
     /// Target `practice` partition (`is_practice = 1`) when true, else scored (`is_practice = 0`).
@@ -1034,6 +1035,10 @@ pub struct TriwalkPartitionConfig {
     pub p_up_end: f64,
     /// Run `mc_split` lineage crossover before `triwalk` when multiple elites exist.
     pub enable_mc_split: bool,
+    /// Enable `(2,2)` lateral split and Horner chain deep-rebuild hook during `triwalk`.
+    pub enable_deep_rebuild: bool,
+    /// Prefer CUDA deep-rebuild kernels when compiled with `--features cuda`.
+    pub use_cuda: bool,
     /// Skip puzzles whose incumbent op count is strictly below `min_ops`.
     pub min_ops: usize,
 }
@@ -1049,6 +1054,8 @@ impl Default for TriwalkPartitionConfig {
             p_up_start: 0.02,
             p_up_end: 0.0005,
             enable_mc_split: true,
+            enable_deep_rebuild: true,
+            use_cuda: false,
             min_ops: 0,
         }
     }
@@ -1115,6 +1122,95 @@ struct TriwalkTaskOutput {
     schedule_feasible: usize,
 }
 
+struct DeepRebuildBridge {
+    cpu: slpebble_mitm_gpu::CpuDeepRebuilder,
+    #[cfg(feature = "cuda")]
+    cuda: Option<slpebble_mitm_gpu::CudaDeepRebuilder>,
+}
+
+impl DeepRebuildBridge {
+    fn new(use_cuda: bool) -> Self {
+        let cpu = slpebble_mitm_gpu::CpuDeepRebuilder::new(
+            slpebble_mitm_gpu::DeepRebuildConfig::fast_cpu(),
+        );
+        #[cfg(feature = "cuda")]
+        let cuda = if use_cuda {
+            match slpebble_mitm_gpu::CudaDeepRebuilder::try_new(
+                0,
+                slpebble_mitm_gpu::DeepRebuildConfig::gpu_default(),
+            ) {
+                Ok(dev) => Some(dev),
+                Err(err) => {
+                    tracing::warn!(
+                        "CUDA deep rebuild initialization unavailable ({err}); falling back to CPU"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "cuda"))]
+        if use_cuda {
+            tracing::warn!("built without `--features cuda`; running deep rebuild on CPU");
+        }
+        Self {
+            cpu,
+            #[cfg(feature = "cuda")]
+            cuda,
+        }
+    }
+}
+
+thread_local! {
+    static DEEP_REBUILD_SCRATCH: std::cell::RefCell<slpebble_mitm_cpu::FrontierScratch> =
+        std::cell::RefCell::new(slpebble_mitm_cpu::FrontierScratch::with_capacity(8_192));
+}
+
+impl slpebble_lns::DeepRebuildHook for DeepRebuildBridge {
+    fn is_accelerated(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.cuda.is_some()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    fn rebuild_value(
+        &self,
+        v_keep: &[u64],
+        target: u64,
+        value_limit: u64,
+        max_steps: usize,
+    ) -> Vec<slpebble_lns::DeepRebuildCandidate> {
+        #[cfg(feature = "cuda")]
+        if let Some(ref dev) = self.cuda {
+            match dev.try_rebuild(v_keep, target, value_limit, max_steps) {
+                Ok(hits) => {
+                    return hits
+                        .into_iter()
+                        .map(|h| slpebble_lns::DeepRebuildCandidate { steps: h.steps })
+                        .collect();
+                }
+                Err(err) => {
+                    tracing::warn!("CudaDeepRebuilder failed ({err}); falling back to CPU");
+                }
+            }
+        }
+        DEEP_REBUILD_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            self.cpu
+                .rebuild_with_scratch(v_keep, target, value_limit, max_steps, &mut scratch)
+                .into_iter()
+                .map(|h| slpebble_lns::DeepRebuildCandidate { steps: h.steps })
+                .collect()
+        })
+    }
+}
+
 /// Runs `triwalk` (and optional `mc_split` crossover) in parallel over a stored DB partition.
 pub fn triwalk_store_partition(
     db_path: &Path,
@@ -1128,6 +1224,12 @@ pub fn triwalk_store_partition(
     let total_tasks = tasks.len();
     let done_cnt = AtomicUsize::new(0);
     let win_cnt = AtomicUsize::new(0);
+    let hook_storage = cfg
+        .enable_deep_rebuild
+        .then(|| DeepRebuildBridge::new(cfg.use_cuda));
+    let hook_ref: Option<&dyn slpebble_lns::DeepRebuildHook> = hook_storage
+        .as_ref()
+        .map(|h| h as &dyn slpebble_lns::DeepRebuildHook);
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(cfg.workers.max(1))
@@ -1204,7 +1306,7 @@ pub fn triwalk_store_partition(
                         seed: splitmix64(cfg.seed ^ (idx as u64)),
                         ..TriwalkConfig::default()
                     };
-                    let tw = run_triwalk(&out.puzzle, &start_cand, None, &tw_cfg, ws);
+                    let tw = run_triwalk(&out.puzzle, &start_cand, hook_ref, &tw_cfg, ws);
                     out.steps_attempted = tw.steps_attempted;
                     out.moves_accepted = tw.moves_accepted;
                     out.uphill_accepted = tw.uphill_accepted;

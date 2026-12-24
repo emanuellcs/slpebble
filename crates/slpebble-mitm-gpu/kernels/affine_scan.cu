@@ -7,6 +7,24 @@ __device__ __forceinline__ uint64_t splitmix64_dev(uint64_t x) {
     return x ^ (x >> 31);
 }
 
+__device__ __forceinline__ bool mul_le_limit_dev(
+    uint64_t a,
+    uint64_t b,
+    uint64_t limit,
+    uint64_t* out_prod
+) {
+    uint64_t hi = (uint64_t)__umul64hi((unsigned long long)a, (unsigned long long)b);
+    if (hi != 0ULL) {
+        return false;
+    }
+    uint64_t prod = a * b;
+    if (prod > limit) {
+        return false;
+    }
+    *out_prod = prod;
+    return true;
+}
+
 __device__ __forceinline__ bool bloom_contains_dev(
     const uint32_t* __restrict__ bloom_words,
     uint32_t num_blocks,
@@ -33,6 +51,27 @@ __device__ __forceinline__ bool bloom_contains_dev(
         if ((bloom_words[base + lane] & (1U << bit)) == 0U) {
             return false;
         }
+    }
+    return true;
+}
+
+__device__ __forceinline__ bool w_passes_filter_dev(
+    uint64_t w,
+    uint32_t max_w_bits,
+    const uint32_t* __restrict__ w_bloom_words,
+    uint32_t w_num_blocks
+) {
+    if (w == 0ULL) {
+        return true;
+    }
+    if (max_w_bits > 0U && max_w_bits < 64U) {
+        uint32_t bits = 64U - (uint32_t)__clzll((unsigned long long)w);
+        if (bits > max_w_bits) {
+            return false;
+        }
+    }
+    if (w_num_blocks > 0U && !bloom_contains_dev(w_bloom_words, w_num_blocks, w)) {
+        return false;
     }
     return true;
 }
@@ -100,6 +139,9 @@ extern "C" __global__ void affine_scan_stage1(
     uint32_t num_targets,
     const uint32_t* __restrict__ bloom_words,
     uint32_t num_blocks,
+    uint32_t max_w_bits,
+    const uint32_t* __restrict__ w_bloom_words,
+    uint32_t w_num_blocks,
     uint64_t value_limit,
     uint32_t* __restrict__ stage1_packed,
     uint32_t* __restrict__ stage1_u,
@@ -112,7 +154,7 @@ extern "C" __global__ void affine_scan_stage1(
     uint64_t magic = valid_u ? u_magics[u_idx] : 0ULL;
     uint32_t shift = valid_u ? (uint32_t)u_shifts[u_idx] : 0U;
 
-    for (uint32_t ti = 0U; ti < num_targets; ++ti) {
+    for (uint32_t ti = blockIdx.y; ti < num_targets; ti += gridDim.y) {
         uint64_t t = targets[ti];
         bool ok_t = valid_u && (u >= 1ULL) && (t >= 1ULL) && (t <= value_limit);
 
@@ -126,12 +168,15 @@ extern "C" __global__ void affine_scan_stage1(
         }
 
         bool floor_hit = ok_t && (q >= 1ULL) && (r == 0ULL || r <= value_limit)
+            && w_passes_filter_dev(r, max_w_bits, w_bloom_words, w_num_blocks)
             && bloom_contains_dev(bloom_words, num_blocks, q);
         warp_emit_candidate(
             floor_hit, ti, u_idx, 0U, stage1_packed, stage1_u, stage1_count, max_stage1
         );
 
-        bool ceil_hit = ok_t && (r > 0ULL) && ((u - r) <= (value_limit - t))
+        uint64_t comp = ok_t && (r > 0ULL) ? (u - r) : 0ULL;
+        bool ceil_hit = ok_t && (r > 0ULL) && (comp <= (value_limit - t))
+            && w_passes_filter_dev(comp, max_w_bits, w_bloom_words, w_num_blocks)
             && bloom_contains_dev(bloom_words, num_blocks, q + 1ULL);
         warp_emit_candidate(
             ceil_hit, ti, u_idx, 1U, stage1_packed, stage1_u, stage1_count, max_stage1
@@ -157,76 +202,84 @@ extern "C" __global__ void affine_scan_stage2(
     uint32_t max_hits
 ) {
     uint32_t cid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (cid >= num_stage1) {
-        return;
-    }
-
-    uint32_t packed = stage1_packed[cid];
-    uint32_t ti = packed >> 1;
-    uint32_t is_ceil = packed & 1U;
-    uint32_t u_idx = stage1_u[cid];
-
-    uint64_t t = targets[ti];
-    uint64_t u = u_vals[u_idx];
-    uint64_t magic = u_magics[u_idx];
-    uint32_t shift = (uint32_t)u_shifts[u_idx];
-
-    uint64_t q = (u == 1ULL)
-        ? t
-        : ((uint64_t)__umul64hi((unsigned long long)t, (unsigned long long)magic) >> shift);
-    uint64_t r = t - q * u;
-
+    bool keep = false;
+    uint32_t ti = 0U;
+    uint32_t u_idx = 0U;
     uint64_t v = 0ULL;
     uint64_t w = 0ULL;
     uint32_t flags = 0U;
 
-    if (is_ceil == 0U) {
-        if (q == 0ULL || (r > 0ULL && r > value_limit)) {
-            return;
-        }
-        v = q;
-        if (v > value_limit / u) {
-            return;
-        }
-        uint64_t prod = u * v;
-        if (r == 0ULL) {
-            if (prod != t) {
-                return;
+    if (cid < num_stage1) {
+        uint32_t packed = stage1_packed[cid];
+        ti = packed >> 1;
+        uint32_t is_ceil = packed & 1U;
+        u_idx = stage1_u[cid];
+
+        uint64_t t = targets[ti];
+        uint64_t u = u_vals[u_idx];
+        uint64_t magic = u_magics[u_idx];
+        uint32_t shift = (uint32_t)u_shifts[u_idx];
+
+        uint64_t q = (u == 1ULL)
+            ? t
+            : ((uint64_t)__umul64hi((unsigned long long)t, (unsigned long long)magic) >> shift);
+        uint64_t r = t - q * u;
+
+        uint64_t prod = 0ULL;
+        bool arith_ok = false;
+
+        if (is_ceil == 0U) {
+            if (q >= 1ULL && (r == 0ULL || r <= value_limit)) {
+                v = q;
+                if (mul_le_limit_dev(u, v, value_limit, &prod)) {
+                    if (r == 0ULL) {
+                        if (prod == t) {
+                            w = 0ULL;
+                            flags = 2U;
+                            arith_ok = true;
+                        }
+                    } else if (r <= value_limit - prod && prod + r == t) {
+                        w = r;
+                        flags = 1U;
+                        arith_ok = true;
+                    }
+                }
             }
-            w = 0ULL;
-            flags = 2U;
-        } else {
-            if (r > value_limit - prod || prod + r != t) {
-                return;
+        } else if (r > 0ULL && (u - r) <= (value_limit - t)) {
+            v = q + 1ULL;
+            w = u - r;
+            if (mul_le_limit_dev(u, v, value_limit, &prod) && prod > w && (prod - w) == t) {
+                flags = 0U;
+                arith_ok = true;
             }
-            w = r;
-            flags = 1U;
         }
-    } else {
-        if (r == 0ULL || (u - r) > (value_limit - t)) {
-            return;
+
+        if (arith_ok && hash_table_contains_dev(f2_table_keys, f2_table_mask, v)) {
+            keep = true;
         }
-        v = q + 1ULL;
-        w = u - r;
-        if (u > value_limit / v) {
-            return;
-        }
-        uint64_t prod = u * v;
-        if (prod <= w || prod - w != t) {
-            return;
-        }
-        flags = 0U;
     }
 
-    if (!hash_table_contains_dev(f2_table_keys, f2_table_mask, v)) {
+    uint32_t active = __activemask();
+    uint32_t ballot = __ballot_sync(active, keep ? 1 : 0);
+    if (ballot == 0U) {
         return;
     }
-
-    uint32_t slot = atomicAdd(hit_count, 1U);
-    if (slot < max_hits) {
-        hit_target_u_flags[slot * 2U] = (ti << 2) | (flags & 3U);
-        hit_target_u_flags[slot * 2U + 1U] = u_idx;
-        hit_v[slot] = v;
-        hit_w[slot] = w;
+    int lane = (int)(threadIdx.x & 31U);
+    int leader = __ffs(ballot) - 1;
+    uint32_t total = (uint32_t)__popc(ballot);
+    uint32_t base = 0U;
+    if (lane == leader) {
+        base = atomicAdd(hit_count, total);
+    }
+    base = __shfl_sync(active, base, leader);
+    if (keep) {
+        uint32_t mask_before = (lane == 0) ? 0U : ((1U << lane) - 1U);
+        uint32_t slot = base + (uint32_t)__popc(ballot & mask_before);
+        if (slot < max_hits) {
+            hit_target_u_flags[slot * 2U] = (ti << 2) | (flags & 3U);
+            hit_target_u_flags[slot * 2U + 1U] = u_idx;
+            hit_v[slot] = v;
+            hit_w[slot] = w;
+        }
     }
 }

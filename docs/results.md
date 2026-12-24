@@ -17,7 +17,8 @@ The total competition score is $`\sum_{p=1}^{1000} \lvert \text{program}_p \rver
 | Layer 0/1/2 bugfixes (`core`, `pebble`, `num`, MITM, constructive) | 379,073 | 1,111,306 | 74.57% | 2 | 219 | 1,985 | 27,544 | Rust + Python pass |
 | Backward Beam-Dictionary constructor (`slpebble construct`) | 156,804 | 1,333,575 | 89.48% | 2 | 157 | 343 | 4,873 | Rust + Python pass |
 | Layer 3/4 hardening and 180 s OR-Tools soak (`slpebble run`) | 156,459 | 1,333,920 | 89.50% | 2 | 157 | 342 | 4,869 | Rust + Python pass |
-| Value-set `triwalk` annealing and `mc_split` crossover (`slpebble triwalk`) | **155,061** | **1,335,318** | **89.60%** | **2** | **154** | **342** | **4,869** | Rust + Python pass |
+| Value-set `triwalk` annealing and `mc_split` crossover (`slpebble triwalk`) | 155,061 | 1,335,318 | 89.60% | 2 | 154 | 342 | 4,869 | Rust + Python pass |
+| Deep-rebuild `triwalk` (`(2,2)` lateral split + Horner chains, cooldown-gated) | **154,804** | **1,335,575** | **89.61%** | **2** | **154** | **342** | **4,869** | Rust + Python pass |
 
 Scored `slpebble construct` execution details after adding `beam_dict.rs`:
 
@@ -72,7 +73,8 @@ Observations across practice ablations:
 | `slpebble-mitm-cpu` | `build_frontiers_p44` | `4.9863 ms` (`[4.9688 ms, 5.0000 ms]`) | Under `15 ms` target ($\lvert P \rvert = 44$) |
 | `slpebble-mitm-cpu` | `fast_repair_depth3_hit` | `2.2837 us` (`[2.2651 us, 2.3089 us]`) | Depth-3 path synthesis hit |
 | `slpebble-mitm-cpu` | `fast_repair_miss_60bit` | `456.56 us` (`[453.72 us, 459.84 us]`) | Exhaustive 60-bit miss scan |
-| `slpebble-mitm-gpu` | `cpu_affine_scan_u1024_f2_64k_t32` | `2.3164 ms` (`[2.2954 ms, 2.3368 ms]`) | 1,024 divisors, 64k `F2`, 32 targets |
+| `slpebble-mitm-gpu` | `cpu_affine_scan_u1024_f2_64k_t32` | `1.2822 ms` (`[1.2634 ms, 1.2869 ms]`) | 1,024 divisors, 64k `F2`, 32 targets |
+| `slpebble-mitm-gpu` | `cpu_deep_rebuild_fast_v24` | `473.54 us` (`[470.41 us, 486.08 us]`) | Low-latency CPU `(2,2)` lateral + Horner (`v_keep = 24`) |
 
 All benchmark suites (`cargo bench --workspace -- --test`) compile and pass cleanly.
 
@@ -83,10 +85,12 @@ All benchmark suites (`cargo bench --workspace -- --test`) compile and pass clea
   - `cargo build --release -p slpebble-orchestrator --features ortools`: exit 0.
   - `/opt/venv/bin/python /workspace/scripts/solve_exact.py`: verified stdin/stdout JSON CP-SAT solve (`status: Optimal`).
 - **CUDA PTX Compilation and Lint (`docker/cuda-check.Dockerfile`, CUDA 12.8.1, `nvcc` V12.8.93, Rust `1.100.1`):**
-  - `cargo check -p slpebble-mitm-gpu --features cuda`: exit 0 (`build.rs` compiles `kernels/affine_scan.cu` to PTX via `nvcc --ptx -O3 -arch=compute_75`).
-  - `cargo clippy -p slpebble-mitm-gpu --features cuda --all-targets -- -D warnings`: exit 0.
-  - `cargo check -p slpebble-orchestrator --features cuda`: exit 0.
+  - `cargo check -p slpebble-mitm-gpu --features cuda` and `SLPEBBLE_CUDA_ARCH=compute_80 cargo check -p slpebble-mitm-gpu --features cuda`: exit 0 (`build.rs` compiles `kernels/affine_scan.cu` and `kernels/deep_rebuild.cu` to PTX for `sm_75` and `sm_80`).
+  - `cargo clippy -p slpebble-mitm-gpu --features cuda --all-targets -- -D warnings` and `cargo clippy -p slpebble-orchestrator --features cuda --all-targets -- -D warnings`: exit 0.
+  - PTX instruction audit (`sm_75` and `sm_80`): all four entry points present (`affine_scan_stage1`, `affine_scan_stage2`, `deep_rebuild_lateral_22`, `deep_rebuild_horner`), with zero `div.u64`/`rem.u64` in `affine_scan_stage1`, `affine_scan_stage2`, and `deep_rebuild_lateral_22` (only the 4 dynamic reverse-division ops inside `deep_rebuild_horner`).
   - Live CUDA kernel execution requires a host equipped with an NVIDIA GPU and driver.
+- **Combined Cluster Image (`docker/cluster.Dockerfile`, CUDA 12.8.1 + OR-Tools `v9.15.6755`):**
+  - Verified `nvcc` 12.8.93, `ortools` 9.15.6755, `scipy` 1.15.2, `cargo check -p slpebble-orchestrator --features ortools,cuda`, and `cargo clippy -p slpebble-mitm-gpu --features cuda --all-targets -- -D warnings`: exit 0.
 
 ## 5. Calibration, Crash Recovery, and Bounded Campaign Telemetry
 
@@ -182,21 +186,31 @@ Evaluated on isolated snapshots of the `156,459` / `103,535` archive (`--workers
 
 - **Scored Partition (`--time-limit 1.8`, `288.19 s`):** `156,459 -> 155,061` (`-1,398` ops saved, `535 / 986` active wins, `17` `mc_split` wins, `5,074` elites added, `1,161,498` steps, `49,818` accepted, `242` uphill, `sched_lt150 = 1,840 / 1,840` (`100.00%`), `sched_ge150 = 682 / 919` (`74.21%`), `max_peak = 48`). On `< 150`-op puzzles every schedule check succeeded within 48 registers, whereas `25.79%` of `>= 150`-op checks encountered the 48-register wall, motivating register-aware annealing.
 
+### 5.6 Deep-Rebuild Hook Ablation and Scored Evaluation
+
+Evaluated on isolated snapshots (`--workers 8 --seed 2027`) after tuning `DeepRebuildConfig::fast_cpu()`, adding thread-local `FrontierScratch` reuse in `DeepRebuildBridge`, and gating CPU deep-rebuild probes behind `steps_since_improve >= 48 && steps_since_hook >= 24` (while accelerated CUDA hooks run unconditionally on deep cones):
+
+- **Practice Cooldown Ablation (`--practice --time-limit 0.6`, baseline `103,535`):**
+  - Without deep rebuild (`--no-deep-rebuild`): `76,921` (`-26,614` ops, `155` wins, `76,289` steps, `8,486` accepted, `35` uphill, `sched_lt150 = 233 / 233`, `sched_ge150 = 915 / 1,027`, `21.38 s`).
+  - With cooldown-gated CPU deep rebuild (default): `77,032` (`-26,503` ops, `155` wins, `72,294` steps (`-5.24%` throughput overhead), `8,201` accepted, `30` uphill, `sched_lt150 = 226 / 226`, `sched_ge150 = 897 / 998`, `22.75 s`; `shared/hard` improved `13,211 -> 13,181`, while the `+111`-op delta lies within the `553`-op wall-clock variance across repeated `--no-deep-rebuild` runs: `77,101`, `76,548`, `76,921`).
+  - Prior ungated `fast_cpu()` testing dropped throughput `-39%` (`68,340 -> 41,648` steps), confirming the necessity of cooldown gating on CPU-only hosts.
+- **Scored Partition (`--time-limit 1.5`, `227.84 s`):** `155,061 -> 154,804` (`-257` ops saved, `176 / 986` active wins, `7` `mc_split` wins, `2,830` elites added, `1,012,639` steps, `38,137` accepted, `261` uphill, `sched_lt150 = 860 / 860` (`100.00%`), `sched_ge150 = 194 / 372` (`52.15%`), `max_peak = 48`). Nearly half (`47.85%`) of `>= 150`-op schedule checks hit the 48-register wall, further reinforcing register-aware annealing.
+
 ## 6. Final Archive Status and Zero-Trust Dual Verification
 
-- **SQLite Archive (`submissions/slpebble.db`):** (`PRACTICE` remains at `103,535` ops with updated `hard_lb = 5,669`; isolated practice benchmark totals appear in Sections 2 and 5.5.)
+- **SQLite Archive (`submissions/slpebble.db`):** (`PRACTICE` remains at `103,535` ops with updated `hard_lb = 5,669`; isolated practice benchmark totals appear in Sections 2, 5.5, and 5.6.)
   - `PRAGMA integrity_check`: `ok`
-  - Stored rows: `bandit_stats = 4,674`, `elite_archive = 15,814`, `hypergraph_bridges = 352,319`
-  - `SCORED count=1000 solved=1000 total_ops=155061 hard_lb=28905 max_ops=342 max_bytes=4869 max_peak=48`
+  - Stored rows: `bandit_stats = 4,674`, `elite_archive = 18,644`, `hypergraph_bridges = 352,319`
+  - `SCORED count=1000 solved=1000 total_ops=154804 hard_lb=28905 max_ops=342 max_bytes=4869 max_peak=48`
   - `PRACTICE count=200 solved=200 total_ops=103535 hard_lb=5669 max_ops=1914 max_bytes=26359 max_peak=48`
 - **Standalone Rust Verifier (`./target/release/slpebble-verify`):**
 
 ```text
-VERIFIED rows=1000 total_score=155061 min=2 med=154 max=342 max_cell_bytes=4869
+VERIFIED rows=1000 total_score=154804 min=2 med=154 max=342 max_cell_bytes=4869
 ```
 
 - **Independent Pure-Python Arbitrary-Precision Verifier (`.venv/bin/python scripts/verify_submission.py`):**
 
 ```text
-PYTHON_VERIFIED rows=1000 total_score=155061 min=2 med=154 max=342 max_cell_bytes=4869
+PYTHON_VERIFIED rows=1000 total_score=154804 min=2 med=154 max=342 max_cell_bytes=4869
 ```

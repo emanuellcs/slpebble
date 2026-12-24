@@ -73,11 +73,14 @@ docker run --rm \
     --solver-workers 2 \
     --gpu-workers 1 \
     --backend ortools \
+    --lineage-frac 0.20 \
     --max-elites 10 \
-    --export-every-saved 5 \
+    --export-interval-secs 120.0 \
     --puzzles /competition-data/puzzles.csv \
     --export /workspace/submissions/submission.csv \
-    --verify-bin /workspace/target-docker-ortools/release/slpebble-verify
+    --verify-bin /workspace/target-docker-ortools/release/slpebble-verify \
+    --verify-python /opt/venv/bin/python \
+    --verify-script /workspace/scripts/verify_submission.py
 ```
 
 ## 2. CUDA PTX Compile Verification (`docker/cuda-check.Dockerfile`)

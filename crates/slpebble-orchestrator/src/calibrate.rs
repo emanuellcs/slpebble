@@ -366,18 +366,14 @@ fn predict_single_family(
     pred.max(lb)
 }
 
-fn cluster_to_features(parent: &PuzzleFeatures, c: &ClusterFeature) -> PuzzleFeatures {
-    let n_total = parent.n_req.max(1) as f64;
-    let frac = (c.count as f64) / n_total;
-    #[allow(clippy::cast_sign_loss)]
-    let coprime_rank = ((parent.coprime_rank as f64) * frac).round().max(1.0) as usize;
+fn cluster_to_full_features(parent: &PuzzleFeatures, c: &ClusterFeature) -> PuzzleFeatures {
     PuzzleFeatures {
         class_tag: c.kind.clone(),
-        n_req: c.count,
+        n_req: parent.n_req,
         n_start: parent.n_start,
         mean_bits: c.mean_bits,
         max_bits: parent.max_bits,
-        coprime_rank,
+        coprime_rank: parent.coprime_rank,
         edge_density: parent.edge_density,
         smooth_frac: if c.kind == "multiplicative" {
             1.0
@@ -392,8 +388,9 @@ fn cluster_to_features(parent: &PuzzleFeatures, c: &ClusterFeature) -> PuzzleFea
 
 /// Predicts the Tier B achievable instruction floor for `features` clamped above `hard_lb`.
 ///
-/// Mixed puzzles with multiple clusters combine per-cluster within-family predictions
-/// additively rather than using any practice-set marginal mixture weights.
+/// Mixed puzzles with multiple clusters compute a target-count-weighted average of full-size
+/// per-cluster within-family predictions so unscaled intercept and bit-width features are not
+/// multiplied by the number of fragmented sub-clusters.
 #[must_use]
 pub fn predict_ach_floor(
     artifact: &CalibrationArtifact,
@@ -405,10 +402,13 @@ pub fn predict_ach_floor(
         return lb;
     }
     if features.class_tag == "mixed" && features.clusters.len() >= 2 {
+        let total_cluster_targets: usize = features.clusters.iter().map(|c| c.count).sum();
+        let denom = total_cluster_targets.max(features.n_req).max(1) as f64;
         let mut sum = 0.0;
         for c in &features.clusters {
-            let cf = cluster_to_features(features, c);
-            sum += predict_single_family(artifact, &c.kind, &cf, c.count);
+            let frac = (c.count as f64) / denom;
+            let cf = cluster_to_full_features(features, c);
+            sum += frac * predict_single_family(artifact, &c.kind, &cf, features.n_req.max(1));
         }
         return sum.max(lb);
     }
